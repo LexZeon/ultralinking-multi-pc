@@ -107,9 +107,10 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
   background: radial-gradient(70% 60% at 50% 30%, light-dark(rgba(255,255,255,1), rgba(255,255,255,.035)) 0, transparent 70%);
 }
 .monitor {
-  position: absolute; border-radius: 5px; cursor: grab; overflow: hidden;
+  position: absolute; z-index: 1; border-radius: 5px; cursor: grab; overflow: hidden;
   box-shadow: 0 0 0 1px light-dark(rgba(0,0,0,.06), rgba(255,255,255,.08)), 0 24px 40px -18px rgba(20,20,40,.35), 0 2px 6px rgba(0,0,0,.08);
-  transition: left .42s cubic-bezier(.25,1.3,.4,1), top .42s cubic-bezier(.25,1.3,.4,1), box-shadow .2s, transform .2s;
+  left: 0; top: 0; will-change: transform; contain: layout paint;
+  transition: transform .42s cubic-bezier(.25,1.3,.4,1), box-shadow .2s;
 }
 .monitor .art { position: absolute; inset: 0; }
 .monitor .label {
@@ -126,7 +127,8 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
   transition: font-size .3s, opacity .3s; opacity: .9;
 }
 .monitor.selected { box-shadow: 0 0 0 2.5px var(--accent), 0 24px 40px -18px rgba(20,20,40,.35); }
-.monitor.dragging { transition: none; cursor: grabbing; z-index: 5; transform: scale(1.025); box-shadow: 0 0 0 2.5px var(--accent), 0 40px 60px -20px rgba(20,20,40,.45); }
+.stage.moving .monitor { transition: none; }
+.monitor.dragging { transition: none; cursor: grabbing; z-index: 5; box-shadow: 0 0 0 2.5px var(--accent), 0 40px 60px -20px rgba(20,20,40,.45); }
 .monitor.offline .art { filter: grayscale(1) contrast(.8) brightness(1.05); opacity: .55; }
 .monitor.offline .num { opacity: .5; }
 .stage.identify .monitor .num { font-size: clamp(40px, 7vw, 96px); opacity: 1; }
@@ -138,6 +140,25 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 .a2 { background: radial-gradient(60% 80% at 10% 20%, #a8f0d8 0, transparent 60%), radial-gradient(70% 90% at 90% 90%, #2f6fd8 0, transparent 60%), radial-gradient(40% 60% at 60% 40%, #d6f7ff 0, transparent 70%), #5fb7d6; }
 .a3 { background: radial-gradient(60% 80% at 90% 20%, #fff1b8 0, transparent 60%), radial-gradient(70% 90% at 10% 80%, #8fd18a 0, transparent 60%), radial-gradient(40% 60% at 40% 40%, #ffd59e 0, transparent 70%), #c6d98a; }
 .a4 { background: radial-gradient(60% 80% at 30% 30%, #e0e0ff 0, transparent 60%), radial-gradient(70% 90% at 80% 80%, #7a6fa8 0, transparent 60%), #a9a3c9; }
+
+/* 同一台电脑的第二、三块屏：同一幅画换个光线 */
+.monitor.d1 .art { filter: hue-rotate(-18deg) saturate(1.1); }
+.monitor.d2 .art { filter: hue-rotate(18deg) brightness(1.05); }
+.monitor.tiny .label { display: none; }
+.monitor.tiny .num { font-size: 14px; }
+
+/* —— 地图工具：浮在展厅右上角的一小块玻璃 —— */
+.stage { cursor: grab; }
+.stage.panning { cursor: grabbing; }
+.map-tools { position: absolute; top: 12px; right: 12px; z-index: 10; display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 14px; }
+.icon-btn { width: 28px; height: 28px; border: 0; border-radius: 10px; background: transparent; display: grid; place-items: center; cursor: pointer; padding: 0; }
+.icon-btn:hover { background: var(--fill); }
+.icon-btn:focus-visible { outline: 2px solid var(--accent); }
+.icon-btn svg { width: 16px; height: 16px; fill: none; stroke: var(--label); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.zoom-level { min-width: 44px; text-align: center; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--label-2); }
+.tool-sep { width: 1px; height: 16px; background: var(--sep); margin: 0 3px; }
+.map-hint { position: absolute; left: 14px; bottom: 10px; margin: 0; font-size: 11px; color: var(--label-3); pointer-events: none; }
+.devices .count { font-size: 11px; color: var(--label-3); }
 
 /* 小屏幕只留名字 */
 .monitor.small .meta { display: none; }
@@ -192,5 +213,5 @@ body.reduce-transparency .glass { background: var(--win); backdrop-filter: none;
   .btn { box-shadow: inset 0 0 0 1px var(--sep); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .monitor, .thumb, .track, .num { transition: none; }
+  .monitor, .thumb, .track, .num { transition: none !important; }
 }

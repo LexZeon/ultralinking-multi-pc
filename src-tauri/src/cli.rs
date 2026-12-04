@@ -69,8 +69,8 @@ pub fn main(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            if !v.get("rects").is_some_and(|r| r.is_array()) {
-                eprintln!("布局需要 {{\"version\":1,\"rects\":[{{\"id\",\"x\",\"y\",\"w\",\"h\"}}]}}");
+            if !v.get("devices").is_some_and(|r| r.is_array()) {
+                eprintln!("布局需要 {{\"version\":2,\"devices\":[{{\"id\",\"x\",\"y\"}}]}}");
                 return 1;
             }
             let Some(path) = layout_path() else { return 1 };

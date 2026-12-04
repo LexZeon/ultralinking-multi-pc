@@ -2,7 +2,7 @@
   "_name": "English",
   "title": "Arrange Computers",
   "heading": "Arrange",
-  "sub": "Drag computers to arrange them. The pointer moves to another computer across touching edges.",
+  "sub": "Drag a display to arrange. A computer's displays move together. The pointer crosses to another computer at touching edges.",
   "collab": "Shared control",
   "collabTip": "Same switch as in the tray menu",
   "computers": "Computers",
@@ -32,5 +32,10 @@
   "trayTip": "Tray icon (simulated in preview)",
   "trayCollab": "Shared control",
   "trayTipOn": "MultiDesk: on",
-  "trayTipOff": "MultiDesk: off"
+  "trayTipOff": "MultiDesk: off",
+  "zoomIn": "Zoom in",
+  "zoomOut": "Zoom out",
+  "fit": "Show all",
+  "mapHint": "Drag empty space to pan; scroll or pinch to zoom",
+  "displays": "{n} displays"
 }

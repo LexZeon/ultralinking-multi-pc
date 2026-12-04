@@ -35,7 +35,16 @@
         </label>
       </header>
 
-      <div id="stage" class="stage" data-i18n-aria="stage"></div>
+      <div id="stage" class="stage" data-i18n-aria="stage">
+        <div class="map-tools glass" role="toolbar">
+          <button id="zoom-out" class="icon-btn" data-i18n-title="zoomOut" data-i18n-aria="zoomOut"><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
+          <span id="zoom-level" class="zoom-level" aria-live="polite"></span>
+          <button id="zoom-in" class="icon-btn" data-i18n-title="zoomIn" data-i18n-aria="zoomIn"><svg viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></svg></button>
+          <span class="tool-sep"></span>
+          <button id="zoom-fit" class="icon-btn" data-i18n-title="fit" data-i18n-aria="fit"><svg viewBox="0 0 20 20"><path d="M4 8V4h4M12 4h4v4M16 12v4h-4M8 16H4v-4"/></svg></button>
+        </div>
+        <p class="map-hint" data-i18n="mapHint"></p>
+      </div>
 
       <footer class="actions">
         <button id="identify" class="btn" data-i18n="identify"></button>

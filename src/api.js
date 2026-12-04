@@ -3,14 +3,26 @@
 const tauri = window.__TAURI__;
 export const inTauri = !!tauri;
 
+// 每台电脑带上它自己的显示器。x/y 是这块屏在那台电脑系统设置里的位置（以第一块屏左上角为原点），
+// physicalMm 是屏幕实际尺寸，留给以后按真实比例显示和 VR/AR 版用。
 const MOCK_DEVICES = [
-  { id: "studio-pc", name: "工作室 PC", os: "windows", width: 2560, height: 1440, online: true, local: true },
-  { id: "macbook", name: "MacBook Pro", os: "macos", width: 1512, height: 982, online: true, local: false },
-  { id: "imac", name: "客厅 iMac", os: "macos", width: 2240, height: 1260, online: true, local: false },
-  { id: "travel", name: "出差笔记本", os: "windows", width: 1920, height: 1080, online: false, local: false },
+  { id: "studio-pc", name: "工作室 PC", os: "windows", online: true, local: true, displays: [
+    { id: "main", name: "DELL U2723QE", width: 2560, height: 1440, x: 0, y: 0, physicalMm: [597, 336] },
+    { id: "side", name: "竖屏", width: 1080, height: 1920, x: -1080, y: -240, physicalMm: [336, 597] },
+  ] },
+  { id: "macbook", name: "MacBook Pro", os: "macos", online: true, local: false, displays: [
+    { id: "builtin", name: "内建显示器", width: 1512, height: 982, x: 0, y: 0, physicalMm: [302, 196] },
+    { id: "studio", name: "Studio Display", width: 2560, height: 1440, x: -524, y: -1440, physicalMm: [597, 336] },
+  ] },
+  { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, displays: [
+    { id: "builtin", name: "内建显示器", width: 2240, height: 1260, x: 0, y: 0, physicalMm: [522, 294] },
+  ] },
+  { id: "travel", name: "出差笔记本", os: "windows", online: false, local: false, displays: [
+    { id: "builtin", name: "内建显示器", width: 1920, height: 1080, x: 0, y: 0, physicalMm: [344, 194] },
+  ] },
 ];
 
-const KEY_LAYOUT = "mdc.layout.v1";
+const KEY_LAYOUT = "mdc.layout";
 const KEY_MODE = "mdc.collab";
 
 // 预览页里 localStorage 可能不可用，失败就只在内存里记
@@ -22,7 +34,19 @@ const store = {
 
 export async function listDevices() {
   if (inTauri) return tauri.core.invoke("list_devices");
+  // 性能测试用：?stress=30 生成 30 台各带 1~3 块屏的电脑
+  const n = Number(new URLSearchParams(location.search).get("stress"));
+  if (n > 0) return stressDevices(n);
   return structuredClone(MOCK_DEVICES);
+}
+
+function stressDevices(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    id: `pc${i}`, name: `PC ${i + 1}`, os: i % 2 ? "macos" : "windows", online: i % 7 !== 3, local: i === 0,
+    displays: Array.from({ length: 1 + (i % 3) }, (_, j) => ({
+      id: `s${j}`, name: `Display ${j + 1}`, width: 1920, height: 1080, x: j * 1920, y: 0, physicalMm: [527, 296],
+    })),
+  }));
 }
 
 export async function loadLayout() {

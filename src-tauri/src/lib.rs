@@ -4,7 +4,7 @@
 pub mod cli;
 mod i18n;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{fs, path::PathBuf, sync::Mutex};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
@@ -13,30 +13,32 @@ use tauri::{
 };
 
 #[derive(Serialize, Clone)]
+pub struct Display {
+    id: String,
+    name: String,
+    width: u32,
+    height: u32,
+    /// 在这台电脑系统设置里的位置，以第一块屏左上角为原点
+    x: i32,
+    y: i32,
+    /// 屏幕实际尺寸（毫米），给按真实比例显示和以后的 VR/AR 版用
+    #[serde(rename = "physicalMm")]
+    physical_mm: [u32; 2],
+}
+
+#[derive(Serialize, Clone)]
 pub struct Device {
     id: String,
     name: String,
     os: String,
-    width: u32,
-    height: u32,
     online: bool,
     local: bool,
+    displays: Vec<Display>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Rect {
-    id: String,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct Layout {
-    version: u32,
-    rects: Vec<Rect>,
-}
+/// 布局按原样存取（JSON）。v2：{"version":2,"devices":[{"id","x","y","pose":null}]}，
+/// pose 留给 VR/AR 版放三维位置和朝向。v1 的 {"rects":[...]} 面板也能读。
+type Layout = serde_json::Value;
 
 struct TrayItems {
     toggle: CheckMenuItem<Wry>,
@@ -51,20 +53,34 @@ struct AppState {
 }
 
 pub fn mock_devices() -> Vec<Device> {
-    let d = |id: &str, name: &str, os: &str, w, h, online, local| Device {
+    let s = |id: &str, name: &str, w, h, x, y, mm: [u32; 2]| Display {
+        id: id.into(),
+        name: name.into(),
+        width: w,
+        height: h,
+        x,
+        y,
+        physical_mm: mm,
+    };
+    let d = |id: &str, name: &str, os: &str, online, local, displays| Device {
         id: id.into(),
         name: name.into(),
         os: os.into(),
-        width: w,
-        height: h,
         online,
         local,
+        displays,
     };
     vec![
-        d("studio-pc", "工作室 PC", "windows", 2560, 1440, true, true),
-        d("macbook", "MacBook Pro", "macos", 1512, 982, true, false),
-        d("imac", "客厅 iMac", "macos", 2240, 1260, true, false),
-        d("travel", "出差笔记本", "windows", 1920, 1080, false, false),
+        d("studio-pc", "工作室 PC", "windows", true, true, vec![
+            s("main", "DELL U2723QE", 2560, 1440, 0, 0, [597, 336]),
+            s("side", "竖屏", 1080, 1920, -1080, -240, [336, 597]),
+        ]),
+        d("macbook", "MacBook Pro", "macos", true, false, vec![
+            s("builtin", "内建显示器", 1512, 982, 0, 0, [302, 196]),
+            s("studio", "Studio Display", 2560, 1440, -524, -1440, [597, 336]),
+        ]),
+        d("imac", "客厅 iMac", "macos", true, false, vec![s("builtin", "内建显示器", 2240, 1260, 0, 0, [522, 294])]),
+        d("travel", "出差笔记本", "windows", false, false, vec![s("builtin", "内建显示器", 1920, 1080, 0, 0, [344, 194])]),
     ]
 }
 
