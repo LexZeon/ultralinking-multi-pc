@@ -1,0 +1,15 @@
+{
+  "name": "multi-desk",
+  "private": true,
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "locales": "node scripts/gen-locales.mjs",
+    "preview": "node scripts/gen-locales.mjs && npx serve src"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "排列面板可用的权限",
+  "windows": ["panel"],
+  "permissions": ["core:default"]
+}

@@ -1,0 +1,116 @@
+# MultiDesk 一键安装（Windows 10 1809+ / Windows 11）。在 PowerShell 里运行：
+#   irm https://raw.githubusercontent.com/LexZeon/multidesk/main/scripts/install.ps1 | iex
+# 也可以在仓库里直接运行：powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+#
+# 先找 GitHub Releases 里的安装包；没有就从源码编译（用 winget 装缺的 Git、Node、Rust、C++ 编译工具）。
+#
+# 环境变量：
+#   MULTIDESK_REPO      仓库，默认 LexZeon/multidesk
+#   MULTIDESK_REF       分支或标签，默认 main
+#   MULTIDESK_FROM_SOURCE=1   跳过安装包，强制从源码编译
+#   MULTIDESK_NO_LAUNCH=1     装完不自动打开
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$Repo    = if ($env:MULTIDESK_REPO) { $env:MULTIDESK_REPO } else { 'LexZeon/multidesk' }
+$Ref     = if ($env:MULTIDESK_REF)  { $env:MULTIDESK_REF }  else { 'main' }
+$Work    = if ($env:MULTIDESK_HOME) { $env:MULTIDESK_HOME } else { Join-Path $env:LOCALAPPDATA 'MultiDesk\build' }
+$AppName = 'MultiDesk'
+
+function Say($m)  { Write-Host "==> $m" -ForegroundColor Cyan }
+function Fail($m) { Write-Host "xx $m" -ForegroundColor Red; exit 1 }
+function Have($c) { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
+function Refresh-Path {
+  $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
+              [Environment]::GetEnvironmentVariable('Path','User') + ';' +
+              (Join-Path $env:USERPROFILE '.cargo\bin')
+}
+function Winget-Install($id, $extra = @()) {
+  if (-not (Have 'winget')) { Fail "缺少 winget（应用安装程序）。请先从 Microsoft Store 安装「应用安装程序」，或手动安装 $id。" }
+  Say "安装 $id …"
+  winget install --id $id -e --silent --accept-source-agreements --accept-package-agreements @extra | Out-Host
+  Refresh-Path
+}
+
+function Run-Installer($exe) {
+  Say "运行安装程序（当前用户，静默）…"
+  Get-Process -Name 'multi-desk', $AppName -ErrorAction SilentlyContinue | Stop-Process -Force
+  Start-Process -FilePath $exe -ArgumentList '/S' -Wait
+}
+
+function Try-Release {
+  if ($env:MULTIDESK_FROM_SOURCE -eq '1') { return $false }
+  try {
+    Say "查找 $Repo 的安装包…"
+    $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'multidesk-installer' }
+    $asset = $rel.assets | Where-Object { $_.name -match '_x64-setup\.exe$' } | Select-Object -First 1
+    if (-not $asset) { Say '还没有可用的安装包，改为从源码编译。'; return $false }
+    $tmp = Join-Path $env:TEMP $asset.name
+    Say "下载 $($asset.browser_download_url)"
+    Invoke-WebRequest $asset.browser_download_url -OutFile $tmp
+    Run-Installer $tmp
+    return $true
+  } catch { Say '没取到安装包，改为从源码编译。'; return $false }
+}
+
+function Ensure-Toolchain {
+  Refresh-Path
+  if (-not (Have 'git'))   { Winget-Install 'Git.Git' }
+  $nodeOk = (Have 'node') -and ([int](node -p "process.versions.node.split('.')[0]") -ge 18)
+  if (-not $nodeOk)        { Winget-Install 'OpenJS.NodeJS.LTS' }
+  if (-not (Have 'cargo')) { Winget-Install 'Rustlang.Rustup'; rustup default stable | Out-Host }
+  # Rust 在 Windows 上需要 MSVC 的 C++ 链接器
+  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+  $hasVC = (Test-Path $vswhere) -and (& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+  if (-not $hasVC) {
+    Say '安装 C++ 编译工具（Visual Studio Build Tools，约 2 GB，会弹一次管理员确认）…'
+    Winget-Install 'Microsoft.VisualStudio.2022.BuildTools' @('--override', '--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
+  }
+}
+
+function Get-Source {
+  $here = if ($PSScriptRoot) { Split-Path $PSScriptRoot -Parent } else { $null }
+  if ($here -and (Test-Path (Join-Path $here 'src-tauri\tauri.conf.json'))) { return $here }
+  $src = Join-Path $Work 'src'
+  if (Test-Path (Join-Path $src '.git')) {
+    Say "更新源码 $src"
+    git -C $src fetch --depth 1 origin $Ref | Out-Host
+    git -C $src checkout -q FETCH_HEAD | Out-Host
+  } else {
+    Say "下载源码到 $src"
+    New-Item -ItemType Directory -Force -Path $Work | Out-Null
+    git clone --depth 1 --branch $Ref "https://github.com/$Repo.git" $src | Out-Host
+  }
+  return $src
+}
+
+function Build-From-Source {
+  Ensure-Toolchain
+  $src = Get-Source
+  Push-Location $src
+  try {
+    Say '安装依赖…'
+    npm install --no-audit --no-fund | Out-Host
+    Say '编译（第一次大约 5 到 10 分钟）…'
+    npx tauri build --bundles nsis | Out-Host
+    if ($LASTEXITCODE -ne 0) { Fail '编译失败，见上面的输出。' }
+    $setup = Get-ChildItem 'src-tauri\target\release\bundle\nsis\*-setup.exe' | Select-Object -First 1
+    if (-not $setup) { Fail '编译完成但没找到安装程序。' }
+    Run-Installer $setup.FullName
+  } finally { Pop-Location }
+}
+
+if (-not (Try-Release)) { Build-From-Source }
+
+$exe = @(
+  (Join-Path $env:LOCALAPPDATA "$AppName\multi-desk.exe"),
+  (Join-Path $env:LOCALAPPDATA "Programs\$AppName\multi-desk.exe")
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+if ($env:MULTIDESK_NO_LAUNCH -ne '1' -and $exe) {
+  Start-Process $exe
+  Say '已启动。看任务栏右下角的托盘图标（可能在 ^ 里）：单击打开排列面板，右键开关协同模式。'
+} else {
+  Say '已安装。在开始菜单里搜索 MultiDesk 打开。'
+}

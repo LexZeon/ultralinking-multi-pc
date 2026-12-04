@@ -1,0 +1,21 @@
+[package]
+name = "multi-desk"
+version = "0.1.0"
+description = "多电脑协同原型：托盘开关 + 排列面板"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "multi_desk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+serde_json = "1"
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+window-vibrancy = "0.6"
+sys-locale = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,87 @@
+# MultiDesk 原型（暂定名）
+
+把你登录过的几台电脑连成一套：在托盘里打开「协同模式」，鼠标键盘就能像多显示器一样从一台电脑划到另一台。
+这是第一个原型，只做两件事：
+
+1. **托盘**：图标常驻托盘（Windows）/ 菜单栏（Mac）。右键菜单里可以开关协同模式、打开排列面板、退出；左键单击直接打开面板。关闭面板窗口只是隐藏，程序留在托盘。
+2. **排列面板**：每台电脑是一块按真实分辨率等比缩放的方块，拖动摆放，松手后自动贴到最近的边上并对齐，像系统的显示器设置一样。侧栏会写出「从右边出去 → 哪台电脑」。点「保存布局」写到本地。
+
+设备目前是**模拟的**（4 台，其中 1 台离线），还没有任何真实连接。
+
+## 一句话安装
+
+把仓库地址发给任何 AI 助手（Claude、Codex、Cursor……）说「帮我装上」就行，它会照 [AGENTS.md](AGENTS.md) 运行安装命令。自己装也只要一条：
+
+```bash
+# macOS
+curl -fsSL https://raw.githubusercontent.com/LexZeon/multidesk/main/scripts/install.sh | bash
+```
+```powershell
+# Windows（PowerShell）
+irm https://raw.githubusercontent.com/LexZeon/multidesk/main/scripts/install.ps1 | iex
+```
+
+有发布的安装包就直接下载安装；还没有就自动装好编译工具，从源码编译再安装。仓库地址 `LexZeon/multidesk` 是暂定的，建好仓库后再改。
+
+## 开发运行
+
+需要 Rust（stable）和 Node 18+。Windows 需要 WebView2（Win10/11 一般自带），Mac 需要 Xcode 命令行工具。
+
+```bash
+npm install
+npm run dev      # 启动后看托盘/菜单栏图标
+```
+
+只想看面板，不装 Rust 也行：用任意静态服务器打开 `src/` 目录（`npm run preview`），浏览器里会出现一个模拟的托盘按钮在右下角，布局存在 localStorage。
+
+## 目录
+
+```
+src/                 面板前端（纯 HTML/CSS/JS，无框架）
+  layout.js          吸附、对齐、邻接边、连通性检查
+  i18n.js            读取语言文件
+  locales/*.json     每种语言一个文件（托盘菜单也用它）
+  api.js             在 Tauri 里调 Rust 命令；在浏览器里用 localStorage 模拟
+  main.js            拖动、渲染、保存
+src-tauri/src/lib.rs 托盘菜单、协同模式状态、模拟设备、布局读写
+src-tauri/src/i18n.rs 托盘菜单读语言文件
+scripts/install.*   一键安装（macOS / Windows）
+AGENTS.md           给 AI 助手看的安装说明
+```
+
+布局保存位置：系统的应用配置目录下 `dev.multidesk.prototype/layout.json`
+（Windows：`%APPDATA%`，Mac：`~/Library/Application Support`）。
+坐标是虚拟桌面像素，本机左上角为 (0,0)，以后可以直接用来判断光标该穿到哪台电脑。
+
+## 技术选型（目前是猜测，欢迎推翻）
+
+| 选择 | 为什么 | 待确认 |
+|---|---|---|
+| Tauri 2（Rust + 系统 WebView） | 一套代码出 Windows 和 Mac；安装包小；Rust 适合以后写底层的键鼠捕获和网络 | 是否接受 Rust |
+| 前端不用框架 | 原型只有一个面板，框架是负担 | 面板变复杂后可能换 Svelte 或 React |
+| 布局存本地 JSON | 原型够用 | 以后要在各台电脑之间同步布局 |
+| 「登录过的电脑」= 模拟列表 | 还没决定账号体系 | 用账号登录同步设备列表，还是局域网自动发现 + 配对码 |
+
+后面真正连接电脑时还要定：键鼠捕获方式（Windows 低级钩子 / Mac CGEventTap + 辅助功能权限）、传输（局域网 QUIC 或 TCP+TLS）、点对点还是主从。
+
+## 语言
+
+界面和托盘菜单默认跟随系统语言，面板左下角可以切换。现在有简体中文、English、日本語。
+
+**加一种语言不用改代码**：复制 `src/locales/en.json`，改名成新语言代码（如 `ko.json`、`fr.json`、`zh-TW.json`），翻译里面的文字，`_name` 写这种语言自己的名字，提交即可。没翻译的词自动用英文。桌面版编译时会自动把所有语言文件打进程序；浏览器预览运行 `npm run locales` 刷新语言列表。
+
+## 设计
+
+面板按「极简、像艺术品」的方向做：界面本身近乎无彩，排列区像一间安静的展厅，每台电脑是一块发光的画布，颜色只留给画面和一个主按钮。
+分层遵循 Apple 的人机界面指南：侧栏、开关、托盘菜单属于功能层，用玻璃材质；排列区属于内容层，不用玻璃。
+桌面版窗口底材用系统材质（Mac 毛玻璃，Win11 Mica），通过 `window-vibrancy` 实现；浏览器预览里用 CSS `backdrop-filter` 近似。
+支持深色模式、减少透明度、增强对比度、减少动态效果。
+
+## 鸣谢
+
+- UI 设计参考了 [apple-design-skill](https://github.com/dickwu/apple-design-skill)（MIT，Peilin Wu）整理的 Apple HIG 与 Liquid Glass 跨平台做法，以及 [glisse](https://github.com/0kzh/glisse)（MIT，Kelvin Zhang）的 Liquid Glass 网页实现思路。没有复制它们的代码。
+- 产品思路参考了 [Oink](https://github.com/oinkvm/oink)（Oink Is Not only a KVM）：点对点、跨 Windows/Mac、用 Tauri 做桌面外壳。本项目没有使用 Oink 的任何代码，与 Oink 无隶属关系。谢谢 Oink 的作者。
+
+## 许可证
+
+[Apache-2.0](LICENSE)。

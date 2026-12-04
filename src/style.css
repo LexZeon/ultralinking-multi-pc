@@ -1,0 +1,196 @@
+/*
+  VOICE  安静、克制，像一间只挂了几幅画的白色展厅。
+  IDEA   每台电脑是一块挂在墙上的发光画布，拖动它们就是在布展。
+  LAYER  依 Apple HIG（经 apple-design-skill 整理）：功能层（侧栏、开关、托盘菜单）用 Liquid Glass，
+         内容层（展厅）不用玻璃。玻璃的网页做法参考 glisse。
+  TYPE   系统字体；桌面正文 13px，标题 30px 细一档；控件高 28px。
+  COLOUR 界面本身近乎无彩，颜色只留给每块屏幕的「画」和一个主按钮。
+*/
+:root {
+  color-scheme: light dark;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --accent: #0a84ff;
+  --label: light-dark(#1d1d1f, #f5f5f7);
+  --label-2: light-dark(#6e6e73, #a1a1a6);
+  --label-3: light-dark(#98989d, #6e6e73);
+  --sep: light-dark(rgba(0,0,0,.08), rgba(255,255,255,.1));
+  --fill: light-dark(rgba(120,120,128,.1), rgba(120,120,128,.22));
+  --fill-2: light-dark(rgba(120,120,128,.18), rgba(120,120,128,.32));
+  --win: light-dark(#f2f2f4, #161618);
+  --wall: light-dark(#fafaf9, #1c1c1e);
+  --green: light-dark(#248a3d, #30d158);
+  --orange: light-dark(#c93400, #ff9f0a);
+  --glass-fill: light-dark(rgba(255,255,255,.55), rgba(44,44,48,.5));
+  --glass-edge: light-dark(rgba(255,255,255,.75), rgba(255,255,255,.12));
+  --glass-shadow: light-dark(0 10px 40px rgba(30,30,60,.10), 0 10px 40px rgba(0,0,0,.5));
+}
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] { color-scheme: dark; }
+* { box-sizing: border-box; min-width: 0; }
+html, body { height: 100%; }
+body {
+  margin: 0; font: 13px/1.45 var(--font); color: var(--label);
+  -webkit-font-smoothing: antialiased; overflow: hidden;
+  /* 预览里铺一层柔和的色雾，让侧栏玻璃有东西可以折射；桌面版由系统窗口材质代替 */
+  background:
+    radial-gradient(40% 60% at 4% 8%, light-dark(#c9dcff, #1f3766) 0, transparent 70%),
+    radial-gradient(36% 50% at 8% 96%, light-dark(#ffd9e6, #4b1e3c) 0, transparent 70%),
+    radial-gradient(30% 40% at 20% 50%, light-dark(#e6fff4, #123c35) 0, transparent 70%),
+    var(--win);
+}
+body.native { background: transparent; }
+button { font: inherit; color: inherit; }
+
+/* —— 玻璃（只用在功能层） —— */
+.glass {
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: blur(30px) saturate(1.5);
+  backdrop-filter: blur(30px) saturate(1.5);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-shadow), inset 0 1px 0 light-dark(rgba(255,255,255,.9), rgba(255,255,255,.08));
+}
+body.native .sidebar.glass { background: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; box-shadow: none; border-color: transparent; }
+
+/* —— 窗口：侧栏 + 展厅 —— */
+.sidebar { display: flex; flex-direction: column; }
+.lang { margin: auto 8px 0; padding-top: 20px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--label-3); }
+.lang select { font: inherit; font-size: 12px; color: var(--label); background: var(--fill); border: 0; border-radius: 6px; height: 24px; padding: 0 6px; }
+.lang select:focus-visible { outline: 2px solid var(--accent); }
+
+.window { display: grid; grid-template-columns: 232px minmax(0,1fr); height: 100%; }
+.sidebar { margin: 10px 0 10px 10px; border-radius: 16px; padding: 0 10px 16px; overflow-y: auto; }
+.titlebar-space { height: 38px; }
+.sidebar h2 { font-size: 11px; font-weight: 600; color: var(--label-3); margin: 16px 8px 6px; }
+.devices, .edges { list-style: none; margin: 0; padding: 0; }
+.devices li { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 8px; border-radius: 8px; font-size: 13px; cursor: default; }
+.devices li:hover { background: var(--fill); }
+.devices li.selected { background: var(--fill-2); }
+.devices li:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.swatch { width: 14px; height: 10px; border-radius: 3px; flex: none; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+.dn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--label-3); flex: none; }
+.dot.on { background: var(--green); }
+.edges li { font-size: 12px; color: var(--label-2); padding: 4px 8px; }
+.edges li b { color: var(--label); font-weight: 500; }
+.note { font-size: 11px; color: var(--label-3); margin: 18px 8px 0; line-height: 1.55; }
+
+.content { display: flex; flex-direction: column; background: var(--wall); margin: 10px; border-radius: 16px; overflow: hidden; box-shadow: 0 0 0 1px var(--sep); }
+.toolbar { display: flex; align-items: flex-end; gap: 16px; padding: 28px 32px 0; }
+.heading { flex: 1; }
+h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
+.heading p { margin: 8px 0 0; color: var(--label-2); font-size: 13px; }
+
+/* —— 开关：静止时是实心滑块，按住时变成玻璃 —— */
+.switch { display: flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; color: var(--label-2); }
+.switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.track { position: relative; width: 44px; height: 24px; border-radius: 12px; background: var(--fill-2); transition: background .25s; }
+.thumb {
+  position: absolute; top: 2px; left: 2px; width: 28px; height: 20px; border-radius: 10px; background: #fff;
+  box-shadow: 0 1px 3px rgba(0,0,0,.22), 0 0 0 .5px rgba(0,0,0,.04);
+  transition: transform .32s cubic-bezier(.3,1.5,.5,1), width .2s, background .2s;
+}
+.switch input:checked + .track { background: var(--green); }
+.switch input:checked + .track .thumb { transform: translateX(12px); }
+.switch:active .thumb {
+  width: 34px; background: rgba(255,255,255,.4);
+  -webkit-backdrop-filter: blur(4px) saturate(1.8); backdrop-filter: blur(4px) saturate(1.8);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.9), inset 0 -2px 6px rgba(255,255,255,.5), 0 3px 10px rgba(0,0,0,.18);
+}
+.switch:active input:checked + .track .thumb { transform: translateX(6px); }
+.switch input:focus-visible + .track { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 2px; }
+
+/* —— 展厅 —— */
+.stage {
+  position: relative; flex: 1; margin: 20px 32px 0; min-height: 300px; overflow: hidden; touch-action: none;
+  /* 一道从上方打下来的柔光 */
+  background: radial-gradient(70% 60% at 50% 30%, light-dark(rgba(255,255,255,1), rgba(255,255,255,.035)) 0, transparent 70%);
+}
+.monitor {
+  position: absolute; border-radius: 5px; cursor: grab; overflow: hidden;
+  box-shadow: 0 0 0 1px light-dark(rgba(0,0,0,.06), rgba(255,255,255,.08)), 0 24px 40px -18px rgba(20,20,40,.35), 0 2px 6px rgba(0,0,0,.08);
+  transition: left .42s cubic-bezier(.25,1.3,.4,1), top .42s cubic-bezier(.25,1.3,.4,1), box-shadow .2s, transform .2s;
+}
+.monitor .art { position: absolute; inset: 0; }
+.monitor .label {
+  position: absolute; left: 0; right: 0; bottom: 0; padding: 8px 10px 7px; color: #fff;
+  display: flex; align-items: baseline; gap: 6px; white-space: nowrap;
+  background: linear-gradient(transparent, rgba(0,0,0,.28));
+  text-shadow: 0 1px 2px rgba(0,0,0,.25);
+}
+.monitor .name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.monitor .meta { font-size: 10px; opacity: .8; }
+.monitor .num {
+  position: absolute; inset: 0; display: grid; place-items: center; color: #fff;
+  font: 200 clamp(20px, 3.4vw, 44px)/1 var(--display); letter-spacing: -.03em; text-shadow: 0 2px 12px rgba(0,0,0,.2);
+  transition: font-size .3s, opacity .3s; opacity: .9;
+}
+.monitor.selected { box-shadow: 0 0 0 2.5px var(--accent), 0 24px 40px -18px rgba(20,20,40,.35); }
+.monitor.dragging { transition: none; cursor: grabbing; z-index: 5; transform: scale(1.025); box-shadow: 0 0 0 2.5px var(--accent), 0 40px 60px -20px rgba(20,20,40,.45); }
+.monitor.offline .art { filter: grayscale(1) contrast(.8) brightness(1.05); opacity: .55; }
+.monitor.offline .num { opacity: .5; }
+.stage.identify .monitor .num { font-size: clamp(40px, 7vw, 96px); opacity: 1; }
+.stage.identify .monitor .label { opacity: 0; }
+
+/* 每块屏幕的「画」：几层柔和的光斑叠在一起 */
+.a0 { background: radial-gradient(60% 80% at 20% 20%, #ffb4c8 0, transparent 60%), radial-gradient(70% 90% at 90% 80%, #7c8cff 0, transparent 60%), radial-gradient(50% 60% at 60% 30%, #ffe3a3 0, transparent 70%), #b3a4ff; }
+.a1 { background: radial-gradient(60% 80% at 80% 10%, #ffd08a 0, transparent 60%), radial-gradient(70% 90% at 10% 90%, #ff6f61 0, transparent 60%), radial-gradient(40% 50% at 50% 50%, #ffc1cc 0, transparent 70%), #ff9a7b; }
+.a2 { background: radial-gradient(60% 80% at 10% 20%, #a8f0d8 0, transparent 60%), radial-gradient(70% 90% at 90% 90%, #2f6fd8 0, transparent 60%), radial-gradient(40% 60% at 60% 40%, #d6f7ff 0, transparent 70%), #5fb7d6; }
+.a3 { background: radial-gradient(60% 80% at 90% 20%, #fff1b8 0, transparent 60%), radial-gradient(70% 90% at 10% 80%, #8fd18a 0, transparent 60%), radial-gradient(40% 60% at 40% 40%, #ffd59e 0, transparent 70%), #c6d98a; }
+.a4 { background: radial-gradient(60% 80% at 30% 30%, #e0e0ff 0, transparent 60%), radial-gradient(70% 90% at 80% 80%, #7a6fa8 0, transparent 60%), #a9a3c9; }
+
+/* 小屏幕只留名字 */
+.monitor.small .meta { display: none; }
+
+/* —— 底部 —— */
+.actions { display: flex; align-items: center; gap: 8px; padding: 16px 32px 24px; }
+.spacer { flex: 1; }
+body:not(.native) .actions { padding-right: 76px; }
+.status { font-size: 12px; color: var(--label-3); }
+.status.ok { color: var(--label-3); }
+.status.warn { color: var(--orange); }
+.btn { height: 28px; padding: 0 14px; border-radius: 14px; border: 0; cursor: pointer; font-size: 13px; background: transparent; color: var(--label-2); }
+.btn:hover { background: var(--fill); color: var(--label); }
+.btn.prominent { background: var(--label); color: var(--wall); font-weight: 500; padding: 0 18px; }
+.btn.prominent:hover { background: var(--label); filter: brightness(1.2); }
+.btn:disabled { opacity: .3; cursor: default; filter: none; }
+.btn:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 1px; }
+
+/* —— 预览用的托盘 —— */
+.fake-tray { position: fixed; right: 18px; bottom: 16px; z-index: 20; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.tray-icon { width: 38px; height: 38px; border-radius: 19px; cursor: pointer; display: grid; place-items: center; padding: 0; }
+.tray-icon svg { width: 20px; height: 20px; fill: none; stroke: var(--label-2); stroke-width: 1.5; stroke-linecap: round; }
+.tray-icon.on svg { stroke: var(--green); }
+.tray-menu { min-width: 200px; padding: 5px; border-radius: 12px; }
+.tray-menu[hidden] { display: none; }
+.tray-menu button { display: block; width: 100%; height: 26px; text-align: left; padding: 0 10px; border: 0; background: none; border-radius: 6px; cursor: default; font-size: 13px; }
+.tray-menu button:hover:not(:disabled) { background: var(--accent); color: #fff; }
+.tray-menu button:disabled { color: var(--label-3); }
+.tray-menu hr { border: 0; border-top: 1px solid var(--sep); margin: 4px 8px; }
+
+/* —— 窄窗口 —— */
+@media (max-width: 700px) {
+  body { overflow: auto; }
+  .window { grid-template-columns: 1fr; height: auto; }
+  .sidebar { margin: 10px 10px 0; order: 2; }
+  .titlebar-space { height: 2px; }
+  .content { min-height: 520px; order: 1; }
+  .toolbar { padding: 22px 20px 0; flex-wrap: wrap; }
+  .stage { margin: 16px 12px 0; }
+  .actions { padding: 14px 16px 18px; flex-wrap: wrap; }
+}
+
+/* —— 辅助功能 —— */
+@media (prefers-reduced-transparency: reduce) {
+  .glass { background: var(--win); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .switch:active .thumb { background: #fff; backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
+body.reduce-transparency .glass { background: var(--win); backdrop-filter: none; -webkit-backdrop-filter: none; }
+@media (prefers-contrast: more) {
+  :root { --sep: light-dark(rgba(0,0,0,.45), rgba(255,255,255,.5)); --label-2: var(--label); --label-3: var(--label); }
+  .glass { background: var(--win); border-color: var(--sep); }
+  .btn { box-shadow: inset 0 0 0 1px var(--sep); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .monitor, .thumb, .track, .num { transition: none; }
+}

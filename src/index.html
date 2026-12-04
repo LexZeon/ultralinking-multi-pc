@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Arrange Computers</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="window">
+    <!-- 功能层：侧栏用玻璃材质，桌面版由系统窗口材质（Mac 毛玻璃 / Win11 Mica）托底 -->
+    <aside class="sidebar glass">
+      <div class="titlebar-space" data-tauri-drag-region></div>
+      <h2 data-i18n="computers"></h2>
+      <ul id="device-list" class="devices"></ul>
+      <h2 data-i18n="routes"></h2>
+      <ul id="edges" class="edges"></ul>
+      <p class="note" id="mode-note"></p>
+      <label class="lang"><span data-i18n="language"></span>
+        <select id="lang"></select>
+      </label>
+    </aside>
+
+    <!-- 内容层：排列区，不用玻璃 -->
+    <section class="content">
+      <header class="toolbar" data-tauri-drag-region>
+        <div class="heading" data-tauri-drag-region>
+          <h1 data-i18n="heading"></h1>
+          <p data-i18n="sub"></p>
+        </div>
+        <label class="switch" data-i18n-title="collabTip">
+          <span id="collab-label" data-i18n="collab"></span>
+          <input type="checkbox" id="collab" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label>
+      </header>
+
+      <div id="stage" class="stage" data-i18n-aria="stage"></div>
+
+      <footer class="actions">
+        <button id="identify" class="btn" data-i18n="identify"></button>
+        <button id="reset" class="btn" data-i18n="reset"></button>
+        <span class="spacer"></span>
+        <span id="status" class="status" role="status"></span>
+        <button id="save" class="btn prominent" data-i18n="save"></button>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 只在浏览器预览里出现：模拟系统托盘，桌面版用真的托盘 -->
+  <div id="fake-tray" class="fake-tray" hidden>
+    <div id="tray-menu" class="tray-menu glass" role="menu" hidden>
+      <button role="menuitemcheckbox" id="tray-toggle"></button>
+      <button role="menuitem" id="tray-open" data-i18n="trayOpen"></button>
+      <hr />
+      <button role="menuitem" disabled data-i18n="trayQuit"></button>
+    </div>
+    <button id="tray-icon" class="tray-icon glass" aria-haspopup="menu" data-i18n-title="trayTip">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="9" height="7" rx="1.5"/><rect x="13" y="7" width="9" height="7" rx="1.5"/><path d="M5 17h3M16 17h3"/></svg>
+    </button>
+  </div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
