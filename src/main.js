@@ -31,11 +31,14 @@ async function init() {
   groups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
   disabled = new Set(stored?.links?.disabled ?? []);
   rects = mergeLayout(stored, devices);
-  saved = stored ? key() : ""; // 还没保存过时，默认排法算「未保存」
+  saved = key();
   focus = devices.find((d) => d.local)?.id ?? devices[0]?.id;
   selected = new Set([focus]);
   setCollab(await api.getCollabMode(), false);
   api.onCollabModeChanged((on) => setCollab(on, false));
+  api.onPanelShown(reloadIfClean);
+  window.addEventListener("focus", reloadIfClean);
+  maybeTrayHint();
   if (!api.inTauri) setupFakeTray();
   setupMap();
   fitView();
@@ -45,6 +48,32 @@ async function init() {
     if (autoFit) fitView();
     schedule();
   }).observe(stage);
+}
+
+// 面板没有未保存的改动时，重新读一遍布局（命令行或别的地方可能改过）
+async function reloadIfClean() {
+  if (key() !== saved || stage.querySelector(".dragging")) return;
+  const stored = await api.loadLayout();
+  const next = mergeLayout(stored, devices);
+  const nextGroups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+  const nextDisabled = new Set(stored?.links?.disabled ?? []);
+  const nextKey = JSON.stringify([offsetsOf(devices, next), nextGroups, [...nextDisabled].sort()]);
+  if (nextKey === saved) return;
+  rects = next;
+  groups = nextGroups;
+  disabled = nextDisabled;
+  saved = key();
+  render();
+}
+
+// Windows 11 默认把新托盘图标收进「^」里，第一次打开面板时提醒一次
+function maybeTrayHint() {
+  if (!api.inTauri || !/Windows/.test(navigator.userAgent)) return;
+  try {
+    if (localStorage.getItem("ul.trayHint")) return;
+    localStorage.setItem("ul.trayHint", "1");
+  } catch {}
+  setTimeout(() => showToast(t("trayHintWin"), 6000), 800);
 }
 
 const devIndex = (id) => devices.findIndex((d) => d.id === id);
@@ -232,13 +261,18 @@ function buildOverlays() {
     stage.append(line, el);
     linkEls.push({ el, line, e });
   }
+  // 每台成员电脑各画一圈虚线框（组员不一定挨着，用一个大框会把别人也圈进去），组名标在第一台上
   for (const g of groups) {
-    const el = document.createElement("div");
-    el.className = "group-frame";
-    el.innerHTML = `<span class="group-name"></span>`;
-    el.querySelector(".group-name").textContent = g.name;
-    stage.prepend(el);
-    frameEls.push({ el, g });
+    g.members.forEach((dev, i) => {
+      const el = document.createElement("div");
+      el.className = "group-frame";
+      if (i === 0) {
+        el.innerHTML = `<span class="group-name"></span>`;
+        el.querySelector(".group-name").textContent = g.name;
+      }
+      stage.prepend(el);
+      frameEls.push({ el, dev });
+    });
   }
 }
 
@@ -279,10 +313,10 @@ function place() {
     }
     el.style.transform = `translate3d(${X(x) - 13}px, ${Y(y) - 13}px, 0)`;
   }
-  for (const { el, g } of frameEls) {
-    const rs = rects.filter((r) => g.members.includes(r.dev));
+  for (const { el, dev } of frameEls) {
+    const rs = rects.filter((r) => r.dev === dev);
     if (!rs.length) continue;
-    const pad = 14;
+    const pad = 8;
     const x0 = X(Math.min(...rs.map((r) => r.x))) - pad;
     const y0 = Y(Math.min(...rs.map((r) => r.y))) - pad;
     const x1 = X(Math.max(...rs.map((r) => r.x + r.w))) + pad;
@@ -328,13 +362,17 @@ function moving() {
 
 // —— 从地图直接操控：不管挨不挨着，双击哪块屏就把键鼠交给哪台电脑 ——
 let toastTimer = 0;
-function controlFromMap(dev) {
-  const d = devices[devIndex(dev)];
+function showToast(text, ms = 2600) {
   const toast = $("toast");
-  toast.textContent = d.online ? t("controlSoon", { name: d.name }) : t("controlOffline", { name: d.name });
+  toast.textContent = text;
   toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (toast.hidden = true), 2600);
+  toastTimer = setTimeout(() => (toast.hidden = true), ms);
+}
+
+function controlFromMap(dev) {
+  const d = devices[devIndex(dev)];
+  showToast(d.online ? t("controlSoon", { name: d.name }) : t("controlOffline", { name: d.name }));
   // TODO: 真实连接做好后，这里把键鼠焦点切到 dev（不受「挨着才互联」的限制）
 }
 
@@ -396,7 +434,8 @@ function startDrag(e, r) {
     guides = [];
     gEls.forEach((el) => el.classList.remove("dragging"));
     if (!movedAny) {
-      render();
+      // 只是点了一下：不重建元素，否则双击的第二下会落到新元素上，双击就失效了
+      renderSide();
       return;
     }
     // 松手时没贴着任何屏，就贴到最近的边上

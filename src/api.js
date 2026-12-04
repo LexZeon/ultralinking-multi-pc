@@ -50,9 +50,14 @@ function stressDevices(n) {
 }
 
 export async function loadLayout() {
-  if (inTauri) return tauri.core.invoke("load_layout");
-  const raw = store.get(KEY_LAYOUT);
-  return raw ? JSON.parse(raw) : null;
+  try {
+    if (inTauri) return await tauri.core.invoke("load_layout");
+    const raw = store.get(KEY_LAYOUT);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    console.warn("布局文件读不了，按默认排法打开", e);
+    return null;
+  }
 }
 
 export async function saveLayout(layout) {
@@ -68,6 +73,11 @@ export async function getCollabMode() {
 export async function setCollabMode(on) {
   if (inTauri) return tauri.core.invoke("set_collab_mode", { on });
   store.set(KEY_MODE, on ? "1" : "0");
+}
+
+// 面板从托盘重新打开时（窗口只是隐藏过），通知面板重新读布局：命令行可能改过
+export function onPanelShown(cb) {
+  if (inTauri) tauri.event.listen("panel-shown", () => cb());
 }
 
 // 托盘菜单里切换了协同模式时，通知面板同步

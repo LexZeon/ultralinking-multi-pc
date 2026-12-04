@@ -40,7 +40,7 @@
   "group": "把选中的电脑编组",
   "ungroup": "取消编组",
   "groupName": "组 {n}",
-  "groupHint": "按住 Shift 或 ⌘ 点选几台电脑，可以编成一组，一起移动。",
+  "groupHint": "按住 Shift 或 {mod} 点选几台电脑，可以编成一组，一起移动。",
   "renameHint": "双击改名",
   "linkOn": "{a} 和 {b} 连着。点一下断开，鼠标就不会从这条边穿过去。",
   "linkOff": "{a} 和 {b} 已断开。点一下重新连上。",
@@ -48,5 +48,6 @@
   "isolatedNote": "{name} 没和本机挨着，鼠标走不过去，只能在地图上双击操控。",
   "listSep": "、",
   "controlSoon": "接上真实连接后，这里会把键盘鼠标直接交给「{name}」。",
-  "controlOffline": "「{name}」现在离线，连不上。"
+  "controlOffline": "「{name}」现在离线，连不上。",
+  "trayHintWin": "UltraLinking 的托盘图标可能收在任务栏右下角的「^」里，可以把它拖到任务栏上，方便随时开关。"
 }

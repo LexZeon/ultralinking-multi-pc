@@ -68,7 +68,11 @@ export function setLang(l) {
   apply();
 }
 
+// 所有文字都能用 {mod}：Mac 上是 ⌘，Windows/Linux 上是 Ctrl
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl";
+
 export function t(key, vars = {}) {
+  vars = { mod: MOD, ...vars };
   const s = dicts[lang]?.[key] ?? dicts[FALLBACK]?.[key] ?? key;
   return s.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? "");
 }

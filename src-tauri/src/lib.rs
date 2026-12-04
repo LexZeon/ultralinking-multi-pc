@@ -188,6 +188,7 @@ fn show_panel(app: &AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        let _ = app.emit("panel-shown", ());
     }
 }
 
