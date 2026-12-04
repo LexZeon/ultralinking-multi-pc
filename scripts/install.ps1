@@ -17,6 +17,8 @@ $Repo    = if ($env:ULTRALINKING_REPO) { $env:ULTRALINKING_REPO } else { 'LexZeo
 $Ref     = if ($env:ULTRALINKING_REF)  { $env:ULTRALINKING_REF }  else { 'main' }
 $Work    = if ($env:ULTRALINKING_HOME) { $env:ULTRALINKING_HOME } else { Join-Path $env:LOCALAPPDATA 'UltraLinking\build' }
 $AppName = 'UltraLinking Multi PC'
+# ARM64（如骁龙、N1X 笔记本）和 x64 用不同的安装包与编译组件
+$IsArm = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
 
 function Say($m)  { Write-Host "==> $m" -ForegroundColor Cyan }
 function Fail($m) { Write-Host "xx $m" -ForegroundColor Red; exit 1 }
@@ -44,7 +46,8 @@ function Try-Release {
   try {
     Say "查找 $Repo 的安装包…"
     $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'ultralinking-installer' }
-    $asset = $rel.assets | Where-Object { $_.name -match '_x64-setup\.exe$' } | Select-Object -First 1
+    $pattern = if ($IsArm) { '_arm64-setup\.exe$' } else { '_x64-setup\.exe$' }
+    $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
     if (-not $asset) { Say '还没有可用的安装包，改为从源码编译。'; return $false }
     $tmp = Join-Path $env:TEMP $asset.name
     Say "下载 $($asset.browser_download_url)"
@@ -62,10 +65,11 @@ function Ensure-Toolchain {
   if (-not (Have 'cargo')) { Winget-Install 'Rustlang.Rustup'; rustup default stable | Out-Host }
   # Rust 在 Windows 上需要 MSVC 的 C++ 链接器
   $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-  $hasVC = (Test-Path $vswhere) -and (& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+  $vcComponent = if ($IsArm) { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+  $hasVC = (Test-Path $vswhere) -and (& $vswhere -products * -requires $vcComponent -property installationPath)
   if (-not $hasVC) {
     Say '安装 C++ 编译工具（Visual Studio Build Tools，约 2 GB，会弹一次管理员确认）…'
-    Winget-Install 'Microsoft.VisualStudio.2022.BuildTools' @('--override', '--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
+    Winget-Install 'Microsoft.VisualStudio.2022.BuildTools' @('--override', "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --add $vcComponent --includeRecommended")
   }
 }
 
