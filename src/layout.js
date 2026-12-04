@@ -89,17 +89,20 @@ export function adjacency(rects) {
   return edges;
 }
 
-// 和 anchorDev 连通的电脑集合。同一台电脑的屏天然连通（系统管它们之间的鼠标）。
-function component(rects, anchorDev) {
-  const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
-  const edges = adjacency(rects);
-  const seen = new Set([anchorDev]);
-  const stack = [anchorDev];
+// 和 anchor 连通的「单位」集合。单位默认是电脑；编组后整组算一个单位（一起移动）。
+// 同一单位里的屏天然连通。blocked(a, b) 为 true 的边不算（用户手动断开的连接）。
+const byDev = (r) => r.dev;
+
+function component(rects, anchor, unit = byDev, blocked = () => false) {
+  const unitOf = Object.fromEntries(rects.map((r) => [r.id, unit(r)]));
+  const edges = adjacency(rects).filter((e) => !blocked(e.from, e.to));
+  const seen = new Set([anchor]);
+  const stack = [anchor];
   while (stack.length) {
     const cur = stack.pop();
     for (const e of edges) {
-      const a = devOf[e.from];
-      const b = devOf[e.to];
+      const a = unitOf[e.from];
+      const b = unitOf[e.to];
       const next = a === cur ? b : b === cur ? a : null;
       if (next && !seen.has(next)) {
         seen.add(next);
@@ -110,10 +113,17 @@ function component(rects, anchorDev) {
   return seen;
 }
 
-export function isConnected(rects) {
-  const devs = new Set(rects.map((r) => r.dev));
-  if (devs.size <= 1) return true;
-  return component(rects, rects[0].dev).size === devs.size;
+export function isConnected(rects, unit = byDev, blocked) {
+  const units = new Set(rects.map(unit));
+  if (units.size <= 1) return true;
+  return component(rects, unit(rects[0]), unit, blocked).size === units.size;
+}
+
+// 没有任何边能通到大家的电脑（用来提示）
+export function isolated(rects, anchorDev, blocked) {
+  const devs = new Set(rects.map(byDev));
+  const reach = component(rects, anchorDev, byDev, blocked);
+  return [...devs].filter((d) => !reach.has(d));
 }
 
 function gap(a, b) {
@@ -123,24 +133,87 @@ function gap(a, b) {
 }
 
 // 拖走一台后，可能有别的电脑和大家断开了（比如原来夹在中间的那台被拖走）。
-// 像系统显示器设置一样，把断开的电脑就近吸回主群。anchorDev 所在的群不动。
-export function reconnect(rects, anchorDev) {
+// 像系统显示器设置一样，把断开的单位就近吸回主群。anchor 所在的群不动。只看几何上挨没挨着。
+export function reconnect(rects, anchor, unit = byDev) {
   const out = rects.map((r) => ({ ...r }));
-  const devCount = new Set(out.map((r) => r.dev)).size;
-  for (let guard = 0; guard < devCount; guard++) {
-    const group = component(out, anchorDev);
-    if (group.size === devCount) break;
-    const inGroup = out.filter((r) => group.has(r.dev));
-    const looseDevs = [...new Set(out.filter((r) => !group.has(r.dev)).map((r) => r.dev))];
-    const nearest = looseDevs
-      .map((dev) => ({ dev, d: Math.min(...out.filter((r) => r.dev === dev).flatMap((r) => inGroup.map((g) => gap(r, g)))) }))
-      .sort((a, b) => a.d - b.d)[0].dev;
-    const moving = out.filter((r) => r.dev === nearest);
-    const others = out.filter((r) => r.dev !== nearest);
+  const unitCount = new Set(out.map(unit)).size;
+  for (let guard = 0; guard < unitCount; guard++) {
+    const group = component(out, anchor, unit);
+    if (group.size === unitCount) break;
+    const inGroup = out.filter((r) => group.has(unit(r)));
+    const loose = [...new Set(out.filter((r) => !group.has(unit(r))).map(unit))];
+    const nearest = loose
+      .map((u) => ({ u, d: Math.min(...out.filter((r) => unit(r) === u).flatMap((r) => inGroup.map((g) => gap(r, g)))) }))
+      .sort((a, b) => a.d - b.d)[0].u;
+    const moving = out.filter((r) => unit(r) === nearest);
+    const others = out.filter((r) => unit(r) !== nearest);
     shift(moving, snapGroup(moving, inGroup, 0));
     if (moving.some((m) => others.some((o) => overlaps(m, o)))) shift(moving, snapGroup(moving, others, 0));
   }
   return out;
+}
+
+// 拖动中的磁吸：x、y 各自找最近的「边贴边」或「边对齐、中线对齐」，在阈值内就吸过去。
+// 返回位移和要画的参考线（世界坐标）。
+export function liveSnap(moving, others, threshold) {
+  let bestX = null;
+  let bestY = null;
+  for (const m of moving) {
+    for (const o of others) {
+      const xs = [
+        [o.x + o.w - m.x, "edge"], [o.x - (m.x + m.w), "edge"], // 贴边
+        [o.x - m.x, "align"], [o.x + o.w - (m.x + m.w), "align"], // 左对左、右对右
+        [o.x + o.w / 2 - (m.x + m.w / 2), "center"],
+      ];
+      const ys = [
+        [o.y + o.h - m.y, "edge"], [o.y - (m.y + m.h), "edge"],
+        [o.y - m.y, "align"], [o.y + o.h - (m.y + m.h), "align"],
+        [o.y + o.h / 2 - (m.y + m.h / 2), "center"],
+      ];
+      for (const [d, kind] of xs) if (Math.abs(d) < threshold && (!bestX || Math.abs(d) < Math.abs(bestX.d))) bestX = { d, kind };
+      for (const [d, kind] of ys) if (Math.abs(d) < threshold && (!bestY || Math.abs(d) < Math.abs(bestY.d))) bestY = { d, kind };
+    }
+  }
+  const dx = bestX?.d ?? 0;
+  const dy = bestY?.d ?? 0;
+  const moved = moving.map((m) => ({ ...m, x: m.x + dx, y: m.y + dy }));
+  return { dx, dy, guides: guidesFor(moved, others) };
+}
+
+// 找出完全对齐的线：竖线（x 相同）和横线（y 相同），线段覆盖相关的两块屏
+export function guidesFor(moving, others) {
+  const out = [];
+  const seen = new Set();
+  const push = (g) => {
+    const k = `${g.axis}${Math.round(g.at)}`;
+    if (seen.has(k)) {
+      const old = out.find((x) => `${x.axis}${Math.round(x.at)}` === k);
+      old.from = Math.min(old.from, g.from);
+      old.to = Math.max(old.to, g.to);
+    } else {
+      seen.add(k);
+      out.push(g);
+    }
+  };
+  for (const m of moving) {
+    for (const o of others) {
+      const mx = [m.x, m.x + m.w / 2, m.x + m.w];
+      const ox = [o.x, o.x + o.w / 2, o.x + o.w];
+      for (const a of mx) for (const b of ox) if (Math.abs(a - b) < 0.5)
+        push({ axis: "x", at: a, from: Math.min(m.y, o.y), to: Math.max(m.y + m.h, o.y + o.h) });
+      const my = [m.y, m.y + m.h / 2, m.y + m.h];
+      const oy = [o.y, o.y + o.h / 2, o.y + o.h];
+      for (const a of my) for (const b of oy) if (Math.abs(a - b) < 0.5)
+        push({ axis: "y", at: a, from: Math.min(m.x, o.x), to: Math.max(m.x + m.w, o.x + o.w) });
+    }
+  }
+  return out;
+}
+
+export function touchesAny(moving, others) {
+  return adjacency([...moving, ...others]).some(
+    (e) => moving.some((m) => m.id === e.from) !== moving.some((m) => m.id === e.to),
+  );
 }
 
 // 整体平移，让本机第一块屏的左上角在 (0,0)，和系统主显示器的约定一样
@@ -152,7 +225,7 @@ export function normalize(rects, localDev) {
 }
 
 // 默认排法：按电脑一字排开，再把没挨上的吸回来
-export function defaultRects(devices) {
+export function defaultRects(devices, unit = byDev) {
   const offsets = {};
   let cursor = 0;
   for (const d of devices) {
@@ -162,5 +235,6 @@ export function defaultRects(devices) {
     cursor += maxX - minX;
   }
   const local = devices.find((d) => d.local)?.id ?? devices[0]?.id;
-  return normalize(reconnect(displayRects(devices, offsets), local), local);
+  const rects = displayRects(devices, offsets);
+  return normalize(reconnect(rects, unit(rects.find((r) => r.dev === local)), unit), local);
 }

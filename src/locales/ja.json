@@ -31,11 +31,20 @@
   "trayQuit": "終了",
   "trayTip": "トレイアイコン（プレビューでの再現）",
   "trayCollab": "共有モード",
-  "trayTipOn": "MultiDesk：オン",
-  "trayTipOff": "MultiDesk：オフ",
+  "trayTipOn": "UltraLinking：オン",
+  "trayTipOff": "UltraLinking：オフ",
   "zoomIn": "拡大",
   "zoomOut": "縮小",
   "fit": "すべて表示",
   "mapHint": "空いている所をドラッグで移動、スクロールかピンチで拡大縮小",
-  "displays": "{n} 画面"
+  "displays": "{n} 画面",
+  "group": "選択したコンピュータをグループ化",
+  "ungroup": "グループ解除",
+  "groupName": "グループ {n}",
+  "groupHint": "Shift か ⌘ を押しながら複数のコンピュータをクリックすると、グループにして一緒に動かせます。",
+  "renameHint": "ダブルクリックで名前を変更",
+  "linkOn": "{a} と {b} はつながっています。クリックで切断すると、この辺をポインタが通らなくなります。",
+  "linkOff": "{a} と {b} は切断されています。クリックで再接続します。",
+  "routeOff": "切断中",
+  "isolatedWarn": "{name} の辺がすべて切断されていて、ポインタが届きません"
 }

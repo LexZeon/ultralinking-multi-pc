@@ -31,11 +31,20 @@
   "trayQuit": "退出",
   "trayTip": "托盘图标（预览里模拟）",
   "trayCollab": "协同模式",
-  "trayTipOn": "多桌面协同：已开启",
-  "trayTipOff": "多桌面协同：已关闭",
+  "trayTipOn": "UltraLinking：已开启",
+  "trayTipOff": "UltraLinking：已关闭",
   "zoomIn": "放大",
   "zoomOut": "缩小",
   "fit": "显示全部",
   "mapHint": "拖动空白处移动视角，滚轮或双指缩放",
-  "displays": "{n} 块屏"
+  "displays": "{n} 块屏",
+  "group": "把选中的电脑编组",
+  "ungroup": "取消编组",
+  "groupName": "组 {n}",
+  "groupHint": "按住 Shift 或 ⌘ 点选几台电脑，可以编成一组，一起移动。",
+  "renameHint": "双击改名",
+  "linkOn": "{a} 和 {b} 连着。点一下断开，鼠标就不会从这条边穿过去。",
+  "linkOff": "{a} 和 {b} 已断开。点一下重新连上。",
+  "routeOff": "已断开",
+  "isolatedWarn": "{name} 的边都断开了，鼠标过不去"
 }

@@ -31,11 +31,20 @@
   "trayQuit": "Quit",
   "trayTip": "Tray icon (simulated in preview)",
   "trayCollab": "Shared control",
-  "trayTipOn": "MultiDesk: on",
-  "trayTipOff": "MultiDesk: off",
+  "trayTipOn": "UltraLinking: on",
+  "trayTipOff": "UltraLinking: off",
   "zoomIn": "Zoom in",
   "zoomOut": "Zoom out",
   "fit": "Show all",
   "mapHint": "Drag empty space to pan; scroll or pinch to zoom",
-  "displays": "{n} displays"
+  "displays": "{n} displays",
+  "group": "Group selected computers",
+  "ungroup": "Ungroup",
+  "groupName": "Group {n}",
+  "groupHint": "Shift- or ⌘-click several computers to group them so they move together.",
+  "renameHint": "Double-click to rename",
+  "linkOn": "{a} and {b} are linked. Click to unlink so the pointer won't cross this edge.",
+  "linkOff": "{a} and {b} are unlinked. Click to link again.",
+  "routeOff": "Unlinked",
+  "isolatedWarn": "Every edge of {name} is unlinked, so the pointer can't reach it"
 }

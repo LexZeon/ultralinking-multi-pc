@@ -1,6 +1,6 @@
 import * as api from "./api.js";
 import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.js";
-import { adjacency, isConnected, normalize, defaultRects, reconnect, displayRects, offsetsOf, snapGroup, shift } from "./layout.js";
+import { adjacency, isConnected, isolated, normalize, defaultRects, reconnect, displayRects, offsetsOf, snapGroup, shift, liveSnap, touchesAny } from "./layout.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -14,7 +14,10 @@ const MAX_SCALE = 0.6;
 let devices = [];
 let rects = []; // 每块显示器一个矩形：{ id, dev, di, x, y, w, h }
 let saved = "";
-let selected = null; // 选中的电脑 id
+let selected = new Set(); // 选中的电脑 id（Shift/⌘ 可多选）
+let focus = null; // 侧栏「鼠标走向」显示哪台
+let groups = []; // [{ id, name, members: [电脑 id] }]，组内一起移动
+let disabled = new Set(); // 被手动断开的连接，"屏id|屏id"
 let view = { scale: 0.1, ox: 0, oy: 0 };
 let autoFit = true; // 用户没动过视角时，窗口变化自动适配
 let collab = false;
@@ -25,9 +28,12 @@ async function init() {
   await setupLang();
   devices = await api.listDevices();
   const stored = await api.loadLayout();
+  groups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+  disabled = new Set(stored?.links?.disabled ?? []);
   rects = mergeLayout(stored, devices);
   saved = stored ? key() : ""; // 还没保存过时，默认排法算「未保存」
-  selected = devices.find((d) => d.local)?.id ?? devices[0]?.id;
+  focus = devices.find((d) => d.local)?.id ?? devices[0]?.id;
+  selected = new Set([focus]);
   setCollab(await api.getCollabMode(), false);
   api.onCollabModeChanged((on) => setCollab(on, false));
   if (!api.inTauri) setupFakeTray();
@@ -43,7 +49,7 @@ async function init() {
 
 const devIndex = (id) => devices.findIndex((d) => d.id === id);
 const localDev = () => devices.find((d) => d.local)?.id ?? devices[0]?.id;
-const key = () => JSON.stringify(offsetsOf(devices, rects));
+const key = () => JSON.stringify([offsetsOf(devices, rects), groups, [...disabled].sort()]);
 
 // 读已保存的布局。v2 存每台电脑的偏移；v1（按电脑一块屏）的 x/y 正好也是偏移，直接沿用。
 // 新出现的电脑放到最右边，再吸回主群。
@@ -153,6 +159,10 @@ function setupMap() {
 // 渲染分两步：build() 只在结构变化时重建元素（换语言、选中、拖完）；
 // place() 只改位置和大小，平移缩放时每帧最多跑一次，不碰 DOM 结构。
 const els = new Map(); // rect id → 元素
+let linkEls = []; // [{ el, line, e }] 跨电脑的连接点
+let frameEls = []; // [{ el, g }] 分组外框
+let guideEls = []; // 参考线
+let guides = []; // 当前要画的参考线（世界坐标）
 let frame = 0;
 let zoomText = "";
 
@@ -176,7 +186,7 @@ function build() {
     const multi = d.displays.length > 1;
     const el = document.createElement("div");
     el.className = `monitor d${r.di}`;
-    el.classList.toggle("selected", r.dev === selected);
+    el.classList.toggle("selected", selected.has(r.dev));
     el.classList.toggle("offline", !d.online);
     el.dataset.id = r.id;
     el.innerHTML = `<span class="art a${(n - 1) % 5}"></span><span class="num"></span>
@@ -192,22 +202,117 @@ function build() {
     frag.appendChild(el);
   }
   stage.prepend(frag);
+  buildOverlays();
   place();
+}
+
+// —— 连接点和分组外框：只在结构变化时重建 ——
+function buildOverlays() {
+  linkEls.forEach(({ el, line }) => (el.remove(), line.remove()));
+  frameEls.forEach(({ el }) => el.remove());
+  linkEls = [];
+  frameEls = [];
+  const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
+  for (const e of adjacency(rects)) {
+    if (devOf[e.from] === devOf[e.to]) continue; // 电脑内部的屏之间由系统处理
+    const off = disabled.has(linkKey(e.from, e.to));
+    const line = document.createElement("div");
+    line.className = `link-line ${e.side === "right" ? "v" : "h"}${off ? " off" : ""}`;
+    const el = document.createElement("button");
+    el.className = `link${off ? " off" : ""}`;
+    el.title = t(off ? "linkOff" : "linkOn", { a: screenName(e.from), b: screenName(e.to) });
+    el.setAttribute("aria-label", el.title);
+    el.setAttribute("aria-pressed", String(!off));
+    el.innerHTML = off
+      ? `<svg viewBox="0 0 20 20"><path d="M8 6.5 9.5 5a3.2 3.2 0 0 1 4.5 4.5L12.5 11M7.5 9 6 10.5A3.2 3.2 0 0 0 10.5 15L12 13.5M4 4l12 12"/></svg>`
+      : `<svg viewBox="0 0 20 20"><path d="m9 6.5 1-1a3.2 3.2 0 0 1 4.5 4.5l-1 1M11 13.5l-1 1A3.2 3.2 0 0 1 5.5 10l1-1M8 12l4-4"/></svg>`;
+    el.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    el.addEventListener("click", () => toggleLink(e.from, e.to));
+    stage.append(line, el);
+    linkEls.push({ el, line, e });
+  }
+  for (const g of groups) {
+    const el = document.createElement("div");
+    el.className = "group-frame";
+    el.innerHTML = `<span class="group-name"></span>`;
+    el.querySelector(".group-name").textContent = g.name;
+    stage.prepend(el);
+    frameEls.push({ el, g });
+  }
 }
 
 function place() {
   const k = view.scale;
+  const X = (x) => view.ox + x * k;
+  const Y = (y) => view.oy + y * k;
   for (const r of rects) {
     const el = els.get(r.id);
     if (!el) continue;
     const w = r.w * k;
     const h = r.h * k;
-    el.style.transform = `translate3d(${view.ox + r.x * k}px, ${view.oy + r.y * k}px, 0)`;
+    el.style.transform = `translate3d(${X(r.x)}px, ${Y(r.y)}px, 0)`;
     el.style.width = `${w}px`;
     el.style.height = `${h}px`;
     el.classList.toggle("small", w < 210);
     el.classList.toggle("tiny", w < 90 || h < 56);
   }
+  const byId = Object.fromEntries(rects.map((r) => [r.id, r]));
+  for (const { el, line, e } of linkEls) {
+    const a = byId[e.from];
+    const b = byId[e.to];
+    let x, y, len;
+    if (e.side === "right") {
+      const top = Math.max(a.y, b.y);
+      x = a.x + a.w;
+      y = top + e.shared / 2;
+      len = e.shared * k;
+      line.style.transform = `translate3d(${X(x) - 1}px, ${Y(top)}px, 0)`;
+      line.style.height = `${len}px`;
+    } else {
+      const left = Math.max(a.x, b.x);
+      x = left + e.shared / 2;
+      y = a.y + a.h;
+      len = e.shared * k;
+      line.style.transform = `translate3d(${X(left)}px, ${Y(y) - 1}px, 0)`;
+      line.style.width = `${len}px`;
+    }
+    el.style.transform = `translate3d(${X(x) - 13}px, ${Y(y) - 13}px, 0)`;
+  }
+  for (const { el, g } of frameEls) {
+    const rs = rects.filter((r) => g.members.includes(r.dev));
+    if (!rs.length) continue;
+    const pad = 14;
+    const x0 = X(Math.min(...rs.map((r) => r.x))) - pad;
+    const y0 = Y(Math.min(...rs.map((r) => r.y))) - pad;
+    const x1 = X(Math.max(...rs.map((r) => r.x + r.w))) + pad;
+    const y1 = Y(Math.max(...rs.map((r) => r.y + r.h))) + pad;
+    el.style.transform = `translate3d(${x0}px, ${y0}px, 0)`;
+    el.style.width = `${x1 - x0}px`;
+    el.style.height = `${y1 - y0}px`;
+  }
+  // 参考线：元素池，够用就复用
+  while (guideEls.length < guides.length) {
+    const el = document.createElement("div");
+    el.className = "guide";
+    stage.append(el);
+    guideEls.push(el);
+  }
+  guideEls.forEach((el, i) => {
+    const g = guides[i];
+    el.hidden = !g;
+    if (!g) return;
+    if (g.axis === "x") {
+      el.className = "guide v";
+      el.style.transform = `translate3d(${X(g.at) - 0.5}px, ${Y(g.from) - 12}px, 0)`;
+      el.style.height = `${(g.to - g.from) * k + 24}px`;
+      el.style.width = "";
+    } else {
+      el.className = "guide h";
+      el.style.transform = `translate3d(${X(g.from) - 12}px, ${Y(g.at) - 0.5}px, 0)`;
+      el.style.width = `${(g.to - g.from) * k + 24}px`;
+      el.style.height = "";
+    }
+  });
   const z = `${Math.round((k / 0.1) * 100)}%`;
   if (zoomText !== z) $("zoom-level").textContent = zoomText = z;
 }
@@ -220,47 +325,140 @@ function moving() {
   movingTimer = setTimeout(() => stage.classList.remove("moving"), 120);
 }
 
-// 拖一块屏 = 拖它所属的整台电脑（电脑内部的屏怎么摆由系统设置决定）
+// —— 选择 ——
+function select(dev, additive) {
+  if (additive) {
+    if (selected.has(dev) && selected.size > 1) selected.delete(dev);
+    else selected.add(dev);
+  } else {
+    selected = new Set([dev]);
+  }
+  focus = dev;
+}
+
+// 拖一块屏 = 拖它所属的整台电脑（电脑内部的屏怎么摆由系统设置决定）；编了组就整组一起拖。
+// 拖动中靠近别的屏的边、边线对齐、中线对齐时会轻轻吸住，并画出参考线。
+const SNAP_PX = 10;
 function startDrag(e, r) {
   e.preventDefault();
   e.stopPropagation();
-  selected = r.dev;
-  const group = rects.filter((x) => x.dev === r.dev);
+  const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+  if (additive) {
+    select(r.dev, true);
+    render();
+    return;
+  }
+  if (!selected.has(r.dev) || selected.size > 1) select(r.dev, false);
+  focus = r.dev;
+  const u = unit(r);
+  const group = rects.filter((x) => unit(x) === u);
+  const others = rects.filter((x) => unit(x) !== u);
   const gEls = group.map((g) => els.get(g.id));
-  gEls.forEach((el) => el.classList.add("dragging"));
-  els.forEach((m) => m.classList.toggle("selected", gEls.includes(m)));
+  els.forEach((m, id) => m.classList.toggle("selected", selected.has(rects.find((x) => x.id === id)?.dev)));
+  stage.classList.add("dragging-any");
   const target = e.currentTarget;
   target.setPointerCapture(e.pointerId);
   const start = { px: e.clientX, py: e.clientY, pos: group.map((g) => ({ x: g.x, y: g.y })) };
+  let movedAny = false;
   const move = (ev) => {
     const dx = (ev.clientX - start.px) / view.scale;
     const dy = (ev.clientY - start.py) / view.scale;
+    if (!movedAny && Math.hypot(ev.clientX - start.px, ev.clientY - start.py) < 3) return;
+    if (!movedAny) gEls.forEach((el) => el.classList.add("dragging"));
+    movedAny = true;
     group.forEach((g, i) => {
-      g.x = Math.round(start.pos[i].x + dx);
-      g.y = Math.round(start.pos[i].y + dy);
+      g.x = start.pos[i].x + dx;
+      g.y = start.pos[i].y + dy;
     });
+    const snapped = liveSnap(group, others, SNAP_PX / view.scale);
+    shift(group, snapped);
+    guides = snapped.guides;
     schedule();
   };
   const up = () => {
     target.removeEventListener("pointermove", move);
     target.removeEventListener("pointerup", up);
     target.removeEventListener("pointercancel", up);
-    shift(group, snapGroup(group, rects.filter((o) => o.dev !== r.dev)));
+    stage.classList.remove("dragging-any");
+    guides = [];
+    gEls.forEach((el) => el.classList.remove("dragging"));
+    if (!movedAny) {
+      render();
+      return;
+    }
+    // 松手时没贴着任何屏，就贴到最近的边上
+    if (!touchesAny(group, others)) shift(group, snapGroup(group, others));
     // 让视角跟着 normalize 的平移，画面不跳
     const before = rects.find((x) => x.dev === localDev() && x.di === 0);
     const bx = before.x;
     const by = before.y;
-    rects = normalize(reconnect(rects, r.dev), localDev());
+    rects = normalize(reconnect(rects, u, unit), localDev());
     view.ox += bx * view.scale;
     view.oy += by * view.scale;
-    gEls.forEach((el) => el.classList.remove("dragging"));
-    // 先在旧元素上放到吸附后的位置（带动画），再刷新侧栏；元素结构没变，不用重建
+    buildOverlays();
     place();
     renderSide();
   };
   target.addEventListener("pointermove", move);
   target.addEventListener("pointerup", up);
   target.addEventListener("pointercancel", up);
+}
+
+// —— 连接：两块屏挨着就默认连着；点连接点可以断开，鼠标就不会从这条边穿过去 ——
+function linkKey(a, b) {
+  return a < b ? `${a}|${b}` : `${b}|${a}`;
+}
+const blocked = (a, b) => disabled.has(linkKey(a, b));
+
+function toggleLink(a, b) {
+  const k = linkKey(a, b);
+  if (disabled.has(k)) disabled.delete(k);
+  else disabled.add(k);
+  buildOverlays();
+  place();
+  renderSide();
+}
+
+// —— 分组：组内的电脑一起移动 ——
+function unit(r) {
+  const g = groups.find((g) => g.members.includes(r.dev));
+  return g ? g.id : r.dev;
+}
+
+function makeGroup() {
+  const members = [...selected];
+  groups = groups
+    .map((g) => ({ ...g, members: g.members.filter((m) => !members.includes(m)) }))
+    .filter((g) => g.members.length > 1);
+  let n = 1;
+  while (groups.some((g) => g.name === t("groupName", { n }))) n++;
+  groups.push({ id: `g${Date.now().toString(36)}`, name: t("groupName", { n }), members });
+  rects = normalize(reconnect(rects, unit(rects[0]), unit), localDev());
+  render();
+}
+
+function ungroup(id) {
+  groups = groups.filter((g) => g.id !== id);
+  render();
+}
+
+function renameGroup(g, nameEl) {
+  const input = document.createElement("input");
+  input.className = "group-input";
+  input.value = g.name;
+  input.maxLength = 40;
+  nameEl.replaceWith(input);
+  input.focus();
+  input.select();
+  const done = (ok) => {
+    if (ok && input.value.trim()) g.name = input.value.trim();
+    render();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") done(true);
+    if (e.key === "Escape") done(false);
+  });
+  input.addEventListener("blur", () => done(true));
 }
 
 function nameOf(id) {
@@ -274,64 +472,107 @@ function screenName(rectId) {
   return d.displays.length > 1 ? `${d.name} · ${d.displays[r.di].name}` : d.name;
 }
 
+function deviceRow(d) {
+  const i = devIndex(d.id);
+  const li = document.createElement("li");
+  li.className = "dev";
+  li.classList.toggle("selected", selected.has(d.id));
+  li.tabIndex = 0;
+  li.setAttribute("aria-selected", String(selected.has(d.id)));
+  li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${t(d.online ? "online" : "offline")}"></span>`;
+  li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
+  if (d.displays.length > 1) {
+    const c = document.createElement("span");
+    c.className = "count";
+    c.textContent = t("displays", { n: d.displays.length });
+    li.querySelector(".dn").after(c);
+  }
+  const pick = (e) => {
+    select(d.id, e.shiftKey || e.metaKey || e.ctrlKey);
+    render();
+  };
+  li.addEventListener("click", pick);
+  li.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick(e)));
+  return li;
+}
+
 function renderSide() {
   const list = $("device-list");
   list.replaceChildren();
-  devices.forEach((d, i) => {
-    const li = document.createElement("li");
-    li.classList.toggle("selected", d.id === selected);
-    li.tabIndex = 0;
-    li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${t(d.online ? "online" : "offline")}"></span>`;
-    li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
-    if (d.displays.length > 1) {
-      const c = document.createElement("span");
-      c.className = "count";
-      c.textContent = t("displays", { n: d.displays.length });
-      li.querySelector(".dn").after(c);
+  for (const g of groups) {
+    const head = document.createElement("li");
+    head.className = "group-head";
+    head.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="3"/></svg><span class="gname"></span><button class="icon-btn small-btn"><svg viewBox="0 0 20 20"><path d="M6 6l8 8M14 6l-8 8"/></svg></button>`;
+    const nameEl = head.querySelector(".gname");
+    nameEl.textContent = g.name;
+    nameEl.title = t("renameHint");
+    nameEl.addEventListener("dblclick", () => renameGroup(g, nameEl));
+    const x = head.querySelector("button");
+    x.title = t("ungroup");
+    x.setAttribute("aria-label", t("ungroup"));
+    x.addEventListener("click", () => ungroup(g.id));
+    list.appendChild(head);
+    for (const m of g.members) {
+      const d = devices[devIndex(m)];
+      if (d) list.appendChild(deviceRow(d)).classList.add("in-group");
     }
-    const pick = () => {
-      selected = d.id;
-      render();
-    };
-    li.addEventListener("click", pick);
-    li.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick()));
-    list.appendChild(li);
-  });
+  }
+  for (const d of devices) if (!groups.some((g) => g.members.includes(d.id))) list.appendChild(deviceRow(d));
+
+  const gb = $("group-btn");
+  const canGroup = selected.size > 1 && !groups.some((g) => [...selected].every((s) => g.members.includes(s)) && g.members.length === selected.size);
+  gb.hidden = !canGroup;
+  $("group-hint").hidden = canGroup || groups.length > 0;
 
   const edges = $("edges");
   edges.replaceChildren();
   const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
   // 只列跨电脑的路线；同一台电脑内部的屏之间由系统处理
-  const adj = adjacency(rects).filter(
-    (e) => devOf[e.from] !== devOf[e.to] && (devOf[e.from] === selected || devOf[e.to] === selected),
-  );
-  const selMulti = devices[devIndex(selected)]?.displays.length > 1;
+  const adj = adjacency(rects).filter((e) => devOf[e.from] !== devOf[e.to] && (devOf[e.from] === focus || devOf[e.to] === focus));
+  const selMulti = devices[devIndex(focus)]?.displays.length > 1;
   if (adj.length === 0) {
     const li = document.createElement("li");
     li.className = "muted";
-    li.textContent = t("noNeighbor", { name: nameOf(selected) });
+    li.textContent = t("noNeighbor", { name: nameOf(focus) });
     edges.appendChild(li);
   }
   for (const e of adj) {
-    const fromSel = devOf[e.from] === selected;
+    const fromSel = devOf[e.from] === focus;
     const mine = fromSel ? e.from : e.to;
     const side = fromSel ? e.side : OPPOSITE[e.side];
     const other = fromSel ? e.to : e.from;
+    const off = blocked(e.from, e.to);
     const li = document.createElement("li");
+    li.className = off ? "off" : "";
+    const btn = document.createElement("button");
+    btn.className = "route";
+    btn.setAttribute("aria-pressed", String(!off));
+    btn.title = t(off ? "linkOff" : "linkOn", { a: screenName(mine), b: screenName(other) });
     const here = selMulti ? rects.find((x) => x.id === mine) : null;
-    li.textContent = (here ? devices[devIndex(selected)].displays[here.di].name + " · " : "") + t("exit", { side: t(SIDE_KEY[side]) });
+    btn.textContent = (here ? devices[devIndex(focus)].displays[here.di].name + " · " : "") + t("exit", { side: t(SIDE_KEY[side]) });
     const b = document.createElement("b");
     b.textContent = screenName(other);
-    li.append(b);
+    btn.append(b);
+    if (off) {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = t("routeOff");
+      btn.append(tag);
+    }
+    btn.addEventListener("click", () => toggleLink(e.from, e.to));
+    li.append(btn);
     edges.appendChild(li);
   }
 
   const dirty = key() !== saved;
-  const connected = isConnected(rects);
+  const lonely = isolated(rects, localDev(), blocked);
   const status = $("status");
   status.className = "status";
-  if (!connected) {
+  if (!isConnected(rects)) {
     status.textContent = t("disconnected");
+    status.classList.add("warn");
+  } else if (lonely.length) {
+    status.textContent = t("isolatedWarn", { name: lonely.map(nameOf).join("、") });
     status.classList.add("warn");
   } else if (dirty) {
     status.textContent = t("dirty");
@@ -339,7 +580,7 @@ function renderSide() {
     status.textContent = t("saved");
     status.classList.add("ok");
   }
-  $("save").disabled = !dirty || !connected;
+  $("save").disabled = !dirty || !isConnected(rects);
 }
 
 function setCollab(on, push = true) {
@@ -352,17 +593,23 @@ function setCollab(on, push = true) {
 }
 
 $("collab").addEventListener("change", (e) => setCollab(e.target.checked));
+$("group-btn").addEventListener("click", makeGroup);
 
 $("save").addEventListener("click", async () => {
   const offsets = offsetsOf(devices, rects);
   // v2：每台电脑一个偏移；电脑内部的屏位置来自系统。pose 留给以后的 VR/AR 版（三维位置和朝向）。
-  await api.saveLayout({ version: 2, devices: devices.map((d) => ({ id: d.id, ...offsets[d.id], pose: null })) });
+  await api.saveLayout({
+    version: 2,
+    devices: devices.map((d) => ({ id: d.id, ...offsets[d.id], pose: null })),
+    groups,
+    links: { disabled: [...disabled].sort() },
+  });
   saved = key();
   renderSide();
 });
 
 $("reset").addEventListener("click", () => {
-  rects = defaultRects(devices);
+  rects = defaultRects(devices, unit);
   autoFit = true;
   fitView();
   render();
