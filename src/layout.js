@@ -68,6 +68,50 @@ export function adjacency(rects) {
   return edges;
 }
 
+// 拖走一块后，可能有别的电脑和大家断开了（比如原来夹在中间的那块被拖走）。
+// 像系统显示器设置一样，把断开的电脑就近吸回到主群上。anchorId 那块所在的群不动。
+export function reconnect(rects, anchorId) {
+  const out = rects.map((r) => ({ ...r }));
+  for (let guard = 0; guard < out.length; guard++) {
+    const group = component(out, anchorId);
+    if (group.size === out.length) break;
+    // 离主群最近的那块先吸回去
+    const inGroup = out.filter((r) => group.has(r.id));
+    const loose = out
+      .filter((r) => !group.has(r.id))
+      .map((r) => ({ r, d: Math.min(...inGroup.map((g) => gap(r, g))) }))
+      .sort((a, b) => a.d - b.d)[0].r;
+    const others = out.filter((o) => o !== loose);
+    Object.assign(loose, snap(loose, inGroup.length ? inGroup : others, 0));
+    // snap 只避开主群，确认不和其他散块重叠
+    if (others.some((o) => overlaps(loose, o))) Object.assign(loose, snap(loose, others, 0));
+  }
+  return out;
+}
+
+function gap(a, b) {
+  const dx = Math.max(0, Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w));
+  const dy = Math.max(0, Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h));
+  return Math.hypot(dx, dy);
+}
+
+function component(rects, startId) {
+  const edges = adjacency(rects);
+  const seen = new Set([startId]);
+  const stack = [startId];
+  while (stack.length) {
+    const cur = stack.pop();
+    for (const e of edges) {
+      const next = e.from === cur ? e.to : e.to === cur ? e.from : null;
+      if (next && !seen.has(next)) {
+        seen.add(next);
+        stack.push(next);
+      }
+    }
+  }
+  return seen;
+}
+
 export function isConnected(rects) {
   if (rects.length <= 1) return true;
   const edges = adjacency(rects);

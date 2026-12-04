@@ -1,6 +1,6 @@
 import * as api from "./api.js";
 import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.js";
-import { snap, adjacency, isConnected, normalize, defaultLayout } from "./layout.js";
+import { snap, adjacency, isConnected, normalize, defaultLayout, reconnect } from "./layout.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -112,7 +112,7 @@ function startDrag(e, r, el) {
     const others = rects.filter((o) => o !== r);
     Object.assign(r, snap(r, others));
     const local = devices.find((d) => d.local)?.id;
-    rects = normalize(rects, local);
+    rects = normalize(reconnect(rects, r.id), local);
     render();
   };
   el.addEventListener("pointermove", move);
