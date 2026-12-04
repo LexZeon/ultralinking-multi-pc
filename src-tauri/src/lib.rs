@@ -1,6 +1,7 @@
 //! 原型后端：托盘菜单、协同模式开关、模拟设备、布局读写。
 //! 真实的设备发现与连接还没做，`mock_devices()` 以后换成局域网发现的结果。
 
+pub mod cli;
 mod i18n;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use tauri::{
 };
 
 #[derive(Serialize, Clone)]
-struct Device {
+pub struct Device {
     id: String,
     name: String,
     os: String,
@@ -49,7 +50,7 @@ struct AppState {
     items: Mutex<Option<TrayItems>>,
 }
 
-fn mock_devices() -> Vec<Device> {
+pub fn mock_devices() -> Vec<Device> {
     let d = |id: &str, name: &str, os: &str, w, h, online, local| Device {
         id: id.into(),
         name: name.into(),

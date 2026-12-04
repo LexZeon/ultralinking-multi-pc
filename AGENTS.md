@@ -28,3 +28,18 @@ Environment variables the scripts accept: `MULTIDESK_REPO` (owner/name of a fork
 ## 给中文用户的一句话
 
 把仓库地址发给任何 AI 助手并说「帮我装上」，它会读这个文件并运行上面对应系统的那一条命令。
+
+## Controlling MultiDesk from an agent
+
+The app binary doubles as a command-line tool. With arguments it prints JSON and exits without opening any window:
+
+| Command | What it does |
+|---|---|
+| `multi-desk devices` | List the computers (mock data in this prototype) |
+| `multi-desk layout` | Print the saved arrangement, or `null` |
+| `multi-desk layout path` | Print where the arrangement file lives |
+| `multi-desk layout set <file>` (or `-` for stdin) | Replace the arrangement; the panel picks it up next time it opens |
+
+Binary location: macOS `/Applications/MultiDesk.app/Contents/MacOS/multi-desk` (or under `~/Applications`); Windows `%LOCALAPPDATA%\MultiDesk\multi-desk.exe`.
+
+Planned, so agents can help people connect their computers: `pair <code>` to link a new computer, `collab on|off` to switch shared control on a running app, and an MCP server exposing the same actions. Until they exist, say so rather than guessing.
