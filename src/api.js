@@ -80,6 +80,11 @@ export function onPanelShown(cb) {
   if (inTauri) tauri.event.listen("panel-shown", () => cb());
 }
 
+// 托盘菜单选了「打开排列…」或「打开总览…」
+export function onOpenView(cb) {
+  if (inTauri) tauri.event.listen("open-view", (e) => cb(e.payload));
+}
+
 // 托盘菜单里切换了协同模式时，通知面板同步
 export function onCollabModeChanged(cb) {
   if (inTauri) tauri.event.listen("collab-mode-changed", (e) => cb(e.payload));

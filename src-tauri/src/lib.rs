@@ -43,6 +43,7 @@ type Layout = serde_json::Value;
 struct TrayItems {
     toggle: CheckMenuItem<Wry>,
     open: MenuItem<Wry>,
+    overview: MenuItem<Wry>,
     quit: MenuItem<Wry>,
 }
 
@@ -171,6 +172,7 @@ fn set_language(app: AppHandle, lang: String) {
     if let Some(items) = state.items.lock().unwrap().as_ref() {
         let _ = items.toggle.set_text(i18n::t(&l, "trayCollab"));
         let _ = items.open.set_text(i18n::t(&l, "trayOpen"));
+        let _ = items.overview.set_text(i18n::t(&l, "trayOverview"));
         let _ = items.quit.set_text(i18n::t(&l, "trayQuit"));
     }
     *state.lang.lock().unwrap() = l;
@@ -231,12 +233,14 @@ pub fn run() {
             let l = app.state::<AppState>().lang.lock().unwrap().clone();
             let toggle = CheckMenuItem::with_id(app, "toggle", i18n::t(&l, "trayCollab"), true, false, None::<&str>)?;
             let open = MenuItem::with_id(app, "open", i18n::t(&l, "trayOpen"), true, None::<&str>)?;
+            let overview = MenuItem::with_id(app, "overview", i18n::t(&l, "trayOverview"), true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", i18n::t(&l, "trayQuit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &open, &sep, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &sep, &quit])?;
             *app.state::<AppState>().items.lock().unwrap() = Some(TrayItems {
                 toggle: toggle.clone(),
                 open: open.clone(),
+                overview: overview.clone(),
                 quit: quit.clone(),
             });
 
@@ -250,7 +254,11 @@ pub fn run() {
                         let on = !*app.state::<AppState>().collab.lock().unwrap();
                         apply_collab(app, on);
                     }
-                    "open" => show_panel(app),
+                    "open" | "overview" => {
+                        show_panel(app);
+                        let view = if event.id.as_ref() == "open" { "arrange" } else { "overview" };
+                        let _ = app.emit("open-view", view);
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })

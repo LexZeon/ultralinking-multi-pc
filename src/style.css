@@ -279,3 +279,28 @@ body.reduce-transparency .glass { background: var(--win); backdrop-filter: none;
 /* —— 地图上的轻提示 —— */
 .toast { position: absolute; left: 50%; bottom: 36px; transform: translateX(-50%); z-index: 12; max-width: min(520px, 80%); padding: 9px 16px; border-radius: 14px; font-size: 13px; color: var(--label); pointer-events: none; }
 .toast[hidden] { display: none; }
+
+/* —— 两个页面：排列（摆放、谁挨着谁）和总览（看全局、直接操控）——
+   切换器是功能层，用玻璃；两页共用同一张画布，内容层的样式不变 */
+.views { display: inline-flex; gap: 2px; padding: 3px; border-radius: 12px; margin-bottom: 14px; }
+.views button {
+  border: 0; background: transparent; color: var(--label-2); font-family: inherit; font-size: 12px; font-weight: 500; line-height: 1;
+  padding: 6px 14px; border-radius: 9px; cursor: pointer; transition: background .2s, color .2s;
+}
+.views button[aria-selected="true"] { background: light-dark(#fff, #48484a); color: var(--label); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.views button:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 1px; }
+body.view-arrange .only-overview, body.view-overview .only-arrange { display: none !important; }
+body.view-overview .link, body.view-overview .guide { display: none; }
+body.view-overview .link-line:not(.off) { opacity: .55; }
+body.view-overview .monitor { cursor: pointer; }
+body.view-overview .monitor:not(.offline):hover { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 60%, transparent), 0 24px 40px -18px rgba(20,20,40,.35); }
+body.view-overview .monitor.offline { cursor: not-allowed; }
+.devices .ctl {
+  margin-left: 4px; border: 0; border-radius: 7px; padding: 3px 9px; font-size: 11px; cursor: pointer;
+  background: var(--fill-2); color: var(--label);
+}
+.devices .ctl:hover { background: var(--accent); color: #fff; }
+.devices .ctl:disabled { opacity: .4; cursor: default; background: var(--fill-2); color: var(--label-2); }
+body.view-arrange .devices .ctl { display: none; }
+body.view-overview .devices .count { display: none; }
+.devices .ctl[hidden] { display: none; }

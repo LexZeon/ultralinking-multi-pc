@@ -22,6 +22,10 @@ let view = { scale: 0.1, ox: 0, oy: 0 };
 let autoFit = true; // 用户没动过视角时，窗口变化自动适配
 let collab = false;
 let stageBox = { left: 0, top: 0 }; // 缓存，避免滚轮事件里强制排版
+// 两个页面共用一张画布：排列（摆放、谁挨着谁）和总览（看全局、直接操控所有电脑）。各记各的视角。
+const VIEWS = ["arrange", "overview"];
+let mode = "arrange";
+const cams = {};
 
 async function init() {
   if (api.inTauri) document.body.classList.add("native");
@@ -41,6 +45,7 @@ async function init() {
   maybeTrayHint();
   if (!api.inTauri) setupFakeTray();
   setupMap();
+  setupViews();
   fitView();
   render();
   new ResizeObserver(() => {
@@ -102,17 +107,62 @@ function mergeLayout(stored, devs) {
   return normalize(displayRects(devs, offsets), localDev());
 }
 
+// —— 两个页面 ——
+function viewFromHash() {
+  const v = location.hash.slice(1);
+  return VIEWS.includes(v) ? v : null;
+}
+
+function setupViews() {
+  for (const b of document.querySelectorAll(".views button")) b.addEventListener("click", () => setView(b.dataset.view));
+  // 左右方向键在切换器里换页（标签页的常规键盘操作）
+  $("tab-arrange").parentElement.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const next = VIEWS[(VIEWS.indexOf(mode) + 1) % VIEWS.length];
+    setView(next);
+    $(`tab-${next}`).focus();
+  });
+  window.addEventListener("hashchange", () => viewFromHash() && setView(viewFromHash(), false));
+  api.onOpenView((v) => VIEWS.includes(v) && setView(v));
+  setView(viewFromHash() ?? "arrange", false, true);
+}
+
+function setView(next, push = true, first = false) {
+  if (next === mode && !first) return;
+  if (!first) cams[mode] = { view: { ...view }, autoFit };
+  mode = next;
+  document.body.classList.toggle("view-arrange", mode === "arrange");
+  document.body.classList.toggle("view-overview", mode === "overview");
+  for (const b of document.querySelectorAll(".views button")) {
+    const on = b.dataset.view === mode;
+    b.setAttribute("aria-selected", String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
+  if (push && location.hash !== "#" + mode) history.replaceState(null, "", "#" + mode);
+  if (first) return;
+  guides = [];
+  const cam = cams[mode];
+  if (cam && !cam.autoFit) {
+    view = { ...cam.view };
+    autoFit = false;
+  } else {
+    autoFit = true;
+    fitView();
+  }
+  render();
+}
+
 // —— 视角：像地图一样缩放和平移 ——
-function fitView() {
+function fitView(only = rects, maxScale = 0.14) {
   const pad = 56;
   const W = stage.clientWidth;
   const H = stage.clientHeight;
-  if (!W || !H || !rects.length) return;
-  const minX = Math.min(...rects.map((r) => r.x));
-  const minY = Math.min(...rects.map((r) => r.y));
-  const maxX = Math.max(...rects.map((r) => r.x + r.w));
-  const maxY = Math.max(...rects.map((r) => r.y + r.h));
-  const scale = Math.min((W - pad * 2) / (maxX - minX), (H - pad * 2) / (maxY - minY), 0.14);
+  if (!W || !H || !only.length) return;
+  const minX = Math.min(...only.map((r) => r.x));
+  const minY = Math.min(...only.map((r) => r.y));
+  const maxX = Math.max(...only.map((r) => r.x + r.w));
+  const maxY = Math.max(...only.map((r) => r.y + r.h));
+  const scale = Math.min((W - pad * 2) / (maxX - minX), (H - pad * 2) / (maxY - minY), maxScale);
   view = { scale, ox: (W - (maxX - minX) * scale) / 2 - minX * scale, oy: (H - (maxY - minY) * scale) / 2 - minY * scale };
 }
 
@@ -145,21 +195,27 @@ function setupMap() {
     },
     { passive: false },
   );
-  // 拖空白处平移
+  // 拖空白处平移；总览里屏不能拖，拖屏也是平移，没动就算点了那块屏
   stage.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".monitor, .map-tools")) return;
+    if (e.button !== 0 || e.target.closest(".map-tools, .toast")) return;
+    const mon = e.target.closest(".monitor");
+    if (mon && mode === "arrange") return;
     stage.setPointerCapture(e.pointerId);
-    stage.classList.add("panning");
     const start = { x: e.clientX, y: e.clientY, ox: view.ox, oy: view.oy };
+    let panned = false;
     const move = (ev) => {
+      if (!panned && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) < 4) return;
+      if (!panned) stage.classList.add("panning");
+      panned = true;
       view.ox = start.ox + ev.clientX - start.x;
       view.oy = start.oy + ev.clientY - start.y;
       autoFit = false;
       moving();
       schedule();
     };
-    const up = () => {
+    const up = (ev) => {
       stage.classList.remove("panning");
+      if (!panned && mon && ev.type === "pointerup") controlFromMap(rects.find((x) => x.id === mon.dataset.id).dev);
       stage.removeEventListener("pointermove", move);
       stage.removeEventListener("pointerup", up);
       stage.removeEventListener("pointercancel", up);
@@ -226,8 +282,7 @@ function build() {
     el.querySelector(".meta").textContent =
       `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${s.width}×${s.height}${d.online ? "" : " · " + t("offline")}`;
     el.setAttribute("aria-label", t("monitorAria", { n: num, name: `${d.name} ${s.name}` }));
-    el.addEventListener("pointerdown", (e) => startDrag(e, rects.find((x) => x.id === el.dataset.id)));
-    el.addEventListener("dblclick", () => controlFromMap(r.dev));
+    el.addEventListener("pointerdown", (e) => mode === "arrange" && startDrag(e, rects.find((x) => x.id === el.dataset.id)));
     els.set(r.id, el);
     frag.appendChild(el);
   }
@@ -372,7 +427,11 @@ function showToast(text, ms = 2600) {
 
 function controlFromMap(dev) {
   const d = devices[devIndex(dev)];
-  showToast(d.online ? t("controlSoon", { name: d.name }) : t("controlOffline", { name: d.name }));
+  if (!selected.has(dev) || selected.size > 1) {
+    select(dev, false);
+    render();
+  }
+  showToast(t(d.local ? "controlLocal" : d.online ? "controlSoon" : "controlOffline", { name: d.name }));
   // TODO: 真实连接做好后，这里把键鼠焦点切到 dev（不受「挨着才互联」的限制）
 }
 
@@ -541,9 +600,29 @@ function deviceRow(d) {
     li.querySelector(".dn").after(c);
   }
   const pick = (e) => {
+    if (mode === "overview") {
+      // 总览里点侧栏的电脑 = 把地图飞到它那里
+      select(d.id, false);
+      fitView(rects.filter((r) => r.dev === d.id), 0.3);
+      autoFit = false;
+      render();
+      return;
+    }
     select(d.id, e.shiftKey || e.metaKey || e.ctrlKey);
     render();
   };
+  const ctl = document.createElement("button");
+  ctl.className = "ctl";
+  ctl.textContent = t("control");
+  ctl.title = t(d.online ? "controlTip" : "controlOffline", { name: d.name });
+  ctl.disabled = !d.online;
+  ctl.hidden = d.local; // 本机不用「操控」
+  ctl.addEventListener("click", (e) => {
+    e.stopPropagation();
+    controlFromMap(d.id);
+  });
+  ctl.addEventListener("keydown", (e) => e.stopPropagation());
+  li.append(ctl);
   li.addEventListener("click", pick);
   li.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick(e)));
   return li;
@@ -620,14 +699,10 @@ function renderSide() {
   const dirty = key() !== saved;
   const lonely = isolated(rects, localDev(), blocked);
   const status = $("status");
-  status.className = "status";
-  if (dirty) {
-    status.textContent = t("dirty");
-  } else {
-    status.textContent = t("saved");
-    status.classList.add("ok");
-  }
+  status.textContent = t(dirty ? "dirty" : "saved");
+  status.classList.toggle("ok", !dirty);
   $("save").disabled = !dirty;
+  $("summary").textContent = t("summary", { n: devices.length, on: devices.filter((d) => d.online).length });
   // 没和本机连上的电脑：只是说明，不算错误
   const note = $("lonely-note");
   note.hidden = !lonely.length;
@@ -681,7 +756,8 @@ function setupFakeTray() {
   });
   document.addEventListener("click", () => (menu.hidden = true));
   $("tray-toggle").addEventListener("click", () => setCollab(!collab));
-  $("tray-open").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+  $("tray-open").addEventListener("click", () => setView("arrange"));
+  $("tray-overview").addEventListener("click", () => setView("overview"));
   updateFakeTray();
 }
 
