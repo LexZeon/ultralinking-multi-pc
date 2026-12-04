@@ -1,4 +1,4 @@
-# UltraLinking Multi PC 一键安装（Windows 10 1809+ / Windows 11）。在 PowerShell 里运行：
+﻿# UltraLinking Multi PC 一键安装（Windows 10 1809+ / Windows 11）。在 PowerShell 里运行：
 #   irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 | iex
 # 也可以在仓库里直接运行：powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 #
