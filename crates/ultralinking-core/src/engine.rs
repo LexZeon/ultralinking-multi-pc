@@ -310,6 +310,13 @@ fn confirm(key: &[u8], hh: &[u8], role: &str) -> Vec<u8> {
 }
 
 fn new_code() -> String {
+    // 只在调试版里：真机自动化测试用固定的码，发布版忽略
+    #[cfg(debug_assertions)]
+    if let Ok(c) = std::env::var("ULTRALINKING_TEST_PAIR_CODE") {
+        if c.len() == 6 && c.chars().all(|c| c.is_ascii_digit()) {
+            return c;
+        }
+    }
     let mut b = [0u8; 4];
     getrandom::getrandom(&mut b).expect("随机数");
     format!("{:06}", u32::from_le_bytes(b) % 1_000_000)
