@@ -5,7 +5,7 @@ If a person gave you this repository's URL and asked you to install it (or just 
 | OS | Command |
 |---|---|
 | macOS 13+ (Apple silicon or Intel) | `curl -fsSL https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.sh \| bash` |
-| Windows 10 1809+ / 11 (PowerShell) | `irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 \| iex` |
+| Windows 10 1809+ / 11, x64 or ARM64 (PowerShell) | `irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 \| iex` |
 | You already have a clone | macOS: `./scripts/install.sh` · Windows: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` |
 
 What the script does, so you can explain it or recover from a failure:
