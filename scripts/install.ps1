@@ -63,13 +63,23 @@ function Ensure-Toolchain {
   $nodeOk = (Have 'node') -and ([int](node -p "process.versions.node.split('.')[0]") -ge 18)
   if (-not $nodeOk)        { Winget-Install 'OpenJS.NodeJS.LTS' }
   if (-not (Have 'cargo')) { Winget-Install 'Rustlang.Rustup'; rustup default stable | Out-Host }
-  # Rust 在 Windows 上需要 MSVC 的 C++ 链接器
-  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+  # Rust 在 Windows 上需要 MSVC 的 C++ 链接器；ARM64 电脑要 ARM64 版的
   $vcComponent = if ($IsArm) { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+  $vsDir = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+  $vswhere = Join-Path $vsDir 'vswhere.exe'
   $hasVC = (Test-Path $vswhere) -and (& $vswhere -products * -requires $vcComponent -property installationPath)
   if (-not $hasVC) {
-    Say '安装 C++ 编译工具（Visual Studio Build Tools，约 2 GB，会弹一次管理员确认）…'
-    Winget-Install 'Microsoft.VisualStudio.2022.BuildTools' @('--override', "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --add $vcComponent --includeRecommended")
+    $vsPath = if (Test-Path $vswhere) { & $vswhere -products * -property installationPath | Select-Object -First 1 }
+    if ($vsPath) {
+      # 已有 Visual Studio / Build Tools 但缺组件：winget 不会补，用 VS 安装程序加上
+      Say "给现有的 Visual Studio 补装 C++ 编译组件 $vcComponent（会弹一次管理员确认）…"
+      $p = Start-Process -FilePath (Join-Path $vsDir 'setup.exe') -Verb RunAs -Wait -PassThru -ArgumentList @(
+        'modify', '--installPath', "`"$vsPath`"", '--add', $vcComponent, '--includeRecommended', '--quiet', '--norestart')
+      if ($p.ExitCode -notin 0, 3010) { Fail "补装 C++ 编译组件失败（退出码 $($p.ExitCode)）。" }
+    } else {
+      Say '安装 C++ 编译工具（Visual Studio Build Tools，约 2 GB，会弹一次管理员确认）…'
+      Winget-Install 'Microsoft.VisualStudio.2022.BuildTools' @('--override', "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --add $vcComponent --includeRecommended")
+    }
   }
 }
 
