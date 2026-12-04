@@ -304,3 +304,54 @@ body.view-overview .monitor.offline { cursor: not-allowed; }
 body.view-arrange .devices .ctl { display: none; }
 body.view-overview .devices .count { display: none; }
 .devices .ctl[hidden] { display: none; }
+
+/* —— 添加电脑、配对 —— */
+.add-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; margin-top: 2px; padding: 0 8px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--label-2); font-size: 13px; cursor: pointer; text-align: left;
+}
+.add-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; margin: 0 0 0 1px; }
+.add-btn:hover { background: var(--fill); color: var(--label); }
+.add-btn:focus-visible { outline: 2px solid var(--accent); }
+.devices .forget { width: 20px; height: 20px; margin-left: 2px; opacity: 0; flex: none; }
+.devices li:hover .forget, .devices .forget:focus-visible { opacity: 1; }
+.devices .forget.armed { opacity: 1; background: var(--orange); }
+.devices .forget.armed svg { stroke: #fff; }
+body.view-overview .devices .forget { display: none; }
+
+.perm { margin: 14px 4px 0; padding: 10px 12px; border-radius: 12px; background: color-mix(in srgb, var(--orange) 12%, transparent); }
+.perm[hidden] { display: none; }
+.perm p { margin: 0 0 8px; font-size: 12px; line-height: 1.5; color: var(--label); }
+.btn.small { height: 24px; padding: 0 11px; font-size: 12px; border-radius: 12px; }
+.perm .btn { background: var(--fill-2); color: var(--label); }
+
+.scrim { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; background: light-dark(rgba(250,250,252,.35), rgba(0,0,0,.35)); animation: fade .18s ease-out; }
+.scrim[hidden] { display: none; }
+.sheet { width: min(400px, calc(100% - 48px)); border-radius: 20px; padding: 24px 24px 18px; animation: rise .24s cubic-bezier(.2,.8,.2,1); }
+.sheet h3 { font: 600 17px/1.25 var(--display); letter-spacing: -.01em; margin: 0; }
+.sheet-sub { margin: 6px 0 0; font-size: 13px; color: var(--label-2); line-height: 1.5; }
+.sheet-foot { margin: 0; font-size: 11px; color: var(--label-3); text-align: center; }
+.sheet-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 18px; }
+.sheet-actions[hidden], #add-pick[hidden], #add-code[hidden] { display: none; }
+.found { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 4px; }
+.found li { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 6px 0 12px; border-radius: 12px; background: var(--fill); }
+.found .fn { flex: 1; font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.found .os { order: 2; font-size: 11px; color: var(--label-3); }
+.found .btn { order: 3; }
+.searching { display: flex; align-items: center; gap: 10px; margin: 18px 0 4px; font-size: 12px; color: var(--label-3); }
+.searching[hidden] { display: none; }
+.pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
+.code-input {
+  display: block; width: 100%; margin: 18px 0 0; height: 56px; border: 0; border-radius: 14px; background: var(--fill);
+  font: 500 28px/1 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, monospace; letter-spacing: .18em; text-align: center; color: var(--label);
+}
+.code-input:focus { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); }
+.code-input::placeholder { color: var(--label-3); opacity: .5; }
+.code-error { margin: 8px 0 0; font-size: 12px; color: var(--orange); text-align: center; }
+.code-error[hidden] { display: none; }
+.big-code { margin: 22px 0 18px; text-align: center; font: 500 44px/1 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, monospace; letter-spacing: .14em; font-variant-numeric: tabular-nums; }
+
+@keyframes fade { from { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+@keyframes pulse { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .scrim, .sheet, .pulse { animation: none; } }

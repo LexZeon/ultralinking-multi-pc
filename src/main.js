@@ -43,6 +43,9 @@ async function init() {
   api.onPanelShown(reloadIfClean);
   window.addEventListener("focus", reloadIfClean);
   maybeTrayHint();
+  setupPairing();
+  api.onEngine(onEngine);
+  refreshPermission();
   if (!api.inTauri) setupFakeTray();
   setupMap();
   setupViews();
@@ -431,9 +434,17 @@ function controlFromMap(dev) {
     select(dev, false);
     render();
   }
-  showToast(t(d.local ? "controlLocal" : d.online ? "controlSoon" : "controlOffline", { name: d.name }));
-  // TODO: 真实连接做好后，这里把键鼠焦点切到 dev（不受「挨着才互联」的限制）
+  if (d.local || !d.online) return showToast(t(d.local ? "controlLocal" : "controlOffline", { name: d.name }));
+  if (!collab) return showToast(t("controlNeedsCollab"));
+  // 不受「挨着才互联」的限制：键鼠直接跳过去，急停键回来
+  api.takeControl(dev);
+  showToast(t("controlSent", { name: d.name, key: escKey() }), 5000);
 }
+
+function isMac() {
+  return /Mac/.test(navigator.platform || navigator.userAgent);
+}
+const escKey = () => (isMac() ? "⌃⌥⎋" : "Ctrl+Alt+Esc");
 
 // —— 选择 ——
 function select(dev, additive) {
@@ -593,6 +604,7 @@ function deviceRow(d) {
   li.setAttribute("aria-selected", String(selected.has(d.id)));
   li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${t(d.online ? "online" : "offline")}"></span>`;
   li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
+  if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
   if (d.displays.length > 1) {
     const c = document.createElement("span");
     c.className = "count";
@@ -623,6 +635,27 @@ function deviceRow(d) {
   });
   ctl.addEventListener("keydown", (e) => e.stopPropagation());
   li.append(ctl);
+  if (!d.local) {
+    // 忘记这台电脑：点两下才生效，下次要重新配对
+    const fg = document.createElement("button");
+    fg.className = "forget icon-btn";
+    fg.innerHTML = `<svg viewBox="0 0 20 20"><path d="M6 6l8 8M14 6l-8 8"/></svg>`;
+    fg.title = t("forget", { name: d.name });
+    fg.setAttribute("aria-label", fg.title);
+    fg.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!fg.classList.contains("armed")) {
+        fg.classList.add("armed");
+        fg.title = t("forgetConfirm", { name: d.name });
+        showToast(fg.title, 2500);
+        setTimeout(() => fg.classList.remove("armed"), 2500);
+        return;
+      }
+      api.forgetDevice(d.id);
+    });
+    fg.addEventListener("keydown", (e) => e.stopPropagation());
+    li.append(fg);
+  }
   li.addEventListener("click", pick);
   li.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick(e)));
   return li;
@@ -712,7 +745,7 @@ function renderSide() {
 function setCollab(on, push = true) {
   collab = on;
   $("collab").checked = on;
-  $("mode-note").textContent = t(on ? "noteOn" : "noteOff");
+  $("mode-note").textContent = t(on ? "noteOn" : "noteOff", { esc: escKey() });
   document.body.classList.toggle("collab-on", on);
   if (push) api.setCollabMode(on);
   updateFakeTray();
@@ -783,6 +816,175 @@ async function setupLang() {
     render();
     setCollab(collab, false);
   });
+}
+
+// —— 真实连接：配对、通知 ——
+let pairPeer = null; // 正在配对的电脑名（本机发起）
+
+function setupPairing() {
+  $("add-btn").addEventListener("click", openAdd);
+  $("add-close").addEventListener("click", closeAdd);
+  $("add-sheet").addEventListener("pointerdown", (e) => e.target === $("add-sheet") && closeAdd());
+  $("code-cancel").addEventListener("click", () => (api.pairCancel(), closeAdd()));
+  const input = $("code-input");
+  input.addEventListener("input", () => {
+    // 只留数字，三位一组显示
+    const digits = input.value.replace(/\D/g, "").slice(0, 6);
+    input.value = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+    $("code-submit").disabled = digits.length !== 6;
+    $("code-error").hidden = true;
+  });
+  $("add-code").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const digits = input.value.replace(/\D/g, "");
+    if (digits.length !== 6) return;
+    $("code-submit").disabled = true;
+    api.pairCode(digits);
+  });
+  $("req-decline").addEventListener("click", () => (api.pairCancel(), ($("code-sheet").hidden = true)));
+  $("perm-open").addEventListener("click", () => api.openPermissionSettings());
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("add-sheet").hidden) (api.pairCancel(), closeAdd());
+  });
+}
+
+let foundTimer = 0;
+async function openAdd() {
+  pairPeer = null;
+  $("add-pick").hidden = false;
+  $("add-code").hidden = true;
+  $("add-close-row").hidden = false;
+  $("add-sheet").hidden = false;
+  await renderFound();
+  clearInterval(foundTimer);
+  foundTimer = setInterval(renderFound, 1500);
+}
+
+function closeAdd() {
+  clearInterval(foundTimer);
+  $("add-sheet").hidden = true;
+  pairPeer = null;
+}
+
+async function renderFound() {
+  const list = await api.foundDevices();
+  const ul = $("found-list");
+  ul.replaceChildren(
+    ...list.map((f) => {
+      const li = document.createElement("li");
+      li.innerHTML = `<span class="os"></span><span class="fn"></span><button class="btn small prominent"></button>`;
+      li.querySelector(".os").textContent = OS_LABEL[f.os] ?? f.os;
+      li.querySelector(".fn").textContent = f.name;
+      const b = li.querySelector("button");
+      b.textContent = t("connect");
+      b.addEventListener("click", () => {
+        b.disabled = true;
+        pairPeer = f.name;
+        api.pairStart(f.id);
+      });
+      return li;
+    }),
+  );
+  $("found-empty").hidden = list.length > 0;
+}
+
+function showCodeEntry(peer) {
+  clearInterval(foundTimer);
+  pairPeer = peer;
+  $("add-sheet").hidden = false;
+  $("add-pick").hidden = true;
+  $("add-close-row").hidden = true;
+  $("add-code").hidden = false;
+  $("code-title").textContent = t("pairEnterTitle", { name: peer });
+  $("code-sub").textContent = t("pairEnter", { name: peer });
+  const input = $("code-input");
+  input.value = "";
+  $("code-submit").disabled = true;
+  $("code-error").hidden = true;
+  setTimeout(() => input.focus(), 50);
+}
+
+const PAIR_REASON = { wrongCode: "pairWrong", timeout: "pairTimeout", unreachable: "pairUnreachable", cancelled: "pairCancelled" };
+
+async function onEngine(n) {
+  switch (n.type) {
+    case "devices":
+    case "layout":
+      return refreshDevices();
+    case "found":
+      if (!$("add-sheet").hidden && !$("add-pick").hidden) renderFound();
+      return;
+    case "pairCode":
+      $("req-sub").textContent = t("pairRequestBody", { name: n.peer });
+      $("req-code").textContent = `${n.code.slice(0, 3)} ${n.code.slice(3)}`;
+      $("code-sheet").hidden = false;
+      return;
+    case "pairWaiting":
+      return showCodeEntry(n.peer);
+    case "pairDone":
+      $("code-sheet").hidden = true;
+      if (n.ok) {
+        closeAdd();
+        showToast(t("pairOk", { name: n.peer }), 4000);
+        setCollab(true, false);
+        return refreshDevices();
+      }
+      if (n.reason === "cancelled" && $("add-sheet").hidden) return;
+      if (!$("add-code").hidden && n.reason === "wrongCode") {
+        // 码只能试一次：回到列表重新发起
+        $("code-error").textContent = t("pairWrong");
+        $("code-error").hidden = false;
+        setTimeout(openAdd, 1600);
+        return;
+      }
+      closeAdd();
+      showToast(t(PAIR_REASON[n.reason] ?? "pairFailed", { name: n.peer }), 4000);
+      return;
+    case "focus":
+      return showToast(n.dev ? t("focusRemote", { name: n.name, key: escKey() }) : t("focusBack"), n.dev ? 3500 : 1600);
+    case "controlledBy":
+      document.body.classList.toggle("controlled", !!n.dev);
+      if (n.dev) showToast(t("controlledBy", { name: n.name }), 3000);
+      return;
+    case "permission":
+      return refreshPermission();
+  }
+}
+
+async function refreshPermission() {
+  const s = await api.engineStatus();
+  $("perm").hidden = !s || !s.collab || s.permission;
+}
+
+// 电脑列表或排列变了（新配对、上下线、别的电脑改了排列）
+async function refreshDevices() {
+  const next = await api.listDevices();
+  const changedSet = next.map((d) => d.id).join() !== devices.map((d) => d.id).join();
+  const sameGeo = JSON.stringify(next.map((d) => d.displays)) === JSON.stringify(devices.map((d) => d.displays));
+  if (key() === saved || changedSet || !sameGeo) {
+    // 没有未保存的改动：整个重读（包括别的电脑同步过来的排列）
+    const clean = key() === saved;
+    const keep = clean ? null : offsetsOf(devices, rects);
+    devices = next;
+    const stored = await api.loadLayout();
+    if (clean) {
+      groups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+      disabled = new Set(stored?.links?.disabled ?? []);
+      rects = mergeLayout(stored, devices);
+      saved = key();
+    } else {
+      rects = mergeLayout({ devices: Object.entries(keep).map(([id, o]) => ({ id, ...o })) }, devices);
+    }
+    if (!devices.some((d) => d.id === focus)) focus = localDev();
+    selected = new Set([...selected].filter((id) => devices.some((d) => d.id === id)));
+    if (!selected.size) selected = new Set([focus]);
+    if (autoFit) fitView();
+  } else {
+    // 只是在线状态 / 延迟变了
+    devices = next;
+  }
+  render();
 }
 
 init();

@@ -1,0 +1,318 @@
+//! Windows：低级钩子（WH_MOUSE_LL / WH_KEYBOARD_LL）采集，SendInput 注入。
+//! 进程按「每显示器 DPI 感知 v2」运行，坐标都是物理像素。
+//! 交出控制时把光标停在所在屏的中心，用钩子里的位置差算位移，并把系统光标换成透明的。
+//! 不需要管理员权限；但以管理员身份运行的窗口收不到注入的键鼠（系统的 UIPI 限制）。
+
+use super::{Hub, Platform, MAGIC};
+use crate::geometry::Display;
+use crate::keymap;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_PAUSE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CopyIcon, CreateCursor, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
+    TranslateMessage, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPI_SETCURSORS, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+};
+
+static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
+/// 交出控制时光标停的位置（x 在高 32 位，y 在低 32 位）
+static PARK: AtomicI64 = AtomicI64::new(0);
+static CURSOR_TX: OnceLock<Mutex<mpsc::Sender<bool>>> = OnceLock::new();
+
+fn pack(x: i32, y: i32) -> i64 {
+    ((x as i64) << 32) | (y as u32 as i64)
+}
+fn unpack(v: i64) -> (i32, i32) {
+    ((v >> 32) as i32, v as i32)
+}
+
+fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        if let Some(hub) = HUB.get() {
+            let m = &*(l as *const MSLLHOOKSTRUCT);
+            if m.dwExtraInfo != MAGIC {
+                let msg = w as u32;
+                let hi = (m.mouseData >> 16) as u16;
+                let swallow = match msg {
+                    WM_MOUSEMOVE => {
+                        let (bx, by) = if hub.grabbed() { unpack(PARK.load(Ordering::Acquire)) } else { cursor_pos() };
+                        hub.on_motion(m.pt.x, m.pt.y, (m.pt.x - bx) as f64, (m.pt.y - by) as f64)
+                    }
+                    WM_LBUTTONDOWN => hub.on_button(0, true),
+                    WM_LBUTTONUP => hub.on_button(0, false),
+                    WM_RBUTTONDOWN => hub.on_button(1, true),
+                    WM_RBUTTONUP => hub.on_button(1, false),
+                    WM_MBUTTONDOWN => hub.on_button(2, true),
+                    WM_MBUTTONUP => hub.on_button(2, false),
+                    WM_XBUTTONDOWN => hub.on_button(if hi == 1 { 3 } else { 4 }, true),
+                    WM_XBUTTONUP => hub.on_button(if hi == 1 { 3 } else { 4 }, false),
+                    WM_MOUSEWHEEL => hub.on_wheel(0, hi as i16 as i32),
+                    WM_MOUSEHWHEEL => hub.on_wheel(hi as i16 as i32, 0),
+                    _ => false,
+                };
+                if swallow {
+                    return 1;
+                }
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
+unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        if let Some(hub) = HUB.get() {
+            let k = &*(l as *const KBDLLHOOKSTRUCT);
+            if k.dwExtraInfo != MAGIC {
+                let down = k.flags & LLKHF_UP == 0;
+                let hid = match k.vkCode {
+                    0x13 => Some(0x48),              // Pause
+                    0x90 => keymap::hid_from_win(0x45), // Num Lock 报告为扩展键，其实是 0x45
+                    0x2C => Some(0x46),              // Print Screen
+                    vk => {
+                        let mut sc = k.scanCode as u16;
+                        if sc == 0 {
+                            sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) as u16;
+                        } else if k.flags & LLKHF_EXTENDED != 0 {
+                            sc |= 0xE000;
+                        }
+                        keymap::hid_from_win(sc)
+                    }
+                };
+                let swallow = match hid {
+                    Some(h) => hub.on_key(h, down),
+                    None => hub.grabbed(),
+                };
+                if swallow {
+                    return 1;
+                }
+            }
+        }
+    }
+    let _ = w;
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
+/// 透明光标：把所有系统光标换掉；恢复时让系统重新加载用户的光标方案
+fn cursor_thread() -> mpsc::Sender<bool> {
+    let (tx, rx) = mpsc::channel::<bool>();
+    let _ = std::thread::Builder::new().name("ulpc-cursor".into()).spawn(move || {
+        while let Ok(mut hide) = rx.recv() {
+            while let Ok(h) = rx.try_recv() {
+                hide = h; // 只做最后一次
+            }
+            unsafe {
+                if hide {
+                    let and = [0xFFu8; 128];
+                    let xor = [0u8; 128];
+                    let blank = CreateCursor(GetModuleHandleW(std::ptr::null()), 0, 0, 32, 32, and.as_ptr() as _, xor.as_ptr() as _);
+                    for id in [32512u32, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651] {
+                        SetSystemCursor(CopyIcon(blank), id);
+                    }
+                } else {
+                    SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+    });
+    tx
+}
+
+fn set_hidden(h: bool) {
+    if let Some(tx) = CURSOR_TX.get() {
+        let _ = tx.lock().unwrap().send(h);
+    }
+}
+
+pub struct Win;
+
+impl Win {
+    pub fn new() -> Win {
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let _ = CURSOR_TX.set(Mutex::new(cursor_thread()));
+        // 上次异常退出时光标可能还是透明的
+        set_hidden(false);
+        Win
+    }
+
+    fn send(&self, inputs: &[INPUT]) {
+        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    }
+
+    fn mouse(&self, dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
+        INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as _, dwFlags: flags, time: 0, dwExtraInfo: MAGIC } } }
+    }
+}
+
+impl Default for Win {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+unsafe extern "system" fn enum_monitor(h: HMONITOR, _dc: HDC, _r: *mut RECT, data: LPARAM) -> BOOL {
+    let out = &mut *(data as *mut Vec<(HMONITOR, MONITORINFOEXW)>);
+    let mut mi: MONITORINFOEXW = std::mem::zeroed();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(h, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) != 0 {
+        out.push((h, mi));
+    }
+    1
+}
+
+impl Platform for Win {
+    fn os(&self) -> &'static str {
+        "windows"
+    }
+
+    fn displays(&self) -> Vec<Display> {
+        let mut found: Vec<(HMONITOR, MONITORINFOEXW)> = Vec::new();
+        unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_monitor), &mut found as *mut _ as LPARAM) };
+        // 主屏放第一个
+        found.sort_by_key(|(_, mi)| mi.monitorInfo.dwFlags & 1 == 0);
+        found
+            .into_iter()
+            .map(|(h, mi)| {
+                let r = mi.monitorInfo.rcMonitor;
+                let len = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+                let dev = String::from_utf16_lossy(&mi.szDevice[..len]);
+                let id = dev.trim_start_matches(r"\\.\").to_string();
+                let (mut dx, mut dy) = (96u32, 96u32);
+                unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+                let (w, hgt) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+                let mm = |px: u32| (px as f64 / dx.max(1) as f64 * 25.4).round() as u32;
+                Display {
+                    name: id.replace("DISPLAY", "Display "),
+                    id,
+                    width: w,
+                    height: hgt,
+                    x: r.left,
+                    y: r.top,
+                    physical_mm: [mm(w), mm(hgt)],
+                    scale: dx as f64 / 96.0,
+                }
+            })
+            .collect()
+    }
+
+    fn trusted(&self, _prompt: bool) -> bool {
+        true
+    }
+
+    fn start(&self, hub: Arc<Hub>) -> Result<(), String> {
+        if HUB.set(hub).is_err() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("ulpc-hooks".into())
+            .spawn(move || unsafe {
+                // 钩子回调必须很快返回，否则系统会悄悄摘掉钩子
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
+                let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hmod, 0);
+                if m.is_null() || k.is_null() {
+                    let _ = tx.send(Err("键鼠钩子安装失败".to_string()));
+                    return;
+                }
+                let _ = tx.send(Ok(()));
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
+    }
+
+    fn grab(&self, x: i32, y: i32) {
+        // 停在所在屏的中心：离边远，位移不会被屏边截断
+        let ds = self.displays();
+        let (cx, cy) = ds
+            .iter()
+            .find(|d| d.contains(x, y))
+            .or(ds.first())
+            .map(|d| (d.x + d.width as i32 / 2, d.y + d.height as i32 / 2))
+            .unwrap_or((x, y));
+        PARK.store(pack(cx, cy), Ordering::Release);
+        unsafe { SetCursorPos(cx, cy) };
+        set_hidden(true);
+    }
+
+    fn ungrab(&self, warp: Option<(i32, i32)>) {
+        if let Some((x, y)) = warp {
+            unsafe { SetCursorPos(x, y) };
+        }
+        set_hidden(false);
+    }
+
+    fn cursor(&self) -> (i32, i32) {
+        cursor_pos()
+    }
+
+    fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
+        let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+        let (vw, vh) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2)) };
+        let nx = ((x - vx) as f64 * 65535.0 / (vw - 1) as f64).round() as i32;
+        let ny = ((y - vy) as f64 * 65535.0 / (vh - 1) as f64).round() as i32;
+        self.send(&[self.mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+    }
+
+    fn inject_button(&self, b: u8, down: bool, _x: i32, _y: i32) {
+        let (flags, data) = match (b, down) {
+            (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (0, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (1, false) => (MOUSEEVENTF_RIGHTUP, 0),
+            (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (3, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, 1),
+            (4, d) => (if d { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP }, 2),
+            _ => return,
+        };
+        self.send(&[self.mouse(0, 0, data, flags)]);
+    }
+
+    fn inject_wheel(&self, dx: i32, dy: i32) {
+        let mut v = Vec::new();
+        if dy != 0 {
+            v.push(self.mouse(0, 0, dy, MOUSEEVENTF_WHEEL));
+        }
+        if dx != 0 {
+            v.push(self.mouse(0, 0, dx, MOUSEEVENTF_HWHEEL));
+        }
+        self.send(&v);
+    }
+
+    fn inject_key(&self, hid: u16, down: bool, _held: &HashSet<u16>) {
+        let Some(sc) = keymap::win_from_hid(hid) else { return };
+        let up = if down { 0 } else { KEYEVENTF_KEYUP };
+        let ki = if sc == 0xE11D {
+            KEYBDINPUT { wVk: VK_PAUSE, wScan: 0, dwFlags: up, time: 0, dwExtraInfo: MAGIC }
+        } else {
+            let ext = if sc & 0xFF00 == 0xE000 { KEYEVENTF_EXTENDEDKEY } else { 0 };
+            KEYBDINPUT { wVk: 0, wScan: sc & 0xFF, dwFlags: KEYEVENTF_SCANCODE | ext | up, time: 0, dwExtraInfo: MAGIC }
+        };
+        self.send(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }]);
+    }
+}

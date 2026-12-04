@@ -20,6 +20,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "
 arboard = { version = "3", default-features = false }
 log = "0.4"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",

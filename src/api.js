@@ -94,3 +94,61 @@ export function onCollabModeChanged(cb) {
 export async function setLanguage(lang) {
   if (inTauri) return tauri.core.invoke("set_language", { lang });
 }
+
+// —— 真实连接（核心库）——
+// 浏览器预览里用一台假的「附近的电脑」演示配对流程
+
+const PREVIEW_FOUND = [{ id: "nearby", name: "True_Dragon", os: "windows" }];
+const engineListeners = [];
+const emitPreview = (n) => setTimeout(() => engineListeners.forEach((cb) => cb(n)), 500);
+
+// 核心库的通知：devices / found / layout / pairCode / pairWaiting / pairDone / focus / controlledBy / permission
+export function onEngine(cb) {
+  if (inTauri) tauri.event.listen("engine", (e) => cb(e.payload));
+  else engineListeners.push(cb);
+}
+
+export async function foundDevices() {
+  if (inTauri) return tauri.core.invoke("found_devices");
+  return PREVIEW_FOUND.filter((f) => !MOCK_DEVICES.some((d) => d.id === f.id));
+}
+
+export async function engineStatus() {
+  if (inTauri) return tauri.core.invoke("engine_status");
+  return { collab: store.get(KEY_MODE) === "1", permission: true, input: true, focus: null, controlledBy: null };
+}
+
+export async function pairStart(id) {
+  if (inTauri) return tauri.core.invoke("pair_start", { id });
+  const f = PREVIEW_FOUND.find((x) => x.id === id);
+  emitPreview({ type: "pairWaiting", peer: f.name });
+}
+
+export async function pairCode(code) {
+  if (inTauri) return tauri.core.invoke("pair_code", { code });
+  const f = PREVIEW_FOUND[0];
+  if (code.length !== 6) return emitPreview({ type: "pairDone", ok: false, peer: f.name, reason: "wrongCode" });
+  MOCK_DEVICES.push({ ...f, online: true, local: false, displays: [{ id: "1", name: "Display 1", width: 2560, height: 1600, x: 0, y: 0, physicalMm: [345, 215] }] });
+  emitPreview({ type: "pairDone", ok: true, peer: f.name });
+  emitPreview({ type: "devices" });
+}
+
+export async function pairCancel() {
+  if (inTauri) return tauri.core.invoke("pair_cancel");
+}
+
+export async function forgetDevice(id) {
+  if (inTauri) return tauri.core.invoke("forget_device", { id });
+  const i = MOCK_DEVICES.findIndex((d) => d.id === id);
+  if (i >= 0) MOCK_DEVICES.splice(i, 1);
+  emitPreview({ type: "devices" });
+}
+
+// 地图总览：键鼠直接交给这台电脑（不要求挨着）
+export async function takeControl(id) {
+  if (inTauri) return tauri.core.invoke("take_control", { id });
+}
+
+export async function openPermissionSettings() {
+  if (inTauri) return tauri.core.invoke("open_permission_settings");
+}

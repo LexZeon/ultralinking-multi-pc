@@ -13,6 +13,11 @@
       <div class="titlebar-space" data-tauri-drag-region></div>
       <h2 data-i18n="computers"></h2>
       <ul id="device-list" class="devices"></ul>
+      <button id="add-btn" class="add-btn"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5v10M5 10h10"/></svg><span data-i18n="addComputer"></span></button>
+      <div id="perm" class="perm" hidden>
+        <p data-i18n="permissionNeeded"></p>
+        <button id="perm-open" class="btn small" data-i18n="permissionOpen"></button>
+      </div>
       <div class="only-arrange">
         <button id="group-btn" class="btn group-btn" hidden data-i18n="group"></button>
         <p id="group-hint" class="hint" data-i18n="groupHint"></p>
@@ -69,6 +74,44 @@
         <button id="save" class="btn prominent only-arrange" data-i18n="save"></button>
       </footer>
     </section>
+  </div>
+
+  <!-- 添加电脑：附近的电脑 → 输入对方屏幕上的配对码 -->
+  <div id="add-sheet" class="scrim" hidden>
+    <div class="sheet glass" role="dialog" aria-modal="true" aria-labelledby="add-title">
+      <div id="add-pick">
+        <h3 id="add-title" data-i18n="addTitle"></h3>
+        <p class="sheet-sub" data-i18n="addHint"></p>
+        <ul id="found-list" class="found"></ul>
+        <p id="found-empty" class="searching"><span class="pulse"></span><span data-i18n="searching"></span></p>
+      </div>
+      <form id="add-code" hidden>
+        <h3 id="code-title"></h3>
+        <p class="sheet-sub" id="code-sub"></p>
+        <input id="code-input" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000 000" aria-labelledby="code-title" />
+        <p id="code-error" class="code-error" role="alert" hidden></p>
+        <div class="sheet-actions">
+          <button type="button" class="btn" id="code-cancel" data-i18n="cancel"></button>
+          <button type="submit" class="btn prominent" id="code-submit" data-i18n="pairSubmit" disabled></button>
+        </div>
+      </form>
+      <div class="sheet-actions" id="add-close-row">
+        <button type="button" class="btn" id="add-close" data-i18n="close"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 别的电脑请求配对：在本机屏幕上显示配对码 -->
+  <div id="code-sheet" class="scrim" hidden>
+    <div class="sheet glass" role="alertdialog" aria-modal="true" aria-labelledby="req-title">
+      <h3 id="req-title" data-i18n="pairRequest"></h3>
+      <p class="sheet-sub" id="req-sub"></p>
+      <p id="req-code" class="big-code" aria-live="assertive"></p>
+      <p class="sheet-foot" data-i18n="pairRequestFoot"></p>
+      <div class="sheet-actions">
+        <button type="button" class="btn" id="req-decline" data-i18n="pairDecline"></button>
+      </div>
+    </div>
   </div>
 
   <!-- 只在浏览器预览里出现：模拟系统托盘，桌面版用真的托盘 -->

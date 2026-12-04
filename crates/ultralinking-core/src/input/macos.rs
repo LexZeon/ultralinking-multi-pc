@@ -1,0 +1,495 @@
+//! macOS：用 CGEventTap 采集（需要「辅助功能」权限），用 CGEventPost 注入。
+//! 交出控制时用 CGAssociateMouseAndMouseCursorPosition(false) 冻结光标、只收位移，并隐藏光标。
+
+#![allow(non_upper_case_globals, non_snake_case, clippy::upper_case_acronyms)]
+
+use super::{Hub, Platform, MAGIC};
+use crate::geometry::Display;
+use crate::keymap;
+use core_foundation::base::TCFType;
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::string::{CFString, CFStringRef};
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+type CGEventRef = *mut c_void;
+type CFMachPortRef = *mut c_void;
+type CFRunLoopSourceRef = *mut c_void;
+type CFRunLoopRef = *mut c_void;
+type CGEventSourceRef = *mut c_void;
+type CGEventTapProxy = *mut c_void;
+type CGDirectDisplayID = u32;
+type TapCallback = extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+#[link(name = "ApplicationServices", kind = "framework")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, callback: TapCallback, user: *mut c_void) -> CFMachPortRef;
+    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CFMachPortCreateRunLoopSource(alloc: *const c_void, port: CFMachPortRef, order: isize) -> CFRunLoopSourceRef;
+    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRun();
+    static kCFRunLoopCommonModes: CFStringRef;
+    fn CFRelease(p: *const c_void);
+
+    fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
+    fn CGEventGetIntegerValueField(e: CGEventRef, field: u32) -> i64;
+    fn CGEventGetDoubleValueField(e: CGEventRef, field: u32) -> f64;
+    fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, v: i64);
+    fn CGEventGetFlags(e: CGEventRef) -> u64;
+    fn CGEventSetFlags(e: CGEventRef, flags: u64);
+    fn CGEventSetType(e: CGEventRef, t: u32);
+    fn CGEventCreate(src: CGEventSourceRef) -> CGEventRef;
+    fn CGEventCreateMouseEvent(src: CGEventSourceRef, t: u32, p: CGPoint, button: u32) -> CGEventRef;
+    fn CGEventCreateKeyboardEvent(src: CGEventSourceRef, vk: u16, down: bool) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent(src: CGEventSourceRef, units: u32, count: u32, w1: i32, ...) -> CGEventRef;
+    fn CGEventPost(tap: u32, e: CGEventRef);
+    fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(src: CGEventSourceRef, secs: f64);
+
+    fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+    fn CGDisplayHideCursor(d: CGDirectDisplayID) -> i32;
+    fn CGDisplayShowCursor(d: CGDirectDisplayID) -> i32;
+    fn CGGetActiveDisplayList(max: u32, ids: *mut CGDirectDisplayID, count: *mut u32) -> i32;
+    fn CGDisplayBounds(d: CGDirectDisplayID) -> CGRect;
+    fn CGDisplayScreenSize(d: CGDirectDisplayID) -> CGSize;
+    fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGDisplayIsBuiltin(d: CGDirectDisplayID) -> u32;
+
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(opts: *const c_void) -> u8;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+
+    // 私有接口：允许后台应用隐藏光标（Barrier、Deskflow 等同类工具都这么做）
+    fn _CGSDefaultConnection() -> i32;
+    fn CGSSetConnectionProperty(cid: i32, target: i32, key: CFStringRef, value: *const c_void) -> i32;
+}
+
+// 事件类型
+const LEFT_DOWN: u32 = 1;
+const LEFT_UP: u32 = 2;
+const RIGHT_DOWN: u32 = 3;
+const RIGHT_UP: u32 = 4;
+const MOVED: u32 = 5;
+const LEFT_DRAGGED: u32 = 6;
+const RIGHT_DRAGGED: u32 = 7;
+const KEY_DOWN: u32 = 10;
+const KEY_UP: u32 = 11;
+const FLAGS_CHANGED: u32 = 12;
+const SCROLL: u32 = 22;
+const OTHER_DOWN: u32 = 25;
+const OTHER_UP: u32 = 26;
+const OTHER_DRAGGED: u32 = 27;
+const TAP_DISABLED_TIMEOUT: u32 = 0xFFFF_FFFE;
+const TAP_DISABLED_USER: u32 = 0xFFFF_FFFF;
+
+// 字段
+const F_CLICK_STATE: u32 = 1;
+const F_BUTTON: u32 = 3;
+const F_DELTA_X: u32 = 4;
+const F_DELTA_Y: u32 = 5;
+const F_KEYCODE: u32 = 9;
+const F_SCROLL_FIXED_1: u32 = 93;
+const F_SCROLL_FIXED_2: u32 = 94;
+const F_USER_DATA: u32 = 42;
+
+// 修饰键标志
+const FLAG_SHIFT: u64 = 0x0002_0000;
+const FLAG_CTRL: u64 = 0x0004_0000;
+const FLAG_ALT: u64 = 0x0008_0000;
+const FLAG_CMD: u64 = 0x0010_0000;
+const FLAG_NUMPAD: u64 = 0x0020_0000;
+const FLAG_FN: u64 = 0x0080_0000;
+
+static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
+static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// 左右修饰键各自的设备位（NX_DEVICE*KEYMASK），用来判断 FlagsChanged 是按下还是松开
+fn device_bit(vk: u16) -> Option<u64> {
+    Some(match vk {
+        0x3B => 0x0000_0001, // 左 Ctrl
+        0x38 => 0x0000_0002, // 左 Shift
+        0x3C => 0x0000_0004, // 右 Shift
+        0x37 => 0x0000_0008, // 左 ⌘
+        0x36 => 0x0000_0010, // 右 ⌘
+        0x3A => 0x0000_0020, // 左 Option
+        0x3D => 0x0000_0040, // 右 Option
+        0x3E => 0x0000_2000, // 右 Ctrl
+        _ => return None,
+    })
+}
+
+extern "C" fn tap_cb(_proxy: CGEventTapProxy, ty: u32, ev: CGEventRef, _user: *mut c_void) -> CGEventRef {
+    unsafe {
+        if ty == TAP_DISABLED_TIMEOUT || ty == TAP_DISABLED_USER {
+            let t = TAP.load(Ordering::Acquire);
+            if !t.is_null() {
+                CGEventTapEnable(t, true);
+            }
+            return ev;
+        }
+        let Some(hub) = HUB.get() else { return ev };
+        if CGEventGetIntegerValueField(ev, F_USER_DATA) == MAGIC as i64 {
+            return ev;
+        }
+        let swallow = match ty {
+            MOVED | LEFT_DRAGGED | RIGHT_DRAGGED | OTHER_DRAGGED => {
+                let p = CGEventGetLocation(ev);
+                let dx = CGEventGetIntegerValueField(ev, F_DELTA_X) as f64;
+                let dy = CGEventGetIntegerValueField(ev, F_DELTA_Y) as f64;
+                hub.on_motion(p.x.floor() as i32, p.y.floor() as i32, dx, dy)
+            }
+            LEFT_DOWN => hub.on_button(0, true),
+            LEFT_UP => hub.on_button(0, false),
+            RIGHT_DOWN => hub.on_button(1, true),
+            RIGHT_UP => hub.on_button(1, false),
+            OTHER_DOWN | OTHER_UP => {
+                let b = CGEventGetIntegerValueField(ev, F_BUTTON).clamp(2, 7) as u8;
+                hub.on_button(b, ty == OTHER_DOWN)
+            }
+            SCROLL => {
+                // 定点数「行」，换成 1/120 格；Mac 的横向正数是向左，线上约定向右为正
+                let dy = (CGEventGetDoubleValueField(ev, F_SCROLL_FIXED_1) * 120.0).round() as i32;
+                let dx = -(CGEventGetDoubleValueField(ev, F_SCROLL_FIXED_2) * 120.0).round() as i32;
+                if hub.grabbed() && dx == 0 && dy == 0 {
+                    true
+                } else {
+                    hub.on_wheel(dx, dy)
+                }
+            }
+            KEY_DOWN | KEY_UP => {
+                let vk = CGEventGetIntegerValueField(ev, F_KEYCODE) as u16;
+                match keymap::hid_from_mac(vk) {
+                    Some(hid) => hub.on_key(hid, ty == KEY_DOWN),
+                    None => hub.grabbed(),
+                }
+            }
+            FLAGS_CHANGED => {
+                let vk = CGEventGetIntegerValueField(ev, F_KEYCODE) as u16;
+                let flags = CGEventGetFlags(ev);
+                match (keymap::hid_from_mac(vk), device_bit(vk)) {
+                    (Some(hid), Some(bit)) => hub.on_key(hid, flags & bit != 0),
+                    // Caps Lock：每按一次切换一次，转成一次按下+松开
+                    (Some(hid), None) if hid == keymap::CAPS => {
+                        let s = hub.on_key(hid, true);
+                        hub.on_key(hid, false);
+                        s
+                    }
+                    _ => hub.grabbed(),
+                }
+            }
+            _ => false,
+        };
+        if swallow {
+            std::ptr::null_mut()
+        } else {
+            ev
+        }
+    }
+}
+
+struct Src(CGEventSourceRef);
+unsafe impl Send for Src {}
+unsafe impl Sync for Src {}
+
+pub struct Mac {
+    src: Src,
+    /// 双击判断：上次按下的键、时间、位置、连击数
+    clicks: Mutex<(u8, Instant, (i32, i32), i64)>,
+    wheel: Mutex<(i32, i32)>,
+}
+
+impl Mac {
+    pub fn new() -> Mac {
+        let src = unsafe { CGEventSourceCreate(0) }; // CombinedSessionState
+        if !src.is_null() {
+            unsafe { CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0) };
+        }
+        Mac { src: Src(src), clicks: Mutex::new((255, Instant::now(), (0, 0), 0)), wheel: Mutex::new((0, 0)) }
+    }
+
+    unsafe fn post(&self, e: CGEventRef) {
+        if e.is_null() {
+            return;
+        }
+        CGEventSetIntegerValueField(e, F_USER_DATA, MAGIC as i64);
+        CGEventPost(0, e); // kCGHIDEventTap
+        CFRelease(e);
+    }
+}
+
+impl Default for Mac {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn hide() {
+    if !HIDDEN.swap(true, Ordering::AcqRel) {
+        unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+    }
+}
+
+fn show() {
+    if HIDDEN.swap(false, Ordering::AcqRel) {
+        unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
+    }
+}
+
+impl Platform for Mac {
+    fn os(&self) -> &'static str {
+        "macos"
+    }
+
+    fn displays(&self) -> Vec<Display> {
+        let mut ids = [0u32; 16];
+        let mut n = 0u32;
+        if unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) } != 0 {
+            return vec![];
+        }
+        let main = unsafe { CGMainDisplayID() };
+        let mut list: Vec<u32> = ids[..n as usize].to_vec();
+        list.sort_by_key(|&d| d != main);
+        let mut ext = 0;
+        list.into_iter()
+            .map(|d| unsafe {
+                let b = CGDisplayBounds(d);
+                let mm = CGDisplayScreenSize(d);
+                let builtin = CGDisplayIsBuiltin(d) != 0;
+                let name = if builtin {
+                    "Built-in Display".to_string()
+                } else {
+                    ext += 1;
+                    format!("Display {ext}")
+                };
+                Display {
+                    id: d.to_string(),
+                    name,
+                    width: b.size.width.round() as u32,
+                    height: b.size.height.round() as u32,
+                    x: b.origin.x.round() as i32,
+                    y: b.origin.y.round() as i32,
+                    physical_mm: [mm.width.round() as u32, mm.height.round() as u32],
+                    scale: 1.0,
+                }
+            })
+            .collect()
+    }
+
+    fn trusted(&self, prompt: bool) -> bool {
+        unsafe {
+            if !prompt {
+                return AXIsProcessTrusted() != 0;
+            }
+            let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+            let dict = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+            AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef() as *const c_void) != 0
+        }
+    }
+
+    fn start(&self, hub: Arc<Hub>) -> Result<(), String> {
+        if HUB.set(hub).is_err() {
+            return Ok(());
+        }
+        unsafe {
+            let conn = _CGSDefaultConnection();
+            let key = CFString::from_static_string("SetsCursorInBackground");
+            CGSSetConnectionProperty(conn, conn, key.as_concrete_TypeRef(), CFBoolean::true_value().as_concrete_TypeRef() as *const c_void);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("ulpc-tap".into())
+            .spawn(move || unsafe {
+                let mask: u64 = [
+                    LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, MOVED, LEFT_DRAGGED, RIGHT_DRAGGED, KEY_DOWN, KEY_UP, FLAGS_CHANGED, SCROLL, OTHER_DOWN, OTHER_UP, OTHER_DRAGGED,
+                ]
+                .iter()
+                .fold(0, |m, t| m | (1u64 << t));
+                // kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault（可以吞事件）
+                let tap = CGEventTapCreate(1, 0, 0, mask, tap_cb, std::ptr::null_mut());
+                if tap.is_null() {
+                    let _ = tx.send(Err("需要在「系统设置 › 隐私与安全性 › 辅助功能」里允许 UltraLinking Multi PC".to_string()));
+                    return;
+                }
+                TAP.store(tap, Ordering::Release);
+                let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+                let _ = tx.send(Ok(()));
+                CFRunLoopRun();
+            })
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
+    }
+
+    fn grab(&self, _x: i32, _y: i32) {
+        unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+        hide();
+    }
+
+    fn ungrab(&self, warp: Option<(i32, i32)>) {
+        unsafe {
+            if let Some((x, y)) = warp {
+                CGWarpMouseCursorPosition(CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 });
+            }
+            // 重新关联也顺便取消了 warp 之后 0.25 秒的本地事件抑制
+            CGAssociateMouseAndMouseCursorPosition(1);
+        }
+        show();
+    }
+
+    fn show_cursor(&self) {
+        show();
+    }
+
+    fn cursor(&self) -> (i32, i32) {
+        unsafe {
+            let e = CGEventCreate(std::ptr::null_mut());
+            if e.is_null() {
+                return (0, 0);
+            }
+            let p = CGEventGetLocation(e);
+            CFRelease(e);
+            (p.x.floor() as i32, p.y.floor() as i32)
+        }
+    }
+
+    fn inject_move(&self, x: i32, y: i32, dx: i32, dy: i32, buttons: u8) {
+        let (ty, btn) = if buttons & 1 != 0 {
+            (LEFT_DRAGGED, 0)
+        } else if buttons & 2 != 0 {
+            (RIGHT_DRAGGED, 1)
+        } else if buttons & !3 != 0 {
+            (OTHER_DRAGGED, 2)
+        } else {
+            (MOVED, 0)
+        };
+        unsafe {
+            let e = CGEventCreateMouseEvent(self.src.0, ty, CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 }, btn);
+            if e.is_null() {
+                return;
+            }
+            CGEventSetIntegerValueField(e, F_DELTA_X, dx as i64);
+            CGEventSetIntegerValueField(e, F_DELTA_Y, dy as i64);
+            self.post(e);
+        }
+    }
+
+    fn inject_button(&self, b: u8, down: bool, x: i32, y: i32) {
+        let (ty, btn) = match (b, down) {
+            (0, true) => (LEFT_DOWN, 0),
+            (0, false) => (LEFT_UP, 0),
+            (1, true) => (RIGHT_DOWN, 1),
+            (1, false) => (RIGHT_UP, 1),
+            (b, true) => (OTHER_DOWN, b as u32),
+            (b, false) => (OTHER_UP, b as u32),
+        };
+        // 连击：0.5 秒内、4 像素内、同一个键 → 双击/三击
+        let count = {
+            let mut c = self.clicks.lock().unwrap();
+            if down {
+                let near = (c.2 .0 - x).abs() <= 4 && (c.2 .1 - y).abs() <= 4;
+                c.3 = if c.0 == b && near && c.1.elapsed().as_millis() < 500 { c.3 + 1 } else { 1 };
+                *c = (b, Instant::now(), (x, y), c.3);
+            }
+            c.3.max(1)
+        };
+        unsafe {
+            let e = CGEventCreateMouseEvent(self.src.0, ty, CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 }, btn);
+            if e.is_null() {
+                return;
+            }
+            CGEventSetIntegerValueField(e, F_CLICK_STATE, count);
+            self.post(e);
+        }
+    }
+
+    fn inject_wheel(&self, dx: i32, dy: i32) {
+        unsafe {
+            if dx % 120 == 0 && dy % 120 == 0 {
+                // 普通滚轮：一格一行
+                let e = CGEventCreateScrollWheelEvent(self.src.0, 1, 2, dy / 120, -dx / 120);
+                self.post(e);
+            } else {
+                // 触控板 / 高精度滚轮：按像素，一格约 40 像素
+                let mut w = self.wheel.lock().unwrap();
+                w.0 += dx * 40;
+                w.1 += dy * 40;
+                let (px, py) = (w.0 / 120, w.1 / 120);
+                w.0 -= px * 120;
+                w.1 -= py * 120;
+                if px != 0 || py != 0 {
+                    let e = CGEventCreateScrollWheelEvent(self.src.0, 0, 2, py, -px);
+                    self.post(e);
+                }
+            }
+        }
+    }
+
+    fn inject_key(&self, hid: u16, down: bool, held: &HashSet<u16>) {
+        let Some(vk) = keymap::mac_from_hid(hid) else { return };
+        let mut flags = 0u64;
+        let has = |a: u16, b: u16| held.contains(&a) || held.contains(&b);
+        if has(keymap::L_SHIFT, keymap::R_SHIFT) {
+            flags |= FLAG_SHIFT;
+        }
+        if has(keymap::L_CTRL, keymap::R_CTRL) {
+            flags |= FLAG_CTRL;
+        }
+        if has(keymap::L_ALT, keymap::R_ALT) {
+            flags |= FLAG_ALT;
+        }
+        if has(keymap::L_GUI, keymap::R_GUI) {
+            flags |= FLAG_CMD;
+        }
+        for &h in held {
+            if let Some(bit) = keymap::mac_from_hid(h).and_then(device_bit) {
+                flags |= bit;
+            }
+        }
+        // 方向键和导航键在 Mac 上带 Fn / 小键盘标志，有的程序靠它判断
+        if (0x4F..=0x52).contains(&hid) {
+            flags |= FLAG_FN | FLAG_NUMPAD;
+        } else if (0x49..=0x4E).contains(&hid) {
+            flags |= FLAG_FN;
+        }
+        unsafe {
+            let e = CGEventCreateKeyboardEvent(self.src.0, vk, down);
+            if e.is_null() {
+                return;
+            }
+            if keymap::is_modifier(hid) {
+                CGEventSetType(e, FLAGS_CHANGED);
+            }
+            CGEventSetFlags(e, flags);
+            self.post(e);
+        }
+    }
+}

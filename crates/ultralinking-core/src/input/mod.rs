@@ -155,12 +155,14 @@ impl Hub {
             return true;
         }
         let zones = self.zones.read().unwrap();
+        // 光标已经顶在边上时，系统可能报告一次「没动」的移动（鼠标在动、光标被屏边挡住），也算往外推
+        let still = dx == 0.0 && dy == 0.0;
         let hit = zones.iter().find(|z| {
             let (along, push) = match z.side {
-                Side::Right => (y, x >= z.at && dx > 0.0),
-                Side::Left => (y, x <= z.at && dx < 0.0),
-                Side::Bottom => (x, y >= z.at && dy > 0.0),
-                Side::Top => (x, y <= z.at && dy < 0.0),
+                Side::Right => (y, x >= z.at && (dx > 0.0 || still)),
+                Side::Left => (y, x <= z.at && (dx < 0.0 || still)),
+                Side::Bottom => (x, y >= z.at && (dy > 0.0 || still)),
+                Side::Top => (x, y <= z.at && (dy < 0.0 || still)),
             };
             push && along >= z.from && along < z.to
         });
