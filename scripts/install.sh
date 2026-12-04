@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# MultiDesk 一键安装（macOS）。
-#   curl -fsSL https://raw.githubusercontent.com/LexZeon/multidesk/main/scripts/install.sh | bash
+# UltraLinking Multi PC 一键安装（macOS）。
+#   curl -fsSL https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.sh | bash
 # 也可以在仓库里直接运行：./scripts/install.sh
 #
 # 先找 GitHub Releases 里的安装包；没有就从源码编译（自动装 Rust，Node 用已有的或 Homebrew 装）。
 # 不需要 sudo：应用装到 /Applications（可写时）或 ~/Applications。
 #
 # 环境变量：
-#   MULTIDESK_REPO      仓库，默认 LexZeon/multidesk
-#   MULTIDESK_REF       分支或标签，默认 main
-#   MULTIDESK_FROM_SOURCE=1   跳过安装包，强制从源码编译
-#   MULTIDESK_NO_LAUNCH=1     装完不自动打开
+#   ULTRALINKING_REPO      仓库，默认 LexZeon/ultralinking-multi-pc
+#   ULTRALINKING_REF       分支或标签，默认 main
+#   ULTRALINKING_FROM_SOURCE=1   跳过安装包，强制从源码编译
+#   ULTRALINKING_NO_LAUNCH=1     装完不自动打开
 set -euo pipefail
 
-REPO="${MULTIDESK_REPO:-LexZeon/multidesk}"
-REF="${MULTIDESK_REF:-main}"
-APP_NAME="MultiDesk"
-WORK="${MULTIDESK_HOME:-$HOME/.multidesk}"
+REPO="${ULTRALINKING_REPO:-LexZeon/ultralinking-multi-pc}"
+REF="${ULTRALINKING_REF:-main}"
+APP_NAME="UltraLinking Multi PC"
+WORK="${ULTRALINKING_HOME:-$HOME/.ultralinking}"
 
 say()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
 fail() { printf '\033[31mxx\033[0m %s\n' "$*" >&2; exit 1; }
@@ -40,7 +40,7 @@ install_app() {  # $1 = 一个 .app 的路径
 }
 
 try_release() {
-  [ "${MULTIDESK_FROM_SOURCE:-0}" = "1" ] && return 1
+  [ "${ULTRALINKING_FROM_SOURCE:-0}" = "1" ] && return 1
   have curl || return 1
   say "查找 $REPO 的安装包…"
   local json url
@@ -115,8 +115,8 @@ build_from_source() {
 
 try_release || build_from_source
 
-pkill -x "$APP_NAME" 2>/dev/null || pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
-if [ "${MULTIDESK_NO_LAUNCH:-0}" != "1" ]; then
+pkill -x ultralinking 2>/dev/null || pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
+if [ "${ULTRALINKING_NO_LAUNCH:-0}" != "1" ]; then
   open "$DEST/$APP_NAME.app"
   say "已启动。看菜单栏右上角的图标：点一下打开排列面板，右键（或按住 Control 点）开关协同模式。"
 else

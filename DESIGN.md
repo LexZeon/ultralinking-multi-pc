@@ -1,4 +1,4 @@
-# MultiDesk 设计规范
+# UltraLinking Multi PC 设计规范
 
 整套产品（面板、总览地图、托盘、图标、安装提示、README 和以后的网站、VR/AR 版）只用这一套设计语言。新做任何界面或图片前先读这里。
 

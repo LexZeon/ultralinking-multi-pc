@@ -1,16 +1,16 @@
 //! 命令行：让人或 AI agent 不打开界面也能查看和调整。输出都是 JSON，方便程序读。
 //!
-//!   multi-desk devices                 列出电脑（原型里是模拟数据）
-//!   multi-desk layout                  打印当前布局
-//!   multi-desk layout set <file|->     用 JSON 文件（或标准输入）替换布局，面板下次打开时生效
-//!   multi-desk layout path             布局文件的位置
+//!   ultralinking devices                 列出电脑（原型里是模拟数据）
+//!   ultralinking layout                  打印当前布局
+//!   ultralinking layout set <file|->     用 JSON 文件（或标准输入）替换布局，面板下次打开时生效
+//!   ultralinking layout path             布局文件的位置
 //!
 //! 以后会加：pair <code>（配对新电脑）、collab on|off（需要和正在运行的程序通信）、
 //! 以及同样能力的 MCP 服务，让 agent 帮用户连接各台电脑。
 
 use std::{fs, io::Read, path::PathBuf};
 
-const IDENTIFIER: &str = "dev.multidesk.prototype";
+const IDENTIFIER: &str = "dev.ultralinking.multipc";
 
 fn layout_path() -> Option<PathBuf> {
     // 和 Tauri 的 app_config_dir 一致：Mac ~/Library/Application Support/<id>，Windows %APPDATA%\<id>
@@ -26,7 +26,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: multi-desk devices | layout [path | set <file|->]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->]");
     2
 }
 

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MultiDesk",
+  "productName": "UltraLinking Multi PC",
   "version": "0.1.0",
-  "identifier": "dev.multidesk.prototype",
+  "identifier": "dev.ultralinking.multipc",
   "build": {
     "frontendDist": "../src"
   },

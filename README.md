@@ -1,4 +1,4 @@
-# MultiDesk 原型（暂定名）
+# UltraLinking Multi PC
 
 把你登录过的几台电脑连成一套：在托盘里打开「协同模式」，鼠标键盘就能像多显示器一样从一台电脑划到另一台。
 这是第一个原型，只做两件事：
@@ -14,14 +14,14 @@
 
 ```bash
 # macOS
-curl -fsSL https://raw.githubusercontent.com/LexZeon/multidesk/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.sh | bash
 ```
 ```powershell
 # Windows（PowerShell）
-irm https://raw.githubusercontent.com/LexZeon/multidesk/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 | iex
 ```
 
-有发布的安装包就直接下载安装；还没有就自动装好编译工具，从源码编译再安装。仓库地址 `LexZeon/multidesk` 是暂定的，建好仓库后再改。
+有发布的安装包就直接下载安装；还没有就自动装好编译工具，从源码编译再安装。仓库地址 `LexZeon/ultralinking-multi-pc` 是暂定的，建好仓库后再改。
 
 ## 开发运行
 
@@ -49,7 +49,7 @@ scripts/install.*   一键安装（macOS / Windows）
 AGENTS.md           给 AI 助手看的安装说明
 ```
 
-布局保存位置：系统的应用配置目录下 `dev.multidesk.prototype/layout.json`
+布局保存位置：系统的应用配置目录下 `dev.ultralinking.multipc/layout.json`
 （Windows：`%APPDATA%`，Mac：`~/Library/Application Support`）。
 格式（v2）：`{"version":2,"devices":[{"id","x","y","pose":null}]}`，每台电脑一个偏移，单位是虚拟桌面像素，本机第一块屏左上角为 (0,0)。
 每块屏的位置 = 电脑偏移 + 它在系统设置里的位置。显示器还带 `physicalMm`（实际尺寸），`pose` 留给以后的 VR/AR 版放三维位置和朝向。

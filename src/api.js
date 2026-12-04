@@ -22,8 +22,8 @@ const MOCK_DEVICES = [
   ] },
 ];
 
-const KEY_LAYOUT = "mdc.layout";
-const KEY_MODE = "mdc.collab";
+const KEY_LAYOUT = "ul.layout";
+const KEY_MODE = "ul.collab";
 
 // 预览页里 localStorage 可能不可用，失败就只在内存里记
 const mem = {};

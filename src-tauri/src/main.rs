@@ -5,7 +5,7 @@ fn main() {
     // 带参数运行时是给人和 AI agent 用的命令行，不启动界面
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
-        std::process::exit(multi_desk_lib::cli::main(&args));
+        std::process::exit(ultralinking_lib::cli::main(&args));
     }
-    multi_desk_lib::run()
+    ultralinking_lib::run()
 }

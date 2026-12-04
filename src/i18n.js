@@ -6,7 +6,7 @@
 
 const tauri = window.__TAURI__;
 const FALLBACK = "en";
-const KEY = "mdc.lang";
+const KEY = "ul.lang";
 
 let dicts = {}; // { "en": {...}, "ja": {...} }
 export let lang = FALLBACK;

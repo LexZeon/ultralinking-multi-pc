@@ -1,22 +1,22 @@
-# MultiDesk 一键安装（Windows 10 1809+ / Windows 11）。在 PowerShell 里运行：
-#   irm https://raw.githubusercontent.com/LexZeon/multidesk/main/scripts/install.ps1 | iex
+# UltraLinking Multi PC 一键安装（Windows 10 1809+ / Windows 11）。在 PowerShell 里运行：
+#   irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 | iex
 # 也可以在仓库里直接运行：powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 #
 # 先找 GitHub Releases 里的安装包；没有就从源码编译（用 winget 装缺的 Git、Node、Rust、C++ 编译工具）。
 #
 # 环境变量：
-#   MULTIDESK_REPO      仓库，默认 LexZeon/multidesk
-#   MULTIDESK_REF       分支或标签，默认 main
-#   MULTIDESK_FROM_SOURCE=1   跳过安装包，强制从源码编译
-#   MULTIDESK_NO_LAUNCH=1     装完不自动打开
+#   ULTRALINKING_REPO      仓库，默认 LexZeon/ultralinking-multi-pc
+#   ULTRALINKING_REF       分支或标签，默认 main
+#   ULTRALINKING_FROM_SOURCE=1   跳过安装包，强制从源码编译
+#   ULTRALINKING_NO_LAUNCH=1     装完不自动打开
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$Repo    = if ($env:MULTIDESK_REPO) { $env:MULTIDESK_REPO } else { 'LexZeon/multidesk' }
-$Ref     = if ($env:MULTIDESK_REF)  { $env:MULTIDESK_REF }  else { 'main' }
-$Work    = if ($env:MULTIDESK_HOME) { $env:MULTIDESK_HOME } else { Join-Path $env:LOCALAPPDATA 'MultiDesk\build' }
-$AppName = 'MultiDesk'
+$Repo    = if ($env:ULTRALINKING_REPO) { $env:ULTRALINKING_REPO } else { 'LexZeon/ultralinking-multi-pc' }
+$Ref     = if ($env:ULTRALINKING_REF)  { $env:ULTRALINKING_REF }  else { 'main' }
+$Work    = if ($env:ULTRALINKING_HOME) { $env:ULTRALINKING_HOME } else { Join-Path $env:LOCALAPPDATA 'UltraLinking\build' }
+$AppName = 'UltraLinking Multi PC'
 
 function Say($m)  { Write-Host "==> $m" -ForegroundColor Cyan }
 function Fail($m) { Write-Host "xx $m" -ForegroundColor Red; exit 1 }
@@ -35,15 +35,15 @@ function Winget-Install($id, $extra = @()) {
 
 function Run-Installer($exe) {
   Say "运行安装程序（当前用户，静默）…"
-  Get-Process -Name 'multi-desk', $AppName -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process -Name 'ultralinking', $AppName -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Process -FilePath $exe -ArgumentList '/S' -Wait
 }
 
 function Try-Release {
-  if ($env:MULTIDESK_FROM_SOURCE -eq '1') { return $false }
+  if ($env:ULTRALINKING_FROM_SOURCE -eq '1') { return $false }
   try {
     Say "查找 $Repo 的安装包…"
-    $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'multidesk-installer' }
+    $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'ultralinking-installer' }
     $asset = $rel.assets | Where-Object { $_.name -match '_x64-setup\.exe$' } | Select-Object -First 1
     if (-not $asset) { Say '还没有可用的安装包，改为从源码编译。'; return $false }
     $tmp = Join-Path $env:TEMP $asset.name
@@ -104,13 +104,13 @@ function Build-From-Source {
 if (-not (Try-Release)) { Build-From-Source }
 
 $exe = @(
-  (Join-Path $env:LOCALAPPDATA "$AppName\multi-desk.exe"),
-  (Join-Path $env:LOCALAPPDATA "Programs\$AppName\multi-desk.exe")
+  (Join-Path $env:LOCALAPPDATA "$AppName\ultralinking.exe"),
+  (Join-Path $env:LOCALAPPDATA "Programs\$AppName\ultralinking.exe")
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
-if ($env:MULTIDESK_NO_LAUNCH -ne '1' -and $exe) {
+if ($env:ULTRALINKING_NO_LAUNCH -ne '1' -and $exe) {
   Start-Process $exe
   Say '已启动。看任务栏右下角的托盘图标（可能在 ^ 里）：单击打开排列面板，右键开关协同模式。'
 } else {
-  Say '已安装。在开始菜单里搜索 MultiDesk 打开。'
+  Say '已安装。在开始菜单里搜索 UltraLinking Multi PC 打开。'
 }

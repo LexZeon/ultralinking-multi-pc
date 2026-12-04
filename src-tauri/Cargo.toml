@@ -1,12 +1,12 @@
 [package]
-name = "multi-desk"
+name = "ultralinking"
 version = "0.1.0"
 description = "多电脑协同原型：托盘开关 + 排列面板"
 edition = "2021"
 license = "Apache-2.0"
 
 [lib]
-name = "multi_desk_lib"
+name = "ultralinking_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
