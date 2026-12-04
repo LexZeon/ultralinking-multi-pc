@@ -1,0 +1,119 @@
+//! 虚拟平台：没有真实键鼠，只把注入的事件记下来。用于自动化测试、性能测试和暂不支持的系统。
+
+use super::{Hub, Platform};
+use crate::geometry::Display;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Injected {
+    Move { x: i32, y: i32 },
+    Button { b: u8, down: bool },
+    Wheel { dx: i32, dy: i32 },
+    Key { hid: u16, down: bool },
+}
+
+pub struct Virtual {
+    displays: Mutex<Vec<Display>>,
+    cursor: Mutex<(i32, i32)>,
+    log: Mutex<Vec<(Instant, Injected)>>,
+    hub: Mutex<Option<Arc<Hub>>>,
+    pub grabbed: Mutex<bool>,
+    os: &'static str,
+}
+
+impl Virtual {
+    pub fn new(displays: Vec<Display>) -> Virtual {
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        Virtual::with_os(displays, os)
+    }
+
+    /// 测试里模拟别的系统（比如 Mac 和 Windows 互控时 ⌘/Ctrl 对调）
+    pub fn with_os(displays: Vec<Display>, os: &'static str) -> Virtual {
+        Virtual {
+            os,
+            displays: Mutex::new(displays),
+            cursor: Mutex::new((0, 0)),
+            log: Mutex::new(Vec::new()),
+            hub: Mutex::new(None),
+            grabbed: Mutex::new(false),
+        }
+    }
+
+    pub fn log(&self) -> Vec<Injected> {
+        self.log.lock().unwrap().iter().map(|x| x.1.clone()).collect()
+    }
+
+    pub fn timed_log(&self) -> Vec<(Instant, Injected)> {
+        self.log.lock().unwrap().clone()
+    }
+
+    pub fn clear_log(&self) {
+        self.log.lock().unwrap().clear();
+    }
+
+    pub fn set_displays(&self, d: Vec<Display>) {
+        *self.displays.lock().unwrap() = d;
+    }
+
+    /// 测试用：模拟本机用户动鼠标
+    pub fn hub(&self) -> Option<Arc<Hub>> {
+        self.hub.lock().unwrap().clone()
+    }
+
+    pub fn set_cursor(&self, x: i32, y: i32) {
+        *self.cursor.lock().unwrap() = (x, y);
+    }
+
+    fn push(&self, e: Injected) {
+        self.log.lock().unwrap().push((Instant::now(), e));
+    }
+}
+
+impl Platform for Virtual {
+    fn os(&self) -> &'static str {
+        self.os
+    }
+    fn displays(&self) -> Vec<Display> {
+        self.displays.lock().unwrap().clone()
+    }
+    fn start(&self, hub: Arc<Hub>) -> Result<(), String> {
+        *self.hub.lock().unwrap() = Some(hub);
+        Ok(())
+    }
+    fn trusted(&self, _prompt: bool) -> bool {
+        true
+    }
+    fn grab(&self, _x: i32, _y: i32) {
+        *self.grabbed.lock().unwrap() = true;
+    }
+    fn ungrab(&self, warp: Option<(i32, i32)>) {
+        *self.grabbed.lock().unwrap() = false;
+        if let Some((x, y)) = warp {
+            self.set_cursor(x, y);
+        }
+    }
+    fn cursor(&self) -> (i32, i32) {
+        *self.cursor.lock().unwrap()
+    }
+    fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
+        self.set_cursor(x, y);
+        self.push(Injected::Move { x, y });
+    }
+    fn inject_button(&self, b: u8, down: bool, _x: i32, _y: i32) {
+        self.push(Injected::Button { b, down });
+    }
+    fn inject_wheel(&self, dx: i32, dy: i32) {
+        self.push(Injected::Wheel { dx, dy });
+    }
+    fn inject_key(&self, hid: u16, down: bool, _held: &HashSet<u16>) {
+        self.push(Injected::Key { hid, down });
+    }
+}

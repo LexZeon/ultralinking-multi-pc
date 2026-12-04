@@ -1,0 +1,418 @@
+//! 键鼠：采集（控制方）和注入（被控方）。
+//!
+//! 平台层只做三件事：把系统的键鼠事件交给 [`Hub`]、按 Hub 的要求吞掉或放行；冻结/隐藏/恢复光标；把收到的事件注入系统。
+//! 什么时候该交给别的电脑，由 Hub 按「本机通往别的电脑的边」同步判断，不经过网络线程，
+//! 所以光标推到边上的那一下就能接住，不会先在本机抖一下。
+
+use crate::geometry::{Display, Side, Zone};
+use crate::keymap;
+use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, RwLock,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+pub mod virt;
+
+/// 我们自己注入的事件带这个标记，采集时认出来跳过，避免自己控制自己
+pub const MAGIC: usize = 0x554C_5043; // "ULPC"
+
+/// 采集到的、要交给引擎的事件
+#[derive(Debug, Clone, PartialEq)]
+pub enum Captured {
+    /// 光标推出了本机某条通往别的电脑的边，本机已冻结光标
+    Cross { display: String, side: Side, x: i32, y: i32 },
+    /// 逻辑点
+    Motion { dx: f32, dy: f32 },
+    Button { b: u8, down: bool },
+    Wheel { dx: i32, dy: i32 },
+    Key { hid: u16, down: bool },
+    /// 急停：Ctrl+Alt+Esc（Mac 上 Ctrl+Option+Esc），立刻回到本机
+    Escape,
+}
+
+pub trait Platform: Send + Sync + 'static {
+    fn os(&self) -> &'static str;
+    fn displays(&self) -> Vec<Display>;
+    /// 安装系统钩子，开始把事件交给 hub
+    fn start(&self, hub: Arc<Hub>) -> Result<(), String>;
+    /// 有没有采集/注入键鼠的权限（Mac：辅助功能）。prompt=true 时弹系统授权框
+    fn trusted(&self, prompt: bool) -> bool;
+    /// 冻结并隐藏本机光标（可能在钩子线程里被调用，要快）
+    fn grab(&self, x: i32, y: i32);
+    /// 恢复光标，warp 给出时移到那里
+    fn ungrab(&self, warp: Option<(i32, i32)>);
+    fn cursor(&self) -> (i32, i32);
+    /// buttons：当前按着的键位图（bit0 左 bit1 右 bit2 中），Mac 要据此发拖动事件
+    fn inject_move(&self, x: i32, y: i32, dx: i32, dy: i32, buttons: u8);
+    fn inject_button(&self, b: u8, down: bool, x: i32, y: i32);
+    fn inject_wheel(&self, dx: i32, dy: i32);
+    /// held：此刻按着的所有键（HID），Mac 要据此设置修饰键标志
+    fn inject_key(&self, hid: u16, down: bool, held: &HashSet<u16>);
+    /// 光标出现在被控电脑上时调用（例如 Mac 上取消隐藏）
+    fn show_cursor(&self) {}
+}
+
+/// 当前平台的实现；不支持的平台（Linux 等）用虚拟实现，只能当被测对象
+pub fn native() -> Arc<dyn Platform> {
+    #[cfg(target_os = "macos")]
+    return Arc::new(macos::Mac::new());
+    #[cfg(target_os = "windows")]
+    return Arc::new(windows::Win::new());
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    return Arc::new(virt::Virtual::new(vec![]));
+}
+
+const BUTTON_BASE: u16 = 0x1000;
+
+#[derive(Default)]
+struct Held {
+    /// 本机物理上按着的键和鼠标键（鼠标键 = BUTTON_BASE + b）
+    down: HashSet<u16>,
+    /// 交出控制时就按着的：它们松开的事件要还给本机，不然本机会以为一直按着
+    pass_up: HashSet<u16>,
+}
+
+pub struct Hub {
+    grabbed: AtomicBool,
+    zones: RwLock<Vec<Zone>>,
+    displays: RwLock<Vec<Display>>,
+    /// 交出控制时所在屏的缩放，用来把原生位移换成逻辑点
+    scale: Mutex<f64>,
+    held: Mutex<Held>,
+    tx: UnboundedSender<Captured>,
+    platform: Arc<dyn Platform>,
+}
+
+impl Hub {
+    pub fn new(platform: Arc<dyn Platform>, tx: UnboundedSender<Captured>) -> Arc<Hub> {
+        Arc::new(Hub {
+            grabbed: AtomicBool::new(false),
+            zones: RwLock::new(Vec::new()),
+            displays: RwLock::new(platform.displays()),
+            scale: Mutex::new(1.0),
+            held: Mutex::new(Held::default()),
+            tx,
+            platform,
+        })
+    }
+
+    pub fn platform(&self) -> &Arc<dyn Platform> {
+        &self.platform
+    }
+
+    pub fn grabbed(&self) -> bool {
+        self.grabbed.load(Ordering::Acquire)
+    }
+
+    pub fn set_zones(&self, z: Vec<Zone>) {
+        *self.zones.write().unwrap() = z;
+    }
+
+    pub fn set_displays(&self, d: Vec<Display>) {
+        *self.displays.write().unwrap() = d;
+    }
+
+    fn begin_grab(&self, x: i32, y: i32, display: Option<&str>) -> bool {
+        if self.grabbed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let ds = self.displays.read().unwrap();
+        let d = display.and_then(|id| ds.iter().find(|d| d.id == id)).or_else(|| ds.iter().find(|d| d.contains(x, y)));
+        *self.scale.lock().unwrap() = d.map(|d| d.scale).unwrap_or(1.0).max(0.1);
+        drop(ds);
+        let mut h = self.held.lock().unwrap();
+        h.pass_up = h.down.clone();
+        drop(h);
+        self.platform.grab(x, y);
+        true
+    }
+
+    /// 引擎主动交出（地图总览里点「操控」）
+    pub fn force_grab(&self) -> bool {
+        let (x, y) = self.platform.cursor();
+        self.begin_grab(x, y, None)
+    }
+
+    /// 收回控制。warp：光标回来的位置（本机系统坐标）
+    pub fn release(&self, warp: Option<(i32, i32)>) {
+        if self.grabbed.swap(false, Ordering::AcqRel) {
+            self.held.lock().unwrap().pass_up.clear();
+            self.platform.ungrab(warp);
+        }
+    }
+
+    /// 返回 true 表示吞掉这个事件（本机不处理）
+    pub fn on_motion(&self, x: i32, y: i32, dx: f64, dy: f64) -> bool {
+        if self.grabbed() {
+            let s = *self.scale.lock().unwrap();
+            let _ = self.tx.send(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
+            return true;
+        }
+        let zones = self.zones.read().unwrap();
+        let hit = zones.iter().find(|z| {
+            let (along, push) = match z.side {
+                Side::Right => (y, x >= z.at && dx > 0.0),
+                Side::Left => (y, x <= z.at && dx < 0.0),
+                Side::Bottom => (x, y >= z.at && dy > 0.0),
+                Side::Top => (x, y <= z.at && dy < 0.0),
+            };
+            push && along >= z.from && along < z.to
+        });
+        let Some(z) = hit.cloned() else { return false };
+        drop(zones);
+        // 落点按边上的位置算（Windows 钩子里的坐标可能已经越过边一点）
+        let (cx, cy) = match z.side {
+            Side::Left | Side::Right => (z.at, y),
+            Side::Top | Side::Bottom => (x, z.at),
+        };
+        if self.begin_grab(cx, cy, Some(&z.display)) {
+            let _ = self.tx.send(Captured::Cross { display: z.display, side: z.side, x: cx, y: cy });
+        }
+        true
+    }
+
+    pub fn on_button(&self, b: u8, down: bool) -> bool {
+        self.on_press(BUTTON_BASE + b as u16, down, Captured::Button { b, down })
+    }
+
+    pub fn on_key(&self, hid: u16, down: bool) -> bool {
+        self.on_press(hid, down, Captured::Key { hid, down })
+    }
+
+    fn on_press(&self, code: u16, down: bool, ev: Captured) -> bool {
+        let mut h = self.held.lock().unwrap();
+        if down {
+            h.down.insert(code);
+        } else {
+            h.down.remove(&code);
+        }
+        if !self.grabbed() {
+            return false;
+        }
+        if !down && h.pass_up.remove(&code) {
+            return false; // 交出前就按着的，松开还给本机
+        }
+        if down && code == keymap::ESC {
+            let ctrl = h.down.contains(&keymap::L_CTRL) || h.down.contains(&keymap::R_CTRL);
+            let alt = h.down.contains(&keymap::L_ALT) || h.down.contains(&keymap::R_ALT);
+            if ctrl && alt {
+                drop(h);
+                let _ = self.tx.send(Captured::Escape);
+                return true;
+            }
+        }
+        drop(h);
+        let _ = self.tx.send(ev);
+        true
+    }
+
+    pub fn on_wheel(&self, dx: i32, dy: i32) -> bool {
+        if !self.grabbed() {
+            return false;
+        }
+        let _ = self.tx.send(Captured::Wheel { dx, dy });
+        true
+    }
+}
+
+/// 被控方：把收到的位移变成系统光标位置，推到屏边时报告从哪条边出去
+pub struct Injector {
+    p: Arc<dyn Platform>,
+    pos: (f64, f64),
+    buttons: u8,
+    keys: HashSet<u16>,
+    wheel_acc: (i32, i32),
+    /// 已经报告过推出边了，等光标往回走或下一次 Enter 再报告
+    leaving: bool,
+}
+
+/// 推出边：从哪块屏的哪条边、边上的哪个点（系统坐标）
+#[derive(Debug, Clone, PartialEq)]
+pub struct Push {
+    pub display: String,
+    pub side: Side,
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Injector {
+    pub fn new(p: Arc<dyn Platform>) -> Injector {
+        Injector { p, pos: (0.0, 0.0), buttons: 0, keys: HashSet::new(), wheel_acc: (0, 0), leaving: false }
+    }
+
+    pub fn pos(&self) -> (i32, i32) {
+        (self.pos.0.round() as i32, self.pos.1.round() as i32)
+    }
+
+    pub fn enter(&mut self, x: i32, y: i32) {
+        self.pos = (x as f64, y as f64);
+        self.leaving = false;
+        self.p.show_cursor();
+        self.p.inject_move(x, y, 0, 0, self.buttons);
+    }
+
+    pub fn motion(&mut self, displays: &[Display], dx: f32, dy: f32) -> Option<Push> {
+        if displays.is_empty() {
+            return None;
+        }
+        // 这台电脑的人也可能动了自己的鼠标：以系统光标为准
+        let (sx, sy) = self.p.cursor();
+        if (sx as f64 - self.pos.0).abs() > 2.0 || (sy as f64 - self.pos.1).abs() > 2.0 {
+            self.pos = (sx as f64, sy as f64);
+        }
+        let (cx, cy) = self.pos();
+        let d = displays.iter().find(|d| d.contains(cx, cy)).unwrap_or_else(|| {
+            displays
+                .iter()
+                .min_by_key(|d| {
+                    let ex = (d.x - cx).max(cx - (d.x + d.width as i32 - 1)).max(0) as i64;
+                    let ey = (d.y - cy).max(cy - (d.y + d.height as i32 - 1)).max(0) as i64;
+                    ex * ex + ey * ey
+                })
+                .unwrap()
+        });
+        let s = d.scale.max(0.1);
+        let (ndx, ndy) = (dx as f64 * s, dy as f64 * s);
+        let (nx, ny) = (self.pos.0 + ndx, self.pos.1 + ndy);
+        let (ix, iy) = (nx.round() as i32, ny.round() as i32);
+        let mut push = None;
+        if displays.iter().any(|d| d.contains(ix, iy)) {
+            self.pos = (nx, ny);
+            self.leaving = false;
+        } else {
+            let (x0, y0) = (d.x as f64, d.y as f64);
+            let (x1, y1) = ((d.x + d.width as i32 - 1) as f64, (d.y + d.height as i32 - 1) as f64);
+            let over = [(Side::Right, nx - x1), (Side::Left, x0 - nx), (Side::Bottom, ny - y1), (Side::Top, y0 - ny)];
+            let side = over.iter().filter(|o| o.1 > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|o| o.0);
+            self.pos = (nx.clamp(x0, x1), ny.clamp(y0, y1));
+            if let Some(side) = side {
+                if !self.leaving {
+                    let (px, py) = self.pos();
+                    push = Some(Push { display: d.id.clone(), side, x: px, y: py });
+                }
+            }
+        }
+        let (px, py) = self.pos();
+        self.p.inject_move(px, py, ndx.round() as i32, ndy.round() as i32, self.buttons);
+        if push.is_some() {
+            self.leaving = true;
+        }
+        push
+    }
+
+    /// 报告的边没有通往别处（或对方不接），允许下次再报告
+    pub fn stay(&mut self) {
+        self.leaving = false;
+    }
+
+    pub fn button(&mut self, b: u8, down: bool) {
+        if b < 8 {
+            if down {
+                self.buttons |= 1 << b;
+            } else {
+                self.buttons &= !(1 << b);
+            }
+        }
+        let (x, y) = self.pos();
+        self.p.inject_button(b, down, x, y);
+    }
+
+    pub fn wheel(&mut self, dx: i32, dy: i32) {
+        self.wheel_acc.0 += dx;
+        self.wheel_acc.1 += dy;
+        self.p.inject_wheel(dx, dy);
+    }
+
+    pub fn key(&mut self, hid: u16, down: bool) {
+        if down {
+            self.keys.insert(hid);
+        } else if !self.keys.remove(&hid) {
+            return; // 没按下过的键不发松开
+        }
+        self.p.inject_key(hid, down, &self.keys);
+    }
+
+    /// 控制结束或断线：把还按着的键和鼠标键都松开，避免卡键
+    pub fn release_all(&mut self) {
+        let keys: Vec<u16> = self.keys.iter().copied().collect();
+        for k in keys {
+            self.keys.remove(&k);
+            self.p.inject_key(k, false, &self.keys);
+        }
+        for b in 0..8 {
+            if self.buttons & (1 << b) != 0 {
+                self.button(b, false);
+            }
+        }
+        self.leaving = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::virt::{Injected, Virtual};
+    use super::*;
+
+    fn disp(id: &str, w: u32, h: u32, x: i32, y: i32, scale: f64) -> Display {
+        Display { id: id.into(), name: id.into(), width: w, height: h, x, y, physical_mm: [0, 0], scale }
+    }
+
+    #[test]
+    fn hub_grabs_at_edge_and_returns_keys() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.5)]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        // 交出前按着 Shift
+        assert!(!hub.on_key(keymap::L_SHIFT, true));
+        assert!(!hub.on_motion(1900, 500, 5.0, 0.0));
+        assert!(!hub.grabbed());
+        assert!(hub.on_motion(1920, 500, 3.0, 0.0)); // Windows 钩子里可能越过一点
+        assert!(hub.grabbed());
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "main".into(), side: Side::Right, x: 1919, y: 500 });
+        assert!(hub.on_motion(0, 0, 3.0, -1.5));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Motion { dx: 2.0, dy: -1.0 });
+        // 交出前按下的 Shift 松开要还给本机
+        assert!(!hub.on_key(keymap::L_SHIFT, false));
+        assert!(hub.on_key(0x04, true));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Key { hid: 0x04, down: true });
+        // 急停
+        hub.on_key(keymap::L_CTRL, true);
+        hub.on_key(keymap::L_ALT, true);
+        let _ = rx.try_recv();
+        let _ = rx.try_recv();
+        assert!(hub.on_key(keymap::ESC, true));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Escape);
+        hub.release(Some((1910, 500)));
+        assert!(!hub.grabbed());
+        assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    #[test]
+    fn injector_reports_push_once() {
+        let v = Arc::new(Virtual::new(vec![disp("1", 1000, 800, 0, 0, 2.0)]));
+        let ds = v.displays();
+        let mut inj = Injector::new(v.clone());
+        inj.enter(10, 400);
+        assert_eq!(inj.motion(&ds, -2.0, 0.0), None); // 10 - 4 = 6
+        assert_eq!(inj.pos(), (6, 400));
+        let p = inj.motion(&ds, -10.0, 1.0).unwrap();
+        assert_eq!(p, Push { display: "1".into(), side: Side::Left, x: 0, y: 402 });
+        assert_eq!(inj.motion(&ds, -10.0, 0.0), None); // 只报一次
+        inj.motion(&ds, 5.0, 0.0);
+        assert!(inj.motion(&ds, -50.0, 0.0).is_some()); // 往回走过之后可以再报
+        inj.key(0xE1, true);
+        inj.button(0, true);
+        inj.release_all();
+        let log = v.log();
+        assert!(log.contains(&Injected::Key { hid: 0xE1, down: false }));
+        assert!(log.contains(&Injected::Button { b: 0, down: true }));
+        assert!(log.contains(&Injected::Button { b: 0, down: false }));
+    }
+}

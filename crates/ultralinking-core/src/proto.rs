@@ -1,0 +1,73 @@
+//! 两台电脑之间的消息。全部走同一条加密连接，按顺序到达。
+
+use crate::geometry::Display;
+use serde::{Deserialize, Serialize};
+
+pub const VERSION: u16 = 1;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum Msg {
+    /// 连接建立后双方各发一次
+    Hello { id: String, name: String, os: String, displays: Vec<Display>, version: u16, pair: bool },
+
+    // —— 配对（只在 pair=true 的连接上） ——
+    /// 对方屏幕上已显示配对码，等这边输入
+    PairShowing,
+    PairSpake(Vec<u8>),
+    PairConfirm(Vec<u8>),
+    PairResult { ok: bool },
+
+    // —— 状态同步 ——
+    /// 排列（面板保存的 JSON 原文）。rev 大的为准。
+    Layout { rev: u64, json: String },
+    /// 本机显示器变了（插拔、改分辨率、改缩放）
+    Displays(Vec<Display>),
+    Ping { t: u64 },
+    Pong { t: u64 },
+
+    // —— 键鼠：控制方 → 被控方 ——
+    /// 光标进入对方的某块屏（对方系统坐标）
+    Enter { display: String, x: i32, y: i32 },
+    /// 相对位移，单位是逻辑点
+    Motion { dx: f32, dy: f32 },
+    /// 0 左 1 右 2 中 3 后退 4 前进
+    Button { b: u8, down: bool },
+    /// 1/120 格为单位，和 Windows 一致；正数 = 向上 / 向右
+    Wheel { dx: i32, dy: i32 },
+    /// USB HID 键码
+    Key { hid: u16, down: bool },
+    /// 控制结束：松开所有按着的键
+    Release,
+
+    // —— 被控方 → 控制方 ——
+    /// 光标从被控方的屏边推出去了，应该落到 dev（可能就是控制方自己）
+    Leave { dev: String, display: String, x: i32, y: i32 },
+    /// 被控方没开协同模式，不接受
+    Reject,
+
+    /// 剪贴板文字，双向
+    Clipboard { text: String },
+}
+
+impl Msg {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("消息编码失败")
+    }
+    pub fn decode(b: &[u8]) -> Result<Msg, String> {
+        postcard::from_bytes(b).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_input_messages() {
+        // 键鼠消息要小：每次移动只有几个字节
+        assert!(Msg::Motion { dx: 1.5, dy: -2.0 }.encode().len() <= 9);
+        assert!(Msg::Key { hid: 0xE3, down: true }.encode().len() <= 4);
+        let m = Msg::Leave { dev: "abc".into(), display: "1".into(), x: -5, y: 7 };
+        assert_eq!(Msg::decode(&m.encode()).unwrap(), m);
+    }
+}

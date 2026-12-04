@@ -1,0 +1,1443 @@
+//! 引擎：把发现、配对、连接、排列、键鼠交接串起来。单个任务按顺序处理所有事件，状态不用加锁。
+//!
+//! 交接规则（和面板一致）：只有排列里挨着的屏之间光标才能穿过去；用户断开的连接不走。
+//! 控制方 = 键鼠真正插着的那台。光标推出本机通往别的电脑的边 → 本机冻结隐藏光标、把键鼠转发过去；
+//! 被控方光标推出它的边 → 告诉控制方落到哪（回控制方自己，或者继续交给第三台）。
+
+use crate::discovery::{self, Beacon, Seen};
+use crate::geometry::{DeviceInfo, Display, World};
+use crate::input::{Captured, Hub, Injector, Platform};
+use crate::keymap;
+use crate::net::{self, Link};
+use crate::proto::{Msg, VERSION};
+use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+pub const DEFAULT_PORT: u16 = 47821;
+/// 这么久没收到对方任何消息就当断线（睡眠、拔网线、Wi-Fi 切换）
+const DEAD_AFTER: Duration = Duration::from_millis(3500);
+const FOUND_TTL: Duration = Duration::from_secs(12);
+const PAIR_TTL: Duration = Duration::from_secs(120);
+const DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
+
+pub struct Config {
+    pub dir: PathBuf,
+    pub name: String,
+    /// TCP 监听端口；被占用时自动换一个，通过发现服务告诉别人
+    pub port: u16,
+    /// UDP 广播端口；0 = 不用广播
+    pub beacon_port: u16,
+    pub mdns: bool,
+    pub clipboard: bool,
+    pub platform: Arc<dyn Platform>,
+    pub notify: Box<dyn Fn(Notice) + Send + Sync>,
+}
+
+impl Config {
+    pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify }
+    }
+}
+
+/// 给界面的通知
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Notice {
+    /// 电脑列表或在线状态变了
+    Devices,
+    /// 附近未配对的电脑变了
+    Found,
+    /// 别的电脑请求配对：把这个码显示在本机屏幕上
+    PairCode { code: String, peer: String },
+    /// 本机发起的配对：对方屏幕上已经出现配对码，请用户在这里输入
+    PairWaiting { peer: String },
+    PairDone { ok: bool, peer: String, reason: Option<String> },
+    /// 本机键鼠现在在哪台电脑上（None = 本机）
+    Focus { dev: Option<String>, name: Option<String> },
+    /// 本机正被哪台电脑操控（None = 没有）
+    ControlledBy { dev: Option<String>, name: Option<String> },
+    /// 排列被别的电脑改了
+    Layout,
+    /// Mac：辅助功能权限
+    Permission { ok: bool },
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub online: bool,
+    pub local: bool,
+    pub displays: Vec<Display>,
+    pub rtt_ms: Option<f32>,
+    pub addr: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct FoundView {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub id: String,
+    pub collab: bool,
+    pub permission: bool,
+    pub input: bool,
+    pub focus: Option<String>,
+    pub controlled_by: Option<String>,
+    pub port: u16,
+    pub pairing: Option<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    devices: Vec<DeviceView>,
+    found: Vec<FoundView>,
+    layout: Option<serde_json::Value>,
+    status: Status,
+}
+
+enum Cmd {
+    SetCollab(bool),
+    SetLayout(serde_json::Value),
+    Pair(String),
+    PairCode(String),
+    PairCancel,
+    Forget(String),
+    TakeControl(String),
+    Seen(Seen),
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct Handle {
+    tx: UnboundedSender<Ev>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl Handle {
+    fn cmd(&self, c: Cmd) {
+        let _ = self.tx.send(Ev::Cmd(c));
+    }
+    pub fn devices(&self) -> Vec<DeviceView> {
+        self.shared.lock().unwrap().devices.clone()
+    }
+    pub fn found(&self) -> Vec<FoundView> {
+        self.shared.lock().unwrap().found.clone()
+    }
+    pub fn layout(&self) -> Option<serde_json::Value> {
+        self.shared.lock().unwrap().layout.clone()
+    }
+    pub fn status(&self) -> Status {
+        self.shared.lock().unwrap().status.clone()
+    }
+    pub fn set_collab(&self, on: bool) {
+        self.cmd(Cmd::SetCollab(on))
+    }
+    /// 面板保存排列。引擎加上版本号、存盘、同步给其他电脑
+    pub fn set_layout(&self, v: serde_json::Value) {
+        self.shared.lock().unwrap().layout = Some(v.clone());
+        self.cmd(Cmd::SetLayout(v))
+    }
+    /// 向附近的某台电脑发起配对（它的屏幕上会出现配对码）
+    pub fn pair(&self, id: &str) {
+        self.cmd(Cmd::Pair(id.into()))
+    }
+    pub fn pair_code(&self, code: &str) {
+        self.cmd(Cmd::PairCode(code.chars().filter(|c| c.is_ascii_digit()).collect()))
+    }
+    pub fn pair_cancel(&self) {
+        self.cmd(Cmd::PairCancel)
+    }
+    pub fn forget(&self, id: &str) {
+        self.cmd(Cmd::Forget(id.into()))
+    }
+    /// 地图总览里直接操控某台电脑：键鼠直接跳过去，不管挨不挨着。Ctrl+Alt+Esc 回来
+    pub fn take_control(&self, id: &str) {
+        self.cmd(Cmd::TakeControl(id.into()))
+    }
+    /// 手动告诉引擎某台电脑的地址（发现服务被网络拦住时，或测试）
+    pub fn add_peer_address(&self, id: &str, name: &str, os: &str, addr: SocketAddr) {
+        let b = Beacon { id: id.into(), name: name.into(), os: os.into(), port: addr.port() };
+        self.cmd(Cmd::Seen(Seen { beacon: b, addrs: vec![addr] }))
+    }
+    pub fn shutdown(&self) {
+        self.cmd(Cmd::Shutdown)
+    }
+}
+
+enum Ev {
+    Cmd(Cmd),
+    Seen(Seen),
+    Input(Captured),
+    Accepted(TcpStream),
+    Up(Box<Up>),
+    Failed { conn: u64, peer: Option<String>, reason: String },
+    Msg { conn: u64, msg: Msg },
+    Down { conn: u64 },
+    Clip { peer: String, text: String },
+}
+
+struct Up {
+    conn: u64,
+    public: Vec<u8>,
+    hh: Vec<u8>,
+    hello: Msg,
+    tx: UnboundedSender<Msg>,
+    dialed: bool,
+    addr: SocketAddr,
+    pair: bool,
+}
+
+struct Conn {
+    peer: String,
+    tx: UnboundedSender<Msg>,
+    task: tokio::task::AbortHandle,
+    dialed: bool,
+    pair: bool,
+    last_rx: Instant,
+    rtt: Option<f32>,
+    addr: SocketAddr,
+    hh: Vec<u8>,
+    public: Vec<u8>,
+    name: String,
+    os: String,
+    displays: Vec<Display>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Found {
+    beacon: Beacon,
+    addrs: Vec<SocketAddr>,
+    seen: Instant,
+}
+
+enum Focus {
+    Local,
+    Remote { peer: String, exit: (i32, i32) },
+}
+
+struct PairState {
+    conn: Option<u64>,
+    peer: String,
+    peer_name: String,
+    initiator: bool,
+    code: Option<String>,
+    /// 对方的 SPAKE2 消息（可能比用户输完码先到）
+    their_spake: Option<Vec<u8>>,
+    key: Option<Vec<u8>>,
+    their_confirm: Option<Vec<u8>>,
+    verified: bool,
+    started: Instant,
+    /// 被动方先生成的 SPAKE2 状态
+    spake: Option<spake2::Spake2<spake2::Ed25519Group>>,
+}
+
+enum ClipReq {
+    Read { peer: String },
+    Set(String),
+}
+
+struct Engine {
+    cfg: Config,
+    me: DeviceInfo,
+    private: Arc<Vec<u8>>,
+    store: Store,
+    shared: Arc<Mutex<Shared>>,
+    ev_tx: UnboundedSender<Ev>,
+    port: u16,
+
+    trusted: HashMap<String, PeerRecord>,
+    conns: HashMap<u64, Conn>,
+    sessions: HashMap<String, u64>,
+    dialing: HashSet<String>,
+    /// 还没握手完成的连接任务
+    tasks: HashMap<u64, tokio::task::AbortHandle>,
+    next_try: HashMap<String, (Instant, Duration)>,
+    found: HashMap<String, Found>,
+    next_conn: u64,
+
+    layout: serde_json::Value,
+    rev: u64,
+    collab: bool,
+    permission: bool,
+    input_ok: bool,
+
+    hub: Arc<Hub>,
+    injector: Injector,
+    focus: Focus,
+    controlled_by: Option<String>,
+
+    pairing: Option<PairState>,
+    clip: Option<std::sync::mpsc::Sender<ClipReq>>,
+    /// 每台电脑已知的剪贴板内容（哈希），没变就不重复发
+    clip_known: HashMap<String, u64>,
+    epoch: Instant,
+    discovery: Option<discovery::Discovery>,
+}
+
+fn text_hash(s: &str) -> u64 {
+    let d = Sha256::digest(s.as_bytes());
+    u64::from_le_bytes(d[..8].try_into().unwrap())
+}
+
+fn confirm(key: &[u8], hh: &[u8], role: &str) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(b"UltraLinking pair confirm");
+    h.update(role.as_bytes());
+    h.update(key);
+    h.update(hh);
+    h.finalize().to_vec()
+}
+
+fn new_code() -> String {
+    let mut b = [0u8; 4];
+    getrandom::getrandom(&mut b).expect("随机数");
+    format!("{:06}", u32::from_le_bytes(b) % 1_000_000)
+}
+
+/// 启动引擎（需要在 tokio 运行时里调用）
+pub async fn start(cfg: Config) -> Result<Handle, String> {
+    let store = Store::new(cfg.dir.clone());
+    let (private, public) = store.identity();
+    let id = device_id(&public);
+    let me = DeviceInfo { id: id.clone(), name: cfg.name.clone(), os: cfg.platform.os().into(), displays: cfg.platform.displays() };
+
+    let listener = match TcpListener::bind(("0.0.0.0", cfg.port)).await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind(("0.0.0.0", 0)).await.map_err(|e| format!("无法监听端口：{e}"))?,
+    };
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let (ev_tx, ev_rx) = unbounded_channel();
+    let accept_tx = ev_tx.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            if accept_tx.send(Ev::Accepted(s)).is_err() {
+                break;
+            }
+        }
+    });
+
+    // 键鼠采集：钩子线程 → 这里
+    let (in_tx, mut in_rx) = unbounded_channel();
+    let hub = Hub::new(cfg.platform.clone(), in_tx);
+    let fwd = ev_tx.clone();
+    tokio::spawn(async move {
+        while let Some(c) = in_rx.recv().await {
+            if fwd.send(Ev::Input(c)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let layout = store.layout().unwrap_or(serde_json::Value::Null);
+    let rev = layout.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+    let settings: serde_json::Value =
+        std::fs::read_to_string(cfg.dir.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let collab = settings.get("collab").and_then(|v| v.as_bool()).unwrap_or(false);
+    let trusted = store.peers().into_iter().map(|p| (p.id.clone(), p)).collect();
+
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let clip = cfg.clipboard.then(|| clipboard_thread(ev_tx.clone()));
+    let injector = Injector::new(cfg.platform.clone());
+    let mut e = Engine {
+        me,
+        private: Arc::new(private),
+        store,
+        shared: shared.clone(),
+        ev_tx: ev_tx.clone(),
+        port,
+        trusted,
+        conns: HashMap::new(),
+        sessions: HashMap::new(),
+        dialing: HashSet::new(),
+        tasks: HashMap::new(),
+        next_try: HashMap::new(),
+        found: HashMap::new(),
+        next_conn: 1,
+        layout,
+        rev,
+        collab,
+        permission: false,
+        input_ok: false,
+        hub,
+        injector,
+        focus: Focus::Local,
+        controlled_by: None,
+        pairing: None,
+        clip,
+        clip_known: HashMap::new(),
+        epoch: Instant::now(),
+        discovery: None,
+        cfg,
+    };
+    if e.cfg.beacon_port != 0 || e.cfg.mdns {
+        let (seen_tx, mut seen_rx) = unbounded_channel();
+        let b = Beacon { id: e.me.id.clone(), name: e.me.name.clone(), os: e.me.os.clone(), port };
+        e.discovery = Some(discovery::start(b, e.cfg.beacon_port, e.cfg.mdns, seen_tx));
+        let fwd = ev_tx.clone();
+        tokio::spawn(async move {
+            while let Some(s) = seen_rx.recv().await {
+                if fwd.send(Ev::Seen(s)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    e.ensure_input(false);
+    e.publish();
+    tokio::spawn(e.run(ev_rx));
+    Ok(Handle { tx: ev_tx, shared })
+}
+
+fn clipboard_thread(ev: UnboundedSender<Ev>) -> std::sync::mpsc::Sender<ClipReq> {
+    let (tx, rx) = std::sync::mpsc::channel::<ClipReq>();
+    let _ = std::thread::Builder::new().name("ulpc-clipboard".into()).spawn(move || {
+        let mut cb = None;
+        while let Ok(req) = rx.recv() {
+            if cb.is_none() {
+                cb = arboard::Clipboard::new().ok();
+            }
+            let Some(c) = cb.as_mut() else { continue };
+            match req {
+                ClipReq::Read { peer } => {
+                    if let Ok(text) = c.get_text() {
+                        if text.len() <= net::MAX_MSG / 2 && ev.send(Ev::Clip { peer, text }).is_err() {
+                            break;
+                        }
+                    }
+                }
+                ClipReq::Set(t) => {
+                    if c.set_text(t).is_err() {
+                        cb = None; // 下次重建（Windows 上剪贴板偶尔被别的程序占着）
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
+impl Engine {
+    async fn run(mut self, mut rx: UnboundedReceiver<Ev>) {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut n: u64 = 0;
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    if matches!(ev, Ev::Cmd(Cmd::Shutdown)) {
+                        self.shutdown();
+                        break;
+                    }
+                    self.handle(ev);
+                    // 连续到达的事件一起处理完再更新快照
+                    while let Ok(ev) = rx.try_recv() {
+                        if matches!(ev, Ev::Cmd(Cmd::Shutdown)) {
+                            self.shutdown();
+                            return;
+                        }
+                        self.handle(ev);
+                    }
+                }
+                _ = tick.tick() => {
+                    n += 1;
+                    self.tick(n);
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.release_local(None);
+        if let Some(p) = self.controlled_by.take() {
+            self.injector.release_all();
+            let _ = p;
+        }
+        for (_, c) in self.conns.drain() {
+            c.task.abort();
+        }
+    }
+
+    fn notify(&self, n: Notice) {
+        (self.cfg.notify)(n)
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        if id == self.me.id {
+            return self.me.name.clone();
+        }
+        self.trusted.get(id).map(|p| p.name.clone()).or_else(|| self.found.get(id).map(|f| f.beacon.name.clone())).unwrap_or_else(|| id.into())
+    }
+
+    // —— 快照给界面 ——
+    fn publish(&self) {
+        let mut devices = vec![DeviceView {
+            id: self.me.id.clone(),
+            name: self.me.name.clone(),
+            os: self.me.os.clone(),
+            online: true,
+            local: true,
+            displays: self.me.displays.clone(),
+            rtt_ms: None,
+            addr: None,
+        }];
+        let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
+        peers.sort_by_key(|p| p.paired_at);
+        for p in peers {
+            let c = self.sessions.get(&p.id).and_then(|c| self.conns.get(c));
+            devices.push(DeviceView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                os: p.os.clone(),
+                online: c.is_some(),
+                local: false,
+                displays: p.displays.clone(),
+                rtt_ms: c.and_then(|c| c.rtt),
+                addr: c.map(|c| c.addr.ip().to_string()),
+            });
+        }
+        let mut found: Vec<FoundView> = self
+            .found
+            .values()
+            .filter(|f| !self.trusted.contains_key(&f.beacon.id) && f.seen.elapsed() < FOUND_TTL)
+            .map(|f| FoundView { id: f.beacon.id.clone(), name: f.beacon.name.clone(), os: f.beacon.os.clone() })
+            .collect();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        let status = Status {
+            id: self.me.id.clone(),
+            collab: self.collab,
+            permission: self.permission,
+            input: self.input_ok,
+            focus: match &self.focus {
+                Focus::Local => None,
+                Focus::Remote { peer, .. } => Some(peer.clone()),
+            },
+            controlled_by: self.controlled_by.clone(),
+            port: self.port,
+            pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
+        };
+        let mut s = self.shared.lock().unwrap();
+        s.devices = devices;
+        s.found = found;
+        s.layout = (!self.layout.is_null()).then(|| self.layout.clone());
+        s.status = status;
+    }
+
+    fn device_infos(&self) -> Vec<DeviceInfo> {
+        let mut v = vec![self.me.clone()];
+        v.extend(self.trusted.values().map(|p| DeviceInfo { id: p.id.clone(), name: p.name.clone(), os: p.os.clone(), displays: p.displays.clone() }));
+        v
+    }
+
+    fn world(&self) -> World {
+        World::new(&self.layout, &self.device_infos())
+    }
+
+    /// 重新计算本机通往别的电脑的边，交给钩子
+    fn refresh_zones(&self) {
+        if !self.collab || !self.input_ok {
+            self.hub.set_zones(vec![]);
+            return;
+        }
+        let sessions = &self.sessions;
+        let z = self.world().zones(&self.me.id, &|d| sessions.contains_key(d));
+        self.hub.set_zones(z);
+    }
+
+    fn save_settings(&self) {
+        let _ = std::fs::write(self.cfg.dir.join("settings.json"), serde_json::json!({ "collab": self.collab }).to_string());
+    }
+
+    /// 打开协同模式时才去要权限、装钩子
+    fn ensure_input(&mut self, prompt: bool) {
+        let p = self.cfg.platform.clone();
+        self.permission = p.trusted(prompt && self.collab);
+        if !self.input_ok && self.permission && self.collab {
+            match p.start(self.hub.clone()) {
+                Ok(()) => self.input_ok = true,
+                Err(e) => log::warn!("键鼠钩子装不上：{e}"),
+            }
+        }
+    }
+
+    fn send(&self, peer: &str, m: Msg) -> bool {
+        match self.sessions.get(peer).and_then(|c| self.conns.get(c)) {
+            Some(c) => c.tx.send(m).is_ok(),
+            None => false,
+        }
+    }
+
+    fn handle(&mut self, ev: Ev) {
+        match ev {
+            Ev::Input(c) => self.on_input(c),
+            Ev::Msg { conn, msg } => self.on_msg(conn, msg),
+            Ev::Cmd(c) => self.on_cmd(c),
+            Ev::Seen(s) => self.on_seen(s),
+            Ev::Accepted(s) => self.spawn_conn(Some(s), vec![], false, None, false),
+            Ev::Up(up) => self.on_up(*up),
+            Ev::Failed { conn, peer, reason } => {
+                self.tasks.remove(&conn);
+                log::debug!("连接 {conn} 失败：{reason}");
+                if let Some(p) = peer {
+                    self.dialing.remove(&p);
+                    if self.pairing.as_ref().is_some_and(|ps| ps.peer == p && ps.conn.is_none()) {
+                        self.pair_fail(Some(reason));
+                    }
+                }
+            }
+            Ev::Down { conn } => self.on_down(conn),
+            Ev::Clip { peer, text } => {
+                let h = text_hash(&text);
+                if self.clip_known.get(&peer) != Some(&h) && self.send(&peer, Msg::Clipboard { text }) {
+                    self.clip_known.insert(peer, h);
+                }
+            }
+        }
+        self.publish();
+    }
+
+    fn hello(&self, pair: bool) -> Msg {
+        Msg::Hello { id: self.me.id.clone(), name: self.me.name.clone(), os: self.me.os.clone(), displays: self.me.displays.clone(), version: VERSION, pair }
+    }
+
+    fn spawn_conn(&mut self, stream: Option<TcpStream>, addrs: Vec<SocketAddr>, initiator: bool, expect: Option<String>, pair: bool) {
+        let id = self.next_conn;
+        self.next_conn += 1;
+        let ev = self.ev_tx.clone();
+        let private = self.private.clone();
+        let hello = self.hello(pair);
+        let h = tokio::spawn(async move {
+            let stream = match stream {
+                Some(s) => s,
+                None => match connect_any(addrs).await {
+                    Some(s) => s,
+                    None => {
+                        let _ = ev.send(Ev::Failed { conn: id, peer: expect, reason: "unreachable".into() });
+                        return;
+                    }
+                },
+            };
+            run_conn(ev, id, stream, private, initiator, expect, hello, pair).await
+        });
+        self.tasks.insert(id, h.abort_handle());
+    }
+
+    fn dial(&mut self, peer: String, addrs: Vec<SocketAddr>) {
+        if addrs.is_empty() || !self.dialing.insert(peer.clone()) {
+            return;
+        }
+        self.spawn_conn(None, addrs, true, Some(peer), false);
+    }
+
+    fn close(&mut self, conn: u64) {
+        if let Some(c) = self.conns.remove(&conn) {
+            c.task.abort();
+            if self.sessions.get(&c.peer) == Some(&conn) {
+                self.sessions.remove(&c.peer);
+                self.lost_peer(&c.peer);
+            }
+        }
+    }
+
+    fn lost_peer(&mut self, peer: &str) {
+        if matches!(&self.focus, Focus::Remote { peer: p, .. } if p == peer) {
+            let exit = match &self.focus {
+                Focus::Remote { exit, .. } => *exit,
+                _ => unreachable!(),
+            };
+            self.release_local(Some(exit));
+        }
+        if self.controlled_by.as_deref() == Some(peer) {
+            self.injector.release_all();
+            self.controlled_by = None;
+            self.notify(Notice::ControlledBy { dev: None, name: None });
+        }
+        self.next_try.insert(peer.into(), (Instant::now(), Duration::from_millis(250)));
+        self.refresh_zones();
+        self.notify(Notice::Devices);
+    }
+
+    fn release_local(&mut self, warp: Option<(i32, i32)>) {
+        if let Focus::Remote { peer, .. } = std::mem::replace(&mut self.focus, Focus::Local) {
+            self.send(&peer, Msg::Release);
+            self.notify(Notice::Focus { dev: None, name: None });
+        }
+        self.hub.release(warp);
+    }
+
+    fn on_seen(&mut self, s: Seen) {
+        let id = s.beacon.id.clone();
+        if id == self.me.id {
+            return;
+        }
+        let fresh = !self.found.contains_key(&id);
+        let f = self.found.entry(id.clone()).or_insert(Found { beacon: s.beacon.clone(), addrs: vec![], seen: Instant::now() });
+        f.beacon = s.beacon;
+        f.seen = Instant::now();
+        for a in s.addrs {
+            if !f.addrs.contains(&a) {
+                f.addrs.insert(0, a);
+            }
+        }
+        f.addrs.truncate(4);
+        if let Some(p) = self.trusted.get_mut(&id) {
+            // 名字可能改过
+            if p.name != f.beacon.name {
+                p.name = f.beacon.name.clone();
+            }
+            // 听到了就立刻试着连（刚唤醒、刚插网线）
+            if !self.sessions.contains_key(&id) {
+                self.next_try.insert(id.clone(), (Instant::now(), Duration::from_millis(250)));
+            }
+        } else if fresh {
+            self.notify(Notice::Found);
+        }
+    }
+
+    fn tick(&mut self, n: u64) {
+        let now = Instant::now();
+        // 断线检测和测延迟
+        if n % 4 == 0 {
+            let t = self.epoch.elapsed().as_micros() as u64;
+            let dead: Vec<u64> = self.conns.iter().filter(|(_, c)| now - c.last_rx > DEAD_AFTER).map(|(&id, _)| id).collect();
+            for id in dead {
+                log::info!("连接 {id} 超时");
+                self.close(id);
+            }
+            for (&cid, c) in &self.conns {
+                if self.sessions.get(&c.peer) == Some(&cid) {
+                    let _ = c.tx.send(Msg::Ping { t });
+                }
+            }
+        }
+        // 重连
+        let want: Vec<String> = self.trusted.keys().filter(|id| !self.sessions.contains_key(*id) && !self.dialing.contains(*id)).cloned().collect();
+        for id in want {
+            let (at, backoff) = self.next_try.get(&id).copied().unwrap_or((now, Duration::from_millis(500)));
+            if now < at {
+                continue;
+            }
+            let mut addrs: Vec<SocketAddr> = self.found.get(&id).map(|f| f.addrs.clone()).unwrap_or_default();
+            for a in self.trusted[&id].addrs.iter().filter_map(|a| a.parse().ok()) {
+                if !addrs.contains(&a) {
+                    addrs.push(a);
+                }
+            }
+            self.next_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(4))));
+            self.dial(id, addrs);
+        }
+        // 显示器变化（插拔、改分辨率、改缩放）
+        if n % 8 == 0 {
+            let d = self.cfg.platform.displays();
+            if d != self.me.displays && !d.is_empty() {
+                self.me.displays = d.clone();
+                self.hub.set_displays(d.clone());
+                for &cid in self.sessions.values() {
+                    if let Some(c) = self.conns.get(&cid) {
+                        let _ = c.tx.send(Msg::Displays(d.clone()));
+                    }
+                }
+                self.refresh_zones();
+                self.notify(Notice::Devices);
+            }
+            // 附近的电脑过期
+            let before = self.found.len();
+            self.found.retain(|id, f| f.seen.elapsed() < FOUND_TTL * 10 || self.trusted.contains_key(id));
+            if self.found.iter().any(|(id, f)| !self.trusted.contains_key(id) && f.seen.elapsed() > FOUND_TTL) || before != self.found.len() {
+                self.notify(Notice::Found);
+            }
+            // Mac：用户可能刚在系统设置里给了权限
+            if self.collab && !self.input_ok {
+                self.ensure_input(false);
+                if self.input_ok {
+                    self.refresh_zones();
+                    self.notify(Notice::Permission { ok: true });
+                }
+            }
+            if let Some(ps) = &self.pairing {
+                if ps.started.elapsed() > PAIR_TTL {
+                    self.pair_fail(Some("timeout".into()));
+                }
+            }
+        }
+        if n % 4 == 0 {
+            self.publish();
+        }
+    }
+
+    fn on_cmd(&mut self, c: Cmd) {
+        match c {
+            Cmd::SetCollab(on) => self.set_collab(on),
+            Cmd::SetLayout(mut v) => {
+                self.rev = now_ms().max(self.rev + 1);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("rev".into(), self.rev.into());
+                }
+                self.layout = v;
+                self.store.save_layout(&self.layout);
+                let json = self.layout.to_string();
+                for &cid in self.sessions.values() {
+                    if let Some(c) = self.conns.get(&cid) {
+                        let _ = c.tx.send(Msg::Layout { rev: self.rev, json: json.clone() });
+                    }
+                }
+                self.refresh_zones();
+            }
+            Cmd::Pair(id) => {
+                self.pair_cancel_inner();
+                let Some(f) = self.found.get(&id) else {
+                    self.notify(Notice::PairDone { ok: false, peer: id, reason: Some("notFound".into()) });
+                    return;
+                };
+                let addrs = f.addrs.clone();
+                let name = f.beacon.name.clone();
+                self.pairing = Some(PairState {
+                    conn: None,
+                    peer: id.clone(),
+                    peer_name: name,
+                    initiator: true,
+                    code: None,
+                    their_spake: None,
+                    key: None,
+                    their_confirm: None,
+                    verified: false,
+                    started: Instant::now(),
+                    spake: None,
+                });
+                self.dial_pair(id, addrs);
+            }
+            Cmd::PairCode(code) => self.pair_enter_code(code),
+            Cmd::PairCancel => self.pair_cancel_inner(),
+            Cmd::Forget(id) => {
+                if self.trusted.remove(&id).is_some() {
+                    self.save_peers();
+                    if let Some(c) = self.sessions.get(&id).copied() {
+                        self.close(c);
+                    }
+                    self.notify(Notice::Devices);
+                }
+            }
+            Cmd::TakeControl(id) => {
+                if !self.collab || !self.input_ok || !self.sessions.contains_key(&id) {
+                    return;
+                }
+                let Some(d) = self.trusted.get(&id).and_then(|p| p.displays.first().cloned()) else { return };
+                if let Focus::Remote { peer, .. } = &self.focus {
+                    let p = peer.clone();
+                    self.send(&p, Msg::Release);
+                } else if !self.hub.force_grab() {
+                    return;
+                }
+                let exit = self.cfg.platform.cursor();
+                let (x, y) = (d.x + d.width as i32 / 2, d.y + d.height as i32 / 2);
+                self.enter_remote(id, d.id, x, y, exit);
+            }
+            Cmd::Seen(s) => self.on_seen(s),
+            Cmd::Shutdown => {}
+        }
+    }
+
+    fn set_collab(&mut self, on: bool) {
+        self.collab = on;
+        self.save_settings();
+        if on {
+            self.ensure_input(true);
+            self.notify(Notice::Permission { ok: self.permission });
+        } else {
+            self.release_local(None);
+            if let Some(p) = self.controlled_by.take() {
+                self.injector.release_all();
+                self.send(&p, Msg::Reject);
+                self.notify(Notice::ControlledBy { dev: None, name: None });
+            }
+        }
+        self.refresh_zones();
+    }
+
+    fn save_peers(&self) {
+        let v: Vec<PeerRecord> = self.trusted.values().cloned().collect();
+        self.store.save_peers(&v);
+    }
+
+    // —— 连接建立 ——
+    fn on_up(&mut self, up: Up) {
+        let peer = device_id(&up.public);
+        let Msg::Hello { id, name, os, displays, version, .. } = up.hello else { return };
+        if version != VERSION {
+            log::warn!("{name} 的版本不同（{version}），先连上试试");
+        }
+        if up.dialed {
+            self.dialing.remove(&peer);
+        }
+        let Some(task) = self.tasks.remove(&up.conn) else { return };
+        if id != peer {
+            task.abort();
+            return;
+        }
+        let conn = Conn {
+            peer: peer.clone(),
+            tx: up.tx,
+            task,
+            dialed: up.dialed,
+            pair: up.pair,
+            last_rx: Instant::now(),
+            rtt: None,
+            addr: up.addr,
+            hh: up.hh,
+            public: up.public.clone(),
+            name: name.clone(),
+            os: os.clone(),
+            displays: displays.clone(),
+        };
+        if up.pair {
+            self.conns.insert(up.conn, conn);
+            self.pair_up(up.conn, peer, name, displays);
+            return;
+        }
+        let Some(rec) = self.trusted.get_mut(&peer) else {
+            log::info!("拒绝未配对的 {name}");
+            return; // conn 被丢掉，发送端关闭，连接断开
+        };
+        if rec.public != hex(&up.public) {
+            return;
+        }
+        // 两边同时互拨时只留一条：留「id 小的一方拨出」的那条，两边算出来一样
+        let preferred = |dialed: bool| dialed == (self.me.id < peer);
+        if let Some(&old) = self.sessions.get(&peer) {
+            let old_pref = self.conns.get(&old).map(|c| preferred(c.dialed)).unwrap_or(false);
+            if old_pref && !preferred(up.dialed) {
+                return;
+            }
+            self.conns.remove(&old);
+        }
+        rec.name = name;
+        rec.os = os;
+        rec.displays = displays;
+        if up.dialed {
+            let a = up.addr.to_string();
+            rec.addrs.retain(|x| *x != a);
+            rec.addrs.insert(0, a);
+            rec.addrs.truncate(3);
+        }
+        self.save_peers();
+        if !self.layout.is_null() {
+            let _ = conn.tx.send(Msg::Layout { rev: self.rev, json: self.layout.to_string() });
+        }
+        self.conns.insert(up.conn, conn);
+        self.sessions.insert(peer.clone(), up.conn);
+        self.next_try.remove(&peer);
+        log::info!("已连上 {}", self.name_of(&peer));
+        self.refresh_zones();
+        self.notify(Notice::Devices);
+    }
+
+    fn on_down(&mut self, conn: u64) {
+        let pairing_conn = self.pairing.as_ref().and_then(|p| p.conn) == Some(conn);
+        if pairing_conn && !self.pairing.as_ref().is_some_and(|p| p.verified) {
+            self.pair_fail(Some("disconnected".into()));
+        }
+        self.close(conn);
+    }
+
+    // —— 消息 ——
+    fn on_msg(&mut self, conn: u64, msg: Msg) {
+        let Some(c) = self.conns.get_mut(&conn) else { return };
+        c.last_rx = Instant::now();
+        let peer = c.peer.clone();
+        if c.pair {
+            return self.pair_msg(conn, msg);
+        }
+        if self.sessions.get(&peer) != Some(&conn) {
+            return;
+        }
+        match msg {
+            Msg::Ping { t } => {
+                let _ = c.tx.send(Msg::Pong { t });
+            }
+            Msg::Pong { t } => {
+                let now = self.epoch.elapsed().as_micros() as u64;
+                c.rtt = Some(now.saturating_sub(t) as f32 / 1000.0);
+            }
+            Msg::Layout { rev, json } => {
+                if rev > self.rev {
+                    if let Ok(v) = serde_json::from_str(&json) {
+                        self.layout = v;
+                        self.rev = rev;
+                        self.store.save_layout(&self.layout);
+                        self.refresh_zones();
+                        self.notify(Notice::Layout);
+                    }
+                }
+            }
+            Msg::Displays(d) => {
+                if let Some(p) = self.trusted.get_mut(&peer) {
+                    p.displays = d;
+                    self.save_peers();
+                    self.refresh_zones();
+                    self.notify(Notice::Devices);
+                }
+            }
+            Msg::Clipboard { text } => {
+                self.clip_known.insert(peer, text_hash(&text));
+                if let Some(c) = &self.clip {
+                    let _ = c.send(ClipReq::Set(text));
+                }
+            }
+            // —— 被控方 ——
+            Msg::Enter { display: _, x, y } => {
+                if !self.collab || !self.input_ok {
+                    let _ = c.tx.send(Msg::Reject);
+                    return;
+                }
+                if let Some(old) = self.controlled_by.replace(peer.clone()) {
+                    if old != peer {
+                        self.injector.release_all();
+                        self.send(&old, Msg::Reject);
+                    }
+                }
+                // 自己正在控制别人时被接管：先把自己的键鼠收回来
+                if !matches!(self.focus, Focus::Local) {
+                    self.release_local(None);
+                }
+                self.injector.enter(x, y);
+                let name = self.name_of(&peer);
+                self.notify(Notice::ControlledBy { dev: Some(peer), name: Some(name) });
+            }
+            Msg::Motion { dx, dy } => {
+                if self.controlled_by.as_deref() != Some(&peer) {
+                    return;
+                }
+                if let Some(push) = self.injector.motion(&self.me.displays, dx, dy) {
+                    let sessions = &self.sessions;
+                    let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
+                    match landing {
+                        Some(l) => {
+                            self.send(&peer, Msg::Leave { dev: l.dev, display: l.display, x: l.x, y: l.y });
+                            if let Some(c) = &self.clip {
+                                let _ = c.send(ClipReq::Read { peer: peer.clone() });
+                            }
+                        }
+                        None => self.injector.stay(),
+                    }
+                }
+            }
+            Msg::Button { b, down } => {
+                if self.controlled_by.as_deref() == Some(&peer) {
+                    self.injector.button(b, down);
+                }
+            }
+            Msg::Wheel { dx, dy } => {
+                if self.controlled_by.as_deref() == Some(&peer) {
+                    self.injector.wheel(dx, dy);
+                }
+            }
+            Msg::Key { hid, down } => {
+                if self.controlled_by.as_deref() == Some(&peer) {
+                    let other_os = self.trusted.get(&peer).map(|p| p.os.as_str()).unwrap_or("");
+                    let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
+                    self.injector.key(if swap { keymap::swap_cmd_ctrl(hid) } else { hid }, down);
+                }
+            }
+            Msg::Release => {
+                if self.controlled_by.as_deref() == Some(&peer) {
+                    self.injector.release_all();
+                    self.controlled_by = None;
+                    self.notify(Notice::ControlledBy { dev: None, name: None });
+                }
+            }
+            // —— 控制方 ——
+            Msg::Leave { dev, display, x, y } => {
+                let Focus::Remote { peer: cur, exit } = &self.focus else { return };
+                if *cur != peer {
+                    return;
+                }
+                let exit = *exit;
+                if dev == self.me.id {
+                    self.release_local(Some((x, y)));
+                } else if self.sessions.contains_key(&dev) {
+                    self.send(&peer, Msg::Release);
+                    self.enter_remote(dev, display, x, y, exit);
+                }
+            }
+            Msg::Reject => {
+                if let Focus::Remote { peer: cur, exit } = &self.focus {
+                    if *cur == peer {
+                        let exit = *exit;
+                        self.focus = Focus::Local;
+                        self.hub.release(Some(exit));
+                        self.notify(Notice::Focus { dev: None, name: None });
+                    }
+                }
+            }
+            Msg::Hello { .. } | Msg::PairShowing | Msg::PairSpake(_) | Msg::PairConfirm(_) | Msg::PairResult { .. } => {}
+        }
+    }
+
+    fn enter_remote(&mut self, peer: String, display: String, x: i32, y: i32, exit: (i32, i32)) {
+        if !self.send(&peer, Msg::Enter { display, x, y }) {
+            self.focus = Focus::Local;
+            self.hub.release(Some(exit));
+            return;
+        }
+        self.focus = Focus::Remote { peer: peer.clone(), exit };
+        if let Some(c) = &self.clip {
+            let _ = c.send(ClipReq::Read { peer: peer.clone() });
+        }
+        let name = self.name_of(&peer);
+        self.notify(Notice::Focus { dev: Some(peer), name: Some(name) });
+    }
+
+    // —— 本机采集到的键鼠 ——
+    fn on_input(&mut self, c: Captured) {
+        match c {
+            Captured::Cross { display, side, x, y } => {
+                if !self.collab {
+                    self.hub.release(None);
+                    return;
+                }
+                let sessions = &self.sessions;
+                match self.world().cross(&self.me.id, &display, side, x, y, &|d| sessions.contains_key(d)) {
+                    Some(l) => self.enter_remote(l.dev, l.display, l.x, l.y, (x, y)),
+                    None => self.hub.release(None),
+                }
+            }
+            Captured::Escape => self.release_local(None),
+            other => {
+                let Focus::Remote { peer, .. } = &self.focus else {
+                    // 钩子以为交出去了，其实没有：收回
+                    self.hub.release(None);
+                    return;
+                };
+                let m = match other {
+                    Captured::Motion { dx, dy } => Msg::Motion { dx, dy },
+                    Captured::Button { b, down } => Msg::Button { b, down },
+                    Captured::Wheel { dx, dy } => Msg::Wheel { dx, dy },
+                    Captured::Key { hid, down } => Msg::Key { hid, down },
+                    _ => unreachable!(),
+                };
+                let p = peer.clone();
+                if !self.send(&p, m) {
+                    self.release_local(None);
+                }
+            }
+        }
+    }
+
+    // —— 配对 ——
+    // 发起方（要输入码的这台）拨过去，在 Hello 里带 pair=true。
+    // 对方生成 6 位码显示在它自己的屏幕上，并先发出自己的 SPAKE2 消息（不泄露码）。
+    // 用户在发起方输入码 → 双方用码 + 握手哈希跑 SPAKE2 → 互发确认值 → 都对上才互相记住公钥。
+    // 握手哈希绑定了这条加密连接，中间人替换了任一方的钥匙，两边的确认值就对不上。
+    // 码只能试一次，错了要重新发起。
+
+    fn dial_pair(&mut self, peer: String, addrs: Vec<SocketAddr>) {
+        self.spawn_conn(None, addrs, true, Some(peer), true);
+    }
+
+    fn pair_up(&mut self, conn: u64, peer: String, name: String, _displays: Vec<Display>) {
+        let dialed = self.conns.get(&conn).map(|c| c.dialed).unwrap_or(false);
+        if dialed {
+            // 本机发起的
+            match &mut self.pairing {
+                Some(ps) if ps.initiator && ps.peer == peer && ps.conn.is_none() => ps.conn = Some(conn),
+                _ => {
+                    self.conns.remove(&conn);
+                }
+            }
+            return;
+        }
+        // 对方发起：同一时间只接一个
+        if self.pairing.is_some() {
+            self.conns.remove(&conn);
+            return;
+        }
+        let code = new_code();
+        let hh = self.conns[&conn].hh.clone();
+        let (spake, msg) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric(&spake2::Password::new(code.as_bytes()), &spake2::Identity::new(&hh));
+        let c = &self.conns[&conn];
+        let _ = c.tx.send(Msg::PairShowing);
+        let _ = c.tx.send(Msg::PairSpake(msg));
+        self.pairing = Some(PairState {
+            conn: Some(conn),
+            peer: peer.clone(),
+            peer_name: name.clone(),
+            initiator: false,
+            code: Some(code.clone()),
+            their_spake: None,
+            key: None,
+            their_confirm: None,
+            verified: false,
+            started: Instant::now(),
+            spake: Some(spake),
+        });
+        self.notify(Notice::PairCode { code, peer: name });
+    }
+
+    fn pair_msg(&mut self, conn: u64, msg: Msg) {
+        let Some(ps) = self.pairing.as_mut() else { return };
+        if ps.conn != Some(conn) {
+            return;
+        }
+        match msg {
+            Msg::PairShowing => {
+                let peer = ps.peer_name.clone();
+                self.notify(Notice::PairWaiting { peer });
+            }
+            Msg::PairSpake(m) => {
+                if ps.initiator {
+                    ps.their_spake = Some(m);
+                    if ps.code.is_some() {
+                        self.pair_progress();
+                    }
+                } else {
+                    // 对方输完码了：用我们的状态算出密钥
+                    let Some(spake) = ps.spake.take() else { return };
+                    match spake.finish(&m) {
+                        Ok(k) => ps.key = Some(k),
+                        Err(_) => return self.pair_fail(Some("wrongCode".into())),
+                    }
+                    self.pair_progress();
+                }
+            }
+            Msg::PairConfirm(v) => {
+                ps.their_confirm = Some(v);
+                self.pair_progress();
+            }
+            Msg::PairResult { ok } => {
+                if !ok {
+                    self.pair_fail(Some("wrongCode".into()));
+                } else if ps.verified {
+                    self.pair_finish();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pair_enter_code(&mut self, code: String) {
+        let Some(ps) = self.pairing.as_mut() else { return };
+        if !ps.initiator || ps.code.is_some() || code.len() != 6 {
+            return;
+        }
+        ps.code = Some(code);
+        if ps.their_spake.is_some() {
+            self.pair_progress();
+        }
+    }
+
+    /// 能往下走就往下走：算密钥、发确认、核对确认
+    fn pair_progress(&mut self) {
+        let Some(ps) = self.pairing.as_mut() else { return };
+        let Some(conn) = ps.conn else { return };
+        let Some(c) = self.conns.get(&conn) else { return };
+        let hh = c.hh.clone();
+        let tx = c.tx.clone();
+        if ps.initiator && ps.key.is_none() {
+            let (Some(code), Some(theirs)) = (ps.code.clone(), ps.their_spake.clone()) else { return };
+            let (spake, mine) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric(&spake2::Password::new(code.as_bytes()), &spake2::Identity::new(&hh));
+            let _ = tx.send(Msg::PairSpake(mine));
+            match spake.finish(&theirs) {
+                Ok(k) => ps.key = Some(k),
+                Err(_) => return self.pair_fail(Some("wrongCode".into())),
+            }
+            let _ = tx.send(Msg::PairConfirm(confirm(ps.key.as_ref().unwrap(), &hh, "I")));
+        }
+        let (Some(key), Some(theirs)) = (ps.key.clone(), ps.their_confirm.clone()) else { return };
+        if ps.verified {
+            return;
+        }
+        let expect = confirm(&key, &hh, if ps.initiator { "R" } else { "I" });
+        if expect != theirs {
+            let _ = tx.send(Msg::PairResult { ok: false });
+            return self.pair_fail(Some("wrongCode".into()));
+        }
+        ps.verified = true;
+        if !ps.initiator {
+            let _ = tx.send(Msg::PairConfirm(confirm(&key, &hh, "R")));
+        }
+        let _ = tx.send(Msg::PairResult { ok: true });
+        self.pair_finish();
+    }
+
+    /// 双方都核对通过：记住对方的公钥，关掉配对连接，正常的连接随后自动建立
+    fn pair_finish(&mut self) {
+        let Some(ps) = self.pairing.take() else { return };
+        let Some(conn) = ps.conn else { return };
+        let Some(mut c) = self.conns.remove(&conn) else { return };
+        let old = self.trusted.get(&ps.peer);
+        let rec = PeerRecord {
+            id: ps.peer.clone(),
+            name: c.name.clone(),
+            os: c.os.clone(),
+            public: hex(&c.public),
+            displays: c.displays.clone(),
+            addrs: if c.dialed { vec![c.addr.to_string()] } else { old.map(|o| o.addrs.clone()).unwrap_or_default() },
+            paired_at: old.map(|o| o.paired_at).unwrap_or_else(now_ms),
+        };
+        self.trusted.insert(ps.peer.clone(), rec);
+        self.save_peers();
+        self.place_new(&ps.peer);
+        self.next_try.insert(ps.peer.clone(), (Instant::now(), Duration::from_millis(250)));
+        // 让连接把剩下的消息发完再关
+        let task = std::mem::replace(&mut c.task, tokio::spawn(async {}).abort_handle());
+        drop(c);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            task.abort();
+        });
+        if !self.collab {
+            self.set_collab(true);
+        }
+        self.notify(Notice::PairDone { ok: true, peer: ps.peer_name, reason: None });
+        self.notify(Notice::Devices);
+    }
+
+    /// 新配对的电脑还不在排列里：贴着本机放一个不重叠的位置（右、左、下、上）
+    fn place_new(&mut self, id: &str) {
+        let in_layout = self.layout.get("devices").and_then(|d| d.as_array()).is_some_and(|a| a.iter().any(|p| p.get("id").and_then(|v| v.as_str()) == Some(id)));
+        if in_layout {
+            return;
+        }
+        let Some(rec) = self.trusted.get(id) else { return };
+        if rec.displays.is_empty() {
+            return;
+        }
+        if self.layout.is_null() || self.layout.get("devices").is_none() {
+            self.layout = serde_json::json!({ "version": 2, "devices": [{ "id": self.me.id, "x": 0, "y": 0, "pose": null }], "links": { "disabled": [] } });
+        }
+        let w = self.world();
+        let mine: Vec<_> = w.rects.iter().filter(|r| r.dev == self.me.id).collect();
+        if mine.is_empty() {
+            return;
+        }
+        let (l, t) = (mine.iter().map(|r| r.x).min().unwrap(), mine.iter().map(|r| r.y).min().unwrap());
+        let (r, b) = (mine.iter().map(|r| r.x + r.w).max().unwrap(), mine.iter().map(|r| r.y + r.h).max().unwrap());
+        let ds = &rec.displays;
+        let (dl, dt) = (ds.iter().map(|d| d.x).min().unwrap() as i64, ds.iter().map(|d| d.y).min().unwrap() as i64);
+        let (dr, db) = (ds.iter().map(|d| d.x + d.width as i32).max().unwrap() as i64, ds.iter().map(|d| d.y + d.height as i32).max().unwrap() as i64);
+        let main = mine[0];
+        let cands = [(r - dl, main.y - dt), (l - dr, main.y - dt), (main.x - dl, b - dt), (main.x - dl, t - db)];
+        let free = |ox: i64, oy: i64| {
+            ds.iter().all(|d| {
+                let (x, y, ww, hh) = (ox + d.x as i64, oy + d.y as i64, d.width as i64, d.height as i64);
+                w.rects.iter().all(|o| !(x < o.x + o.w && x + ww > o.x && y < o.y + o.h && y + hh > o.y))
+            })
+        };
+        let (ox, oy) = cands.iter().copied().find(|&(x, y)| free(x, y)).unwrap_or(cands[0]);
+        if let Some(list) = self.layout.get_mut("devices").and_then(|d| d.as_array_mut()) {
+            list.push(serde_json::json!({ "id": id, "x": ox, "y": oy, "pose": null }));
+        }
+        self.on_cmd(Cmd::SetLayout(self.layout.clone()));
+        self.notify(Notice::Layout);
+    }
+
+    fn pair_fail(&mut self, reason: Option<String>) {
+        if let Some(ps) = self.pairing.take() {
+            if let Some(conn) = ps.conn {
+                self.conns.remove(&conn);
+            }
+            self.notify(Notice::PairDone { ok: false, peer: ps.peer_name, reason });
+        }
+    }
+
+    fn pair_cancel_inner(&mut self) {
+        if self.pairing.is_some() {
+            self.pair_fail(Some("cancelled".into()));
+        }
+    }
+}
+
+async fn connect_any(addrs: Vec<SocketAddr>) -> Option<TcpStream> {
+    let mut set = tokio::task::JoinSet::new();
+    for a in addrs {
+        set.spawn(async move { tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(a)).await });
+    }
+    while let Some(r) = set.join_next().await {
+        if let Ok(Ok(Ok(s))) = r {
+            set.abort_all();
+            return Some(s);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: Arc<Vec<u8>>, initiator: bool, expect: Option<String>, hello: Msg, pair: bool) {
+    let fail = |reason: String| {
+        let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason });
+    };
+    let link: Link = match net::handshake(stream, &private, initiator).await {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let peer = device_id(&link.remote_static);
+    if expect.as_ref().is_some_and(|e| *e != peer) {
+        return fail("对方身份不符".into());
+    }
+    let (mut r, mut w) = (link.reader, link.writer);
+    if let Err(e) = w.send(&hello).await {
+        return fail(e);
+    }
+    let their = match tokio::time::timeout(Duration::from_secs(3), r.recv()).await {
+        Ok(Ok(m @ Msg::Hello { .. })) => m,
+        _ => return fail("没有收到问候".into()),
+    };
+    let their_pair = matches!(their, Msg::Hello { pair: true, .. });
+    let (tx, mut rx) = unbounded_channel::<Msg>();
+    // 发送：把排着队的消息合成一次写入
+    tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            if w.queue(&m).is_err() {
+                break;
+            }
+            while let Ok(m) = rx.try_recv() {
+                if w.queue(&m).is_err() {
+                    break;
+                }
+            }
+            if w.flush().await.is_err() {
+                break;
+            }
+        }
+        w.shutdown().await;
+    });
+    let up = Up { conn: id, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, addr: link.peer_addr, pair: pair || their_pair };
+    if ev.send(Ev::Up(Box::new(up))).is_err() {
+        return;
+    }
+    loop {
+        match r.recv().await {
+            Ok(msg) => {
+                if ev.send(Ev::Msg { conn: id, msg }).is_err() {
+                    return;
+                }
+            }
+            Err(_) => {
+                let _ = ev.send(Ev::Down { conn: id });
+                return;
+            }
+        }
+    }
+}
