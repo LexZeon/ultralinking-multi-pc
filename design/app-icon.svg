@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- MultiDesk 应用图标：两块发光的画布，一道细光从一块走到另一块。 -->
+  <defs>
+    <radialGradient id="bgA" cx="22%" cy="18%" r="70%">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#ecebf2"/>
+    </radialGradient>
+    <linearGradient id="bgEdge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".9"/><stop offset="1" stop-color="#d9d8e3" stop-opacity=".6"/>
+    </linearGradient>
+    <!-- 画布 A：粉紫 -->
+    <radialGradient id="a1" cx="20%" cy="20%" r="60%"><stop offset="0" stop-color="#ffb4c8"/><stop offset="1" stop-color="#ffb4c8" stop-opacity="0"/></radialGradient>
+    <radialGradient id="a2" cx="90%" cy="85%" r="75%"><stop offset="0" stop-color="#6f7dff"/><stop offset="1" stop-color="#6f7dff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="a3" cx="62%" cy="30%" r="50%"><stop offset="0" stop-color="#ffe3a3"/><stop offset="1" stop-color="#ffe3a3" stop-opacity="0"/></radialGradient>
+    <!-- 画布 B：青蓝 -->
+    <radialGradient id="b1" cx="15%" cy="20%" r="60%"><stop offset="0" stop-color="#a8f0d8"/><stop offset="1" stop-color="#a8f0d8" stop-opacity="0"/></radialGradient>
+    <radialGradient id="b2" cx="90%" cy="90%" r="75%"><stop offset="0" stop-color="#2f6fd8"/><stop offset="1" stop-color="#2f6fd8" stop-opacity="0"/></radialGradient>
+    <radialGradient id="b3" cx="60%" cy="40%" r="45%"><stop offset="0" stop-color="#e6fbff"/><stop offset="1" stop-color="#e6fbff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="glassHi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".55"/><stop offset=".35" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="22"/><feOffset dy="26"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".28"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="iconShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/><feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".22"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="glow" x="-200%" y="-200%" width="500%" height="500%"><feGaussianBlur stdDeviation="10"/></filter>
+    <clipPath id="clipA"><rect x="196" y="300" width="380" height="268" rx="34"/></clipPath>
+    <clipPath id="clipB"><rect x="448" y="452" width="380" height="268" rx="34"/></clipPath>
+  </defs>
+
+  <!-- 底板：macOS 图标网格的 824 圆角方 -->
+  <g filter="url(#iconShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bgA)"/>
+    <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="url(#bgEdge)" stroke-width="3"/>
+  </g>
+
+  <!-- 画布 A -->
+  <g filter="url(#shadow)">
+    <g clip-path="url(#clipA)">
+      <rect x="196" y="300" width="380" height="268" fill="#b3a4ff"/>
+      <rect x="196" y="300" width="380" height="268" fill="url(#a2)"/>
+      <rect x="196" y="300" width="380" height="268" fill="url(#a1)"/>
+      <rect x="196" y="300" width="380" height="268" fill="url(#a3)"/>
+      <rect x="196" y="300" width="380" height="268" fill="url(#glassHi)"/>
+    </g>
+  </g>
+  <!-- 画布 B，叠在 A 右下 -->
+  <g filter="url(#shadow)">
+    <g clip-path="url(#clipB)">
+      <rect x="448" y="452" width="380" height="268" fill="#5fb7d6"/>
+      <rect x="448" y="452" width="380" height="268" fill="url(#b2)"/>
+      <rect x="448" y="452" width="380" height="268" fill="url(#b1)"/>
+      <rect x="448" y="452" width="380" height="268" fill="url(#b3)"/>
+      <rect x="448" y="452" width="380" height="268" fill="url(#glassHi)"/>
+    </g>
+    <rect x="449.5" y="453.5" width="377" height="265" rx="32.5" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="3"/>
+  </g>
+
+  <!-- 一道光：光标从 A 穿到 B 的路径 -->
+  <path d="M300 470 C 420 470, 520 520, 640 600" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-opacity=".95"/>
+  <circle cx="640" cy="600" r="22" fill="#fff" filter="url(#glow)" opacity=".9"/>
+  <circle cx="640" cy="600" r="12" fill="#fff"/>
+  <circle cx="300" cy="470" r="7" fill="#fff" opacity=".8"/>
+</svg>

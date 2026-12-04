@@ -129,8 +129,29 @@ fn apply_collab(app: &AppHandle, on: bool) {
         let _ = items.toggle.set_checked(on);
     }
     refresh_tooltip(app);
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_icon_templated(Some(tray_image(on)));
+    }
     // TODO: 真正开启/关闭输入捕获和网络连接
     let _ = app.emit("collab-mode-changed", on);
+}
+
+/// 托盘图标：和应用图标同一个形（两块错开的屏）。开 = 前面那块填满。
+/// macOS 用黑色模板图，系统按菜单栏深浅自动配色；Windows 任务栏默认深色，用白色版。
+fn tray_image(on: bool) -> tauri::image::Image<'static> {
+    #[cfg(target_os = "macos")]
+    let bytes: &[u8] = if on {
+        include_bytes!("../icons/tray/on@2x.png")
+    } else {
+        include_bytes!("../icons/tray/off@2x.png")
+    };
+    #[cfg(not(target_os = "macos"))]
+    let bytes: &[u8] = if on {
+        include_bytes!("../icons/tray/on-light@2x.png")
+    } else {
+        include_bytes!("../icons/tray/off-light@2x.png")
+    };
+    tauri::image::Image::from_bytes(bytes).expect("托盘图标损坏")
 }
 
 fn refresh_tooltip(app: &AppHandle) {
@@ -219,7 +240,7 @@ pub fn run() {
             });
 
             TrayIconBuilder::with_id("main")
-                .icon(app.default_window_icon().unwrap().clone())
+                .icon_templated(tray_image(false))
                 .tooltip(i18n::t(&l, "trayTipOff"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
