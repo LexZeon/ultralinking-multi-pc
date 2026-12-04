@@ -2,7 +2,7 @@
   "_name": "English",
   "title": "Arrange Computers",
   "heading": "Arrange",
-  "sub": "Drag a display to arrange. A computer's displays move together. The pointer crosses to another computer at touching edges.",
+  "sub": "Drag a display to arrange. A computer's displays move together. The pointer only crosses between computers that touch; double-click any display to control that computer directly.",
   "collab": "Shared control",
   "collabTip": "Same switch as in the tray menu",
   "computers": "Computers",
@@ -21,8 +21,7 @@
   "sideLeft": "left",
   "sideTop": "top",
   "sideBottom": "bottom",
-  "noNeighbor": "{name} isn't touching any computer",
-  "disconnected": "A computer isn't touching any other, so the pointer can't reach it",
+  "noNeighbor": "{name} isn't touching any computer, so the pointer won't cross to it. You can still double-click its display on the map to control it.",
   "dirty": "Layout changed, not saved",
   "saved": "Saved",
   "noteOn": "Shared control is on. This prototype has no real connections yet; only the switch state is shown.",
@@ -36,7 +35,7 @@
   "zoomIn": "Zoom in",
   "zoomOut": "Zoom out",
   "fit": "Show all",
-  "mapHint": "Drag empty space to pan; scroll or pinch to zoom",
+  "mapHint": "Drag empty space to pan; scroll or pinch to zoom; double-click a display to control it",
   "displays": "{n} displays",
   "group": "Group selected computers",
   "ungroup": "Ungroup",
@@ -46,5 +45,8 @@
   "linkOn": "{a} and {b} are linked. Click to unlink so the pointer won't cross this edge.",
   "linkOff": "{a} and {b} are unlinked. Click to link again.",
   "routeOff": "Unlinked",
-  "isolatedWarn": "Every edge of {name} is unlinked, so the pointer can't reach it"
+  "isolatedNote": "{name} doesn't touch this computer's group, so the pointer can't walk there. Double-click it on the map to control it.",
+  "listSep": ", ",
+  "controlSoon": "Once real connections land, this hands your keyboard and mouse straight to {name}.",
+  "controlOffline": "{name} is offline right now."
 }

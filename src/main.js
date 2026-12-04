@@ -1,6 +1,6 @@
 import * as api from "./api.js";
 import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.js";
-import { adjacency, isConnected, isolated, normalize, defaultRects, reconnect, displayRects, offsetsOf, snapGroup, shift, liveSnap, touchesAny } from "./layout.js";
+import { adjacency, isolated, normalize, defaultRects, displayRects, offsetsOf, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -70,7 +70,7 @@ function mergeLayout(stored, devs) {
     offsets[d.id] = { x: right - minX, y: 0 };
     right += Math.max(...d.displays.map((s) => s.x + s.width)) - minX;
   }
-  return normalize(reconnect(displayRects(devs, offsets), localDev()), localDev());
+  return normalize(displayRects(devs, offsets), localDev());
 }
 
 // —— 视角：像地图一样缩放和平移 ——
@@ -198,6 +198,7 @@ function build() {
       `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${s.width}×${s.height}${d.online ? "" : " · " + t("offline")}`;
     el.setAttribute("aria-label", t("monitorAria", { n: num, name: `${d.name} ${s.name}` }));
     el.addEventListener("pointerdown", (e) => startDrag(e, rects.find((x) => x.id === el.dataset.id)));
+    el.addEventListener("dblclick", () => controlFromMap(r.dev));
     els.set(r.id, el);
     frag.appendChild(el);
   }
@@ -325,6 +326,18 @@ function moving() {
   movingTimer = setTimeout(() => stage.classList.remove("moving"), 120);
 }
 
+// —— 从地图直接操控：不管挨不挨着，双击哪块屏就把键鼠交给哪台电脑 ——
+let toastTimer = 0;
+function controlFromMap(dev) {
+  const d = devices[devIndex(dev)];
+  const toast = $("toast");
+  toast.textContent = d.online ? t("controlSoon", { name: d.name }) : t("controlOffline", { name: d.name });
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (toast.hidden = true), 2600);
+  // TODO: 真实连接做好后，这里把键鼠焦点切到 dev（不受「挨着才互联」的限制）
+}
+
 // —— 选择 ——
 function select(dev, additive) {
   if (additive) {
@@ -387,12 +400,14 @@ function startDrag(e, r) {
       return;
     }
     // 松手时没贴着任何屏，就贴到最近的边上
-    if (!touchesAny(group, others)) shift(group, snapGroup(group, others));
+    // 不挨着也可以：不挨着的电脑之间鼠标不穿梭，但在地图上仍然能直接操控
+    // 但屏不能叠在一起：叠上了就推到最近的不重叠位置（贴边）
+    if (group.some((g) => others.some((o) => overlaps(g, o)))) shift(group, snapGroup(group, others));
     // 让视角跟着 normalize 的平移，画面不跳
     const before = rects.find((x) => x.dev === localDev() && x.di === 0);
     const bx = before.x;
     const by = before.y;
-    rects = normalize(reconnect(rects, u, unit), localDev());
+    rects = normalize(rects, localDev());
     view.ox += bx * view.scale;
     view.oy += by * view.scale;
     buildOverlays();
@@ -433,7 +448,6 @@ function makeGroup() {
   let n = 1;
   while (groups.some((g) => g.name === t("groupName", { n }))) n++;
   groups.push({ id: `g${Date.now().toString(36)}`, name: t("groupName", { n }), members });
-  rects = normalize(reconnect(rects, unit(rects[0]), unit), localDev());
   render();
 }
 
@@ -568,19 +582,17 @@ function renderSide() {
   const lonely = isolated(rects, localDev(), blocked);
   const status = $("status");
   status.className = "status";
-  if (!isConnected(rects)) {
-    status.textContent = t("disconnected");
-    status.classList.add("warn");
-  } else if (lonely.length) {
-    status.textContent = t("isolatedWarn", { name: lonely.map(nameOf).join("、") });
-    status.classList.add("warn");
-  } else if (dirty) {
+  if (dirty) {
     status.textContent = t("dirty");
   } else {
     status.textContent = t("saved");
     status.classList.add("ok");
   }
-  $("save").disabled = !dirty || !isConnected(rects);
+  $("save").disabled = !dirty;
+  // 没和本机连上的电脑：只是说明，不算错误
+  const note = $("lonely-note");
+  note.hidden = !lonely.length;
+  note.textContent = lonely.length ? t("isolatedNote", { name: lonely.map(nameOf).join(t("listSep")) }) : "";
 }
 
 function setCollab(on, push = true) {

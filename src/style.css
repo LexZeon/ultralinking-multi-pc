@@ -209,6 +209,7 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 .hint { font-size: 11px; color: var(--label-3); margin: 8px 8px 0; line-height: 1.5; }
 .hint[hidden] { display: none; }
 .edges li { padding: 0; }
+.edges li.muted { padding: 5px 8px; font-size: 12px; color: var(--label-3); line-height: 1.5; }
 .route { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 8px; border-radius: 7px; font-size: 12px; color: var(--label-2); cursor: pointer; }
 .route:hover { background: var(--fill); }
 .route:focus-visible { outline: 2px solid var(--accent); }
@@ -271,3 +272,7 @@ body.reduce-transparency .glass { background: var(--win); backdrop-filter: none;
   .monitor, .thumb, .track, .num { transition: none !important; }
 }
 .group-btn { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* —— 地图上的轻提示 —— */
+.toast { position: absolute; left: 50%; bottom: 36px; transform: translateX(-50%); z-index: 12; max-width: min(520px, 80%); padding: 9px 16px; border-radius: 14px; font-size: 13px; color: var(--label); pointer-events: none; }
+.toast[hidden] { display: none; }
