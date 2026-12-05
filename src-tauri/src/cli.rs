@@ -149,6 +149,13 @@ pub fn main(args: &[String]) -> i32 {
                 eprintln!("布局需要 {{\"version\":2,\"devices\":[{{\"id\",\"x\",\"y\"}}]}}");
                 return 1;
             }
+            // 程序在运行：交给它，马上生效并同步给其他电脑
+            if let Some(dir) = config_dir() {
+                if let Ok(r) = ultralinking_core::control::request(&dir, "setLayout", serde_json::json!({ "layout": v.clone() })) {
+                    println!("{r}");
+                    return if r["ok"] == true { 0 } else { 1 };
+                }
+            }
             // 版本号用当前时间：运行中的程序下次启动或同步时以新的为准
             if let Some(o) = v.as_object_mut() {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);

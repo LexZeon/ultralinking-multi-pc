@@ -408,3 +408,48 @@ async fn third_computer_keeps_existing_neighbours() {
         n.h.shutdown();
     }
 }
+
+/// 一台保存排列，另一台收到通知的那一刻读到的就得是新排列（面板收到通知马上去读）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_layout_visible_on_other_computer_at_notice() {
+    let a = node("A", tmpdir("la"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    // B 自己搭：通知回调里立刻读 layout()，和面板一样
+    let v = Arc::new(Virtual::with_os(vec![disp("1", 1280, 720, 0, 0, 1.0)], "macos"));
+    let cell: Arc<std::sync::OnceLock<Handle>> = Arc::new(std::sync::OnceLock::new());
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    let (c2, s2, n2) = (cell.clone(), seen.clone(), notes.clone());
+    let dir = tmpdir("lb");
+    let mut cfg = Config::new(dir.clone(), "B".into(), v.clone(), Box::new(move |n| {
+        if n == Notice::Layout {
+            if let Some(h) = c2.get() {
+                s2.lock().unwrap().push(h.layout().unwrap_or_default());
+            }
+        }
+        n2.lock().unwrap().push(n);
+    }));
+    cfg.port = 0;
+    cfg.beacon_port = 0;
+    cfg.mdns = false;
+    cfg.clipboard = false;
+    let h = ultralinking_core::start(cfg).await.unwrap();
+    cell.set(h.clone()).ok();
+    let b = Node { h, v, notes, dir };
+    pair(&a, &b).await;
+    let bid = b.h.status().id;
+    until("B 有排列", || b.h.layout().is_some_and(|l| l["devices"].as_array().is_some_and(|d| d.len() == 2))).await;
+    let mut l = a.h.layout().unwrap();
+    for d in l["devices"].as_array_mut().unwrap() {
+        if d["id"] == bid.as_str() {
+            d["y"] = 777.into();
+        }
+    }
+    seen.lock().unwrap().clear();
+    a.h.set_layout(l);
+    until("B 收到通知时读到的就是新的", || {
+        seen.lock().unwrap().iter().any(|l| l["devices"].as_array().unwrap().iter().any(|d| d["id"] == bid.as_str() && d["y"] == 777))
+    })
+    .await;
+    a.h.shutdown();
+    b.h.shutdown();
+}

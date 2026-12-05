@@ -538,6 +538,8 @@ impl Engine {
     }
 
     fn notify(&self, n: Notice) {
+        // 先把最新状态交给界面能读到的地方，再通知；否则界面收到通知立刻去读，读到的还是旧排列
+        self.publish();
         (self.cfg.notify)(n)
     }
 
