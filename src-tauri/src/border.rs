@@ -18,6 +18,11 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// 新窗口的网页还没加载好时 eval 会丢：第一次的文字放在地址的 # 里，网页自己读
+fn pct(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
@@ -66,7 +71,7 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
         let w = match app.get_webview_window(label) {
             Some(w) => w,
             None => {
-                let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App("border.html".into()))
+                let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App(format!("border.html#{}", pct(&serde_json::json!([text, hint, away]).to_string())).into()))
                     .title("UltraLinking")
                     .decorations(false)
                     .transparent(true)
