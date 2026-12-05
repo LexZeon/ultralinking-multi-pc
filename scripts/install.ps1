@@ -9,6 +9,7 @@
 #   ULTRALINKING_REF       分支或标签，默认 main
 #   ULTRALINKING_FROM_SOURCE=1   跳过安装包，强制从源码编译
 #   ULTRALINKING_NO_LAUNCH=1     装完不自动打开
+#   ULTRALINKING_RELEASE   指定某一版安装包（名字或标签里的一段，比如 build.16），测试用
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -110,6 +111,8 @@ function Try-Release {
         # PowerShell 5.1 会把整个数组当成一个对象送进管道，先展开
         $rels = @(Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $h) |
                 ForEach-Object { $_ } | Sort-Object { [datetime]$_.created_at } -Descending
+        # 测试时可以指定某一版：ULTRALINKING_RELEASE=build.16（名字或标签里含这段即可）
+        if ($env:ULTRALINKING_RELEASE) { $rels = @($rels | Where-Object { $_.name -like "*$($env:ULTRALINKING_RELEASE)*" -or $_.tag_name -like "*$($env:ULTRALINKING_RELEASE)*" }) }
         foreach ($r in $rels) {
           $asset = $r.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
           if ($asset) { Say "使用 $($r.name)"; break }
