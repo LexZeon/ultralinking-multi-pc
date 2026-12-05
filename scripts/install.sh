@@ -32,11 +32,66 @@ ARCH="$(uname -m)"   # arm64 或 x86_64
 DEST="/Applications"
 [ -w "$DEST" ] || { DEST="$HOME/Applications"; mkdir -p "$DEST"; }
 
+# 本机固定签名：源码编译出来的应用默认是临时签名，每次重新编译都会变，macOS 就认不出
+# 之前给过的「辅助功能」授权。这里在用户目录建一个只给本机用的签名证书（单独的钥匙串、
+# 不碰登录钥匙串、不要密码弹窗），以后每次都用它签，授权就一直有效。
+SIGN_NAME="UltraLinking Local Signing"
+SIGN_DIR="$HOME/Library/Application Support/dev.ultralinking.multipc/signing"
+SIGN_KC="$SIGN_DIR/signing.keychain-db"
+
+ensure_signing() {
+  have security && have codesign && have openssl || return 1
+  mkdir -p "$SIGN_DIR"; chmod 700 "$SIGN_DIR"
+  local pass_file="$SIGN_DIR/keychain.pass"
+  if [ ! -f "$SIGN_KC" ] || [ ! -f "$pass_file" ]; then
+    say "创建本机签名证书（只做一次）…"
+    rm -f "$SIGN_KC"
+    (umask 077; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 > "$pass_file")
+    local pass tmp; pass="$(cat "$pass_file")"; tmp="$(mktemp -d)"
+    cat > "$tmp/cfg" <<CFG
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $SIGN_NAME
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CFG
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cfg" \
+      -keyout "$tmp/key.pem" -out "$tmp/cert.pem" >/dev/null 2>&1 || { rm -rf "$tmp"; return 1; }
+    # -legacy：macOS 的 security 读不了 OpenSSL 3 默认的加密方式；LibreSSL 没有这个参数
+    openssl pkcs12 -export -legacy -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/id.p12" -passout "pass:$pass" >/dev/null 2>&1 \
+      || openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/id.p12" -passout "pass:$pass" >/dev/null 2>&1 \
+      || { rm -rf "$tmp"; return 1; }
+    security create-keychain -p "$pass" "$SIGN_KC" >/dev/null 2>&1 || { rm -rf "$tmp"; return 1; }
+    security set-keychain-settings "$SIGN_KC" >/dev/null 2>&1 || true
+    security unlock-keychain -p "$pass" "$SIGN_KC" >/dev/null 2>&1
+    security import "$tmp/id.p12" -k "$SIGN_KC" -P "$pass" -T /usr/bin/codesign >/dev/null 2>&1 || { rm -rf "$tmp"; return 1; }
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$SIGN_KC" >/dev/null 2>&1 || true
+    rm -rf "$tmp"
+  fi
+  security unlock-keychain -p "$(cat "$pass_file")" "$SIGN_KC" >/dev/null 2>&1
+}
+
+local_sign() {  # $1 = .app
+  # 已经是正式签名（有 Team ID）的安装包就不动
+  codesign -dv "$1" 2>&1 | grep -q 'TeamIdentifier=[A-Z0-9]\{10\}' && return 0
+  if ensure_signing && codesign --force --deep --keychain "$SIGN_KC" --sign "$SIGN_NAME" "$1" >/dev/null 2>&1; then
+    say "已用本机固定签名签好（重装后辅助功能授权不会失效）"
+  else
+    say "本机固定签名没成功，用的是临时签名：重装后可能要在「辅助功能」里重新勾选一次"
+  fi
+}
+
 install_app() {  # $1 = 一个 .app 的路径
   say "安装到 $DEST/$APP_NAME.app"
   rm -rf "$DEST/$APP_NAME.app"
   cp -R "$1" "$DEST/$APP_NAME.app"
   xattr -dr com.apple.quarantine "$DEST/$APP_NAME.app" 2>/dev/null || true
+  local_sign "$DEST/$APP_NAME.app"
 }
 
 try_release() {
