@@ -20,6 +20,8 @@ pub struct Virtual {
     log: Mutex<Vec<(Instant, Injected)>>,
     hub: Mutex<Option<Arc<Hub>>>,
     pub grabbed: Mutex<bool>,
+    /// 测试里模拟用户在系统设置里关掉/打开权限
+    pub trusted: std::sync::atomic::AtomicBool,
     os: &'static str,
 }
 
@@ -43,6 +45,7 @@ impl Virtual {
             cursor: Mutex::new((0, 0)),
             log: Mutex::new(Vec::new()),
             hub: Mutex::new(None),
+            trusted: std::sync::atomic::AtomicBool::new(true),
             grabbed: Mutex::new(false),
         }
     }
@@ -89,7 +92,7 @@ impl Platform for Virtual {
         Ok(())
     }
     fn trusted(&self, _prompt: bool) -> bool {
-        true
+        self.trusted.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn grab(&self, _x: i32, _y: i32) {
         *self.grabbed.lock().unwrap() = true;

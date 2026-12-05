@@ -192,7 +192,11 @@ pub fn main(args: &[String]) -> i32 {
         ["found"] => live("found", serde_json::json!({})),
         ["pair", "preset", code, rest @ ..] => {
             let Some(dir) = config_dir() else { return 1 };
-            let minutes = rest.first().and_then(|m| m.parse().ok()).unwrap_or(10);
+            let minutes: u64 = rest.first().and_then(|m| m.parse().ok()).unwrap_or(10);
+            if let Ok(r) = ultralinking_core::control::request(&dir, "pairPreset", serde_json::json!({ "code": code, "minutes": minutes })) {
+                println!("{r}");
+                return if r["ok"] == true { 0 } else { 1 };
+            }
             match ultralinking_core::control::preset_pair_code(&dir, code, minutes) {
                 Ok(()) => {
                     println!("{}", serde_json::json!({ "ok": true, "minutes": minutes }));

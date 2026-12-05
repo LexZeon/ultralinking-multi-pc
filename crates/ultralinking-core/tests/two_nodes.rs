@@ -532,3 +532,38 @@ async fn saved_layout_visible_on_other_computer_at_notice() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 用户运行中关掉了权限：要通知界面、收回键鼠、不再往外推；重新打开后恢复。断开后记下上次在线时间
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_revoked_while_running_and_last_seen() {
+    use std::sync::atomic::Ordering;
+    use ultralinking_core::geometry::Side;
+    let a = node_os("A", tmpdir("pa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)], "macos").await;
+    let b = node("B", tmpdir("pb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    let bid = b.h.status().id;
+    until("A 推到 B", || {
+        a.h.test_push(Side::Right);
+        std::thread::sleep(Duration::from_millis(20));
+        a.h.status().focus.as_deref() == Some(bid.as_str())
+    })
+    .await;
+    a.v.trusted.store(false, Ordering::Relaxed);
+    until("通知权限没了", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::Permission { ok: false }))).await;
+    until("键鼠收回、状态显示没权限", || { let s = a.h.status(); s.focus.is_none() && !s.permission }).await;
+    a.h.test_push(Side::Right);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(a.h.status().focus.is_none(), "没权限时不能往外推");
+    a.v.trusted.store(true, Ordering::Relaxed);
+    until("权限回来", || a.h.status().permission).await;
+    until("又能推", || {
+        a.h.test_push(Side::Right);
+        std::thread::sleep(Duration::from_millis(20));
+        a.h.status().focus.as_deref() == Some(bid.as_str())
+    })
+    .await;
+    a.h.release();
+    b.h.shutdown();
+    until("B 离线且有上次在线时间", || a.h.devices().iter().any(|d| d.id == bid && !d.online && d.last_seen.is_some())).await;
+    a.h.shutdown();
+}

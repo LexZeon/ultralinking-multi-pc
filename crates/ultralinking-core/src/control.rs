@@ -23,12 +23,13 @@ pub async fn serve(h: Handle, dir: &Path) -> Result<(), String> {
     getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
     let token = crate::store::hex(&b);
     write_private(&dir.join(FILE), &json!({ "port": port, "token": token, "pid": std::process::id() }).to_string())?;
+    let dir = dir.to_path_buf();
     tokio::spawn(async move {
         while let Ok((s, peer)) = l.accept().await {
             if !peer.ip().is_loopback() {
                 continue;
             }
-            let (h, token) = (h.clone(), token.clone());
+            let (h, token, dir) = (h.clone(), token.clone(), dir.clone());
             tokio::spawn(async move {
                 let (r, mut w) = s.into_split();
                 let mut line = String::new();
@@ -39,7 +40,7 @@ pub async fn serve(h: Handle, dir: &Path) -> Result<(), String> {
                 let reply = match serde_json::from_str::<Value>(&line) {
                     Ok(req) if req.get("token").and_then(Value::as_str) == Some(token.as_str()) => {
                         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
-                        handle(&h, cmd, req.get("args").cloned().unwrap_or(Value::Null))
+                        handle(&h, &dir, cmd, req.get("args").cloned().unwrap_or(Value::Null))
                     }
                     Ok(_) => json!({ "ok": false, "error": "badToken" }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -72,7 +73,7 @@ fn side(s: &str) -> Option<Side> {
     })
 }
 
-fn handle(h: &Handle, cmd: &str, a: Value) -> Value {
+fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
     let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let ok = json!({ "ok": true });
     match cmd {
@@ -105,6 +106,15 @@ fn handle(h: &Handle, cmd: &str, a: Value) -> Value {
                 h.pair_code(&code);
             }
             ok
+        }
+        // 由正在运行的程序自己写预留码：命令行可能跑在别的应用的容器里（Windows 应用商店版的 AI 助手），
+        // 它写的文件程序看不到
+        "pairPreset" => {
+            let minutes = a.get("minutes").and_then(Value::as_u64).unwrap_or(10);
+            match preset_pair_code(dir, &s("code"), minutes) {
+                Ok(()) => json!({ "ok": true, "minutes": minutes }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
         }
         "pairCancel" => {
             h.pair_cancel();

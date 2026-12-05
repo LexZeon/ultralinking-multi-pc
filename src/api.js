@@ -17,7 +17,7 @@ const MOCK_DEVICES = [
   { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, displays: [
     { id: "builtin", name: "内建显示器", width: 2240, height: 1260, x: 0, y: 0, physicalMm: [522, 294] },
   ] },
-  { id: "travel", name: "出差笔记本", os: "windows", online: false, local: false, displays: [
+  { id: "travel", name: "出差笔记本", os: "windows", online: false, local: false, lastSeen: Date.now() - 42 * 60000, displays: [
     { id: "builtin", name: "内建显示器", width: 1920, height: 1080, x: 0, y: 0, physicalMm: [344, 194] },
   ] },
 ];
@@ -171,6 +171,16 @@ export async function needsOnboarding() {
 }
 export async function requestPermissions() {
   if (inTauri) return tauri.core.invoke("request_permissions");
+}
+// 开机自动运行：null = 不支持（浏览器预览、开发版）
+export async function getAutostart() {
+  if (inTauri) return tauri.core.invoke("get_autostart");
+  return store.get("ul.autostart") !== "0";
+}
+export async function setAutostart(on) {
+  if (inTauri) return tauri.core.invoke("set_autostart", { on });
+  store.set("ul.autostart", on ? "1" : "0");
+  return on;
 }
 export async function finishOnboarding() {
   if (inTauri) return tauri.core.invoke("finish_onboarding");

@@ -118,6 +118,8 @@ pub struct DeviceView {
     pub displays: Vec<Display>,
     pub rtt_ms: Option<f32>,
     pub addr: Option<String>,
+    /// 离线电脑上次在线的时间（毫秒时间戳），界面显示「上次在线 X 分钟前」；在线或不知道时为 None
+    pub last_seen: Option<u64>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -646,6 +648,7 @@ impl Engine {
             displays: self.me.displays.clone(),
             rtt_ms: None,
             addr: None,
+            last_seen: None,
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
         peers.sort_by_key(|p| p.paired_at);
@@ -660,6 +663,7 @@ impl Engine {
                 displays: p.displays.clone(),
                 rtt_ms: c.and_then(|c| c.rtt),
                 addr: c.map(|c| c.addr.ip().to_string()),
+                last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
             });
         }
         let mut found: Vec<FoundView> = self
@@ -701,7 +705,7 @@ impl Engine {
 
     /// 重新计算本机通往别的电脑的边，交给钩子
     fn refresh_zones(&self) {
-        if !self.collab || !self.input_ok {
+        if !self.collab || !self.input_ok || !self.permission {
             self.shared.lock().unwrap().edges.clear();
             self.hub.set_zones(vec![]);
             return;
@@ -805,6 +809,10 @@ impl Engine {
             c.task.abort();
             if self.sessions.get(&c.peer) == Some(&conn) {
                 self.sessions.remove(&c.peer);
+                if let Some(p) = self.trusted.get_mut(&c.peer) {
+                    p.last_seen = now_ms();
+                    self.save_peers();
+                }
                 self.lost_peer(&c.peer);
             }
         }
@@ -922,6 +930,17 @@ impl Engine {
             self.found.retain(|id, f| f.seen.elapsed() < FOUND_TTL * 10 || self.trusted.contains_key(id));
             if self.found.iter().any(|(id, f)| !self.trusted.contains_key(id) && f.seen.elapsed() > FOUND_TTL) || before != self.found.len() {
                 self.notify(Notice::Found);
+            }
+            // Mac：用户在系统设置里关掉了辅助功能。钩子还在但已经收不到事件，界面要提示，键鼠先收回本机
+            if self.input_ok && self.permission && !self.cfg.platform.trusted(false) {
+                self.permission = false;
+                self.release_local(None);
+                self.refresh_zones();
+                self.notify(Notice::Permission { ok: false });
+            } else if self.input_ok && !self.permission && self.cfg.platform.trusted(false) {
+                self.permission = true;
+                self.refresh_zones();
+                self.notify(Notice::Permission { ok: true });
             }
             // Mac：用户可能刚在系统设置里给了权限
             if !self.input_ok {
@@ -1711,6 +1730,7 @@ impl Engine {
             displays: c.displays.clone(),
             addrs: if c.dialed { vec![c.addr.to_string()] } else { old.map(|o| o.addrs.clone()).unwrap_or_default() },
             paired_at: old.map(|o| o.paired_at).unwrap_or_else(now_ms),
+            last_seen: now_ms(),
         };
         self.trusted.insert(ps.peer.clone(), rec);
         self.save_peers();

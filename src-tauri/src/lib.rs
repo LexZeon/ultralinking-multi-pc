@@ -1,6 +1,7 @@
 //! 桌面端：托盘菜单、协同模式开关、面板，以及把核心库（ultralinking-core）接到界面上。
 //! 发现、配对、加密连接、按排列交接键鼠、剪贴板都在核心库里；这里只负责转发命令和通知。
 
+mod autostart;
 pub mod cli;
 pub mod firewall;
 mod i18n;
@@ -23,6 +24,7 @@ type Layout = serde_json::Value;
 
 struct TrayItems {
     toggle: CheckMenuItem<Wry>,
+    autostart: CheckMenuItem<Wry>,
     open: MenuItem<Wry>,
     overview: MenuItem<Wry>,
     quit: MenuItem<Wry>,
@@ -148,6 +150,22 @@ async fn firewall_status(app: AppHandle) -> firewall::State {
 async fn fix_firewall(app: AppHandle) -> firewall::State {
     let _ = tauri::async_runtime::spawn_blocking(firewall::setup).await;
     firewall_status(app).await
+}
+
+/// 开机自动运行：None = 这个版本不支持（开发版），否则是否已打开
+#[tauri::command]
+fn get_autostart() -> Option<bool> {
+    autostart::installed().then(autostart::enabled)
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Option<bool> {
+    let _ = autostart::set(on);
+    let now = autostart::enabled();
+    if let Some(items) = app.state::<AppState>().items.lock().unwrap().as_ref() {
+        let _ = items.autostart.set_checked(now);
+    }
+    autostart::installed().then_some(now)
 }
 
 #[tauri::command]
@@ -325,6 +343,7 @@ fn set_language(app: AppHandle, lang: String) {
         let _ = items.toggle.set_text(i18n::t(&l, "trayCollab"));
         let _ = items.open.set_text(i18n::t(&l, "trayOpen"));
         let _ = items.overview.set_text(i18n::t(&l, "trayOverview"));
+        let _ = items.autostart.set_text(i18n::t(&l, "trayAutostart"));
         let _ = items.quit.set_text(i18n::t(&l, "trayQuit"));
     }
     *state.lang.lock().unwrap() = l;
@@ -383,7 +402,9 @@ pub fn run() {
             screen_permission,
             open_screen_settings,
             firewall_status,
-            fix_firewall
+            fix_firewall,
+            get_autostart,
+            set_autostart
         ])
         .setup(|app| {
             // Mac 上做成纯菜单栏应用，不占 Dock
@@ -416,9 +437,16 @@ pub fn run() {
             let open = MenuItem::with_id(app, "open", i18n::t(&l, "trayOpen"), true, None::<&str>)?;
             let overview = MenuItem::with_id(app, "overview", i18n::t(&l, "trayOverview"), true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
+            // 开机自动运行：装好的版本第一次运行时默认打开，这里可以关
+            if let Ok(dir) = app.path().app_config_dir() {
+                autostart::first_run_default(&dir);
+            }
+            let auto = CheckMenuItem::with_id(app, "autostart", i18n::t(&l, "trayAutostart"), autostart::installed(), autostart::enabled(), None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", i18n::t(&l, "trayQuit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &sep, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &sep, &auto, &sep2, &quit])?;
             *app.state::<AppState>().items.lock().unwrap() = Some(TrayItems {
+                autostart: auto.clone(),
                 toggle: toggle.clone(),
                 open: open.clone(),
                 overview: overview.clone(),
@@ -439,6 +467,14 @@ pub fn run() {
                         show_panel(app);
                         let view = if event.id.as_ref() == "open" { "arrange" } else { "overview" };
                         let _ = app.emit("open-view", view);
+                    }
+                    "autostart" => {
+                        let on = !autostart::enabled();
+                        let _ = autostart::set(on);
+                        // 以实际结果为准（比如写注册表失败）
+                        if let Some(items) = app.state::<AppState>().items.lock().unwrap().as_ref() {
+                            let _ = items.autostart.set_checked(autostart::enabled());
+                        }
                     }
                     "quit" => {
                         // 先收回键鼠、恢复光标，再退出
