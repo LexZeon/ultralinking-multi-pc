@@ -16,13 +16,35 @@ use tokio::net::TcpListener;
 
 pub const FILE: &str = "control.json";
 
-pub async fn serve(h: Handle, dir: &Path) -> Result<(), String> {
+/// 另一份放在用户目录下（不在 AppData 里）。Windows 上从应用商店版的 AI 助手里运行命令行时，
+/// AppData 会被换成那个应用自己的私有副本，命令行读不到真正的 control.json；用户目录不会被换。
+pub fn home_file() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(std::path::PathBuf::from(home).join(".ultralinking").join(FILE))
+}
+
+/// home：同时写一份到用户目录（只有正式运行的程序这样做，测试和示例节点不写）
+pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
     let l = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| e.to_string())?;
     let port = l.local_addr().map_err(|e| e.to_string())?.port();
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
     let token = crate::store::hex(&b);
-    write_private(&dir.join(FILE), &json!({ "port": port, "token": token, "pid": std::process::id() }).to_string())?;
+    let info = json!({ "port": port, "token": token, "pid": std::process::id() }).to_string();
+    write_private(&dir.join(FILE), &info)?;
+    if home {
+        if let Some(h) = home_file() {
+            if let Some(p) = h.parent() {
+                let _ = std::fs::create_dir_all(p);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let _ = write_private(&h, &info);
+        }
+    }
     let dir = dir.to_path_buf();
     tokio::spawn(async move {
         while let Ok((s, peer)) = l.accept().await {
@@ -116,6 +138,10 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
                 Err(e) => json!({ "ok": false, "error": e }),
             }
         }
+        "pairCode" => {
+            h.pair_code(&s("code"));
+            ok
+        }
         "pairCancel" => {
             h.pair_cancel();
             ok
@@ -150,7 +176,24 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
 
 /// 客户端：给正在运行的程序发一条命令。程序没在运行时返回 Err("notRunning")
 pub fn request(dir: &Path, cmd: &str, args: Value) -> Result<Value, String> {
-    let info: Value = std::fs::read_to_string(dir.join(FILE))
+    // 先试配置目录，再试用户目录；哪个连得上用哪个（容器里的旧 control.json 端口已经失效）
+    let mut cands = vec![dir.join(FILE)];
+    if let Some(h) = home_file() {
+        cands.push(h);
+    }
+    let mut last = "notRunning".to_string();
+    for f in cands {
+        match request_via(&f, cmd, args.clone()) {
+            Ok(v) if v.get("error").and_then(Value::as_str) == Some("badToken") => last = "badToken".into(),
+            Ok(v) => return Ok(v),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
+    let info: Value = std::fs::read_to_string(file)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .ok_or("notRunning")?;

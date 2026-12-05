@@ -9,6 +9,7 @@
 //!   ultralinking status                  本机 id、协同开关、权限、键鼠在哪、光标位置
 //!   ultralinking found                   附近还没配对的电脑
 //!   ultralinking pair <id> <code> [--addr IP:PORT]   和附近的电脑配对（码显示在对方屏幕上）
+//!   ultralinking pair <id> [--addr IP:PORT] 然后 pair code <code>   两步配对（码在对方屏幕上）
 //!   ultralinking pair preset <code> [分钟] 本机先放好一次性配对码，下一次有电脑来配对时用它
 //!   ultralinking collab on|off           开关协同模式
 //!   ultralinking take <id>               键鼠直接交给某台电脑（地图总览里的「操控」）
@@ -98,6 +99,11 @@ pub fn main(args: &[String]) -> i32 {
     match a.as_slice() {
         ["devices"] => {
             let Some(dir) = config_dir() else { return 1 };
+            // 程序在运行就问它（带在线状态；也绕开容器里的旧数据），否则读文件
+            if let Ok(v) = ultralinking_core::control::request(&dir, "devices", serde_json::json!({})) {
+                println!("{}", serde_json::to_string_pretty(&v["devices"]).unwrap());
+                return 0;
+            }
             let store = ultralinking_core::store::Store::new(dir);
             let (_, public) = store.identity();
             let mut out = vec![serde_json::json!({
@@ -111,6 +117,11 @@ pub fn main(args: &[String]) -> i32 {
                 out.push(serde_json::json!({ "id": p.id, "name": p.name, "os": p.os, "local": false, "displays": p.displays }));
             }
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            0
+        }
+        ["layout"] if config_dir().and_then(|d| ultralinking_core::control::request(&d, "layout", serde_json::json!({})).ok()).is_some() => {
+            let v = ultralinking_core::control::request(&config_dir().unwrap(), "layout", serde_json::json!({})).unwrap();
+            println!("{}", serde_json::to_string_pretty(&v["layout"]).unwrap());
             0
         }
         ["layout"] => match layout_path().map(fs::read_to_string) {
@@ -208,6 +219,11 @@ pub fn main(args: &[String]) -> i32 {
                 }
             }
         }
+        // 两步配对：先发起（对方屏幕上出现配对码），再输入对方念给你的码
+        ["pair", "code", code] => live("pairCode", serde_json::json!({ "code": code })),
+        ["pair", "cancel"] => live("pairCancel", serde_json::json!({})),
+        ["pair", id] => live("pair", serde_json::json!({ "id": id })),
+        ["pair", id, "--addr", addr] => live("pair", serde_json::json!({ "id": id, "addr": addr })),
         ["pair", id, code] => pair(id, code, None),
         ["pair", id, code, "--addr", addr] => pair(id, code, Some(addr)),
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),

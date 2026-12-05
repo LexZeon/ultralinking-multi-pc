@@ -41,11 +41,13 @@ pub struct Config {
     pub notify: Box<dyn Fn(Notice) + Send + Sync>,
     /// 本机控制接口（127.0.0.1，令牌在 dir/control.json），给命令行和 agent 用
     pub control: bool,
+    /// 控制接口的地址再写一份到用户目录 ~/.ultralinking/（正式程序打开；见 control::home_file）
+    pub control_home: bool,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false }
     }
 }
 
@@ -412,7 +414,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let clip = cfg.clipboard.then(|| clipboard_thread(ev_tx.clone()));
     let injector = Injector::new(cfg.platform.clone());
-    let (platform, control, dir) = (cfg.platform.clone(), cfg.control, cfg.dir.clone());
+    let (platform, control, control_home, dir) = (cfg.platform.clone(), cfg.control, cfg.control_home, cfg.dir.clone());
     let mut e = Engine {
         me,
         private: Arc::new(private),
@@ -462,7 +464,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     tokio::spawn(e.run(ev_rx));
     let h = Handle { tx: ev_tx, shared, platform };
     if control {
-        if let Err(e) = crate::control::serve(h.clone(), &dir).await {
+        if let Err(e) = crate::control::serve(h.clone(), &dir, control_home).await {
             log::warn!("本机控制接口没起来：{e}");
         }
     }

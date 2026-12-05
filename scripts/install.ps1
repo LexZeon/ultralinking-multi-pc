@@ -55,7 +55,8 @@ function Run-Installer($exe) {
   Say '装完 Windows 会请求一次管理员确认，用来让你的其他电脑能连进来（防火墙放行）。请点「是」。'
   Get-Process -Name 'ultralinking', $AppName -ErrorAction SilentlyContinue | Stop-Process -Force
   # 以前在 AI 助手的容器里装过的话，那份副本会挡住真正的安装（命令行会先找到它），清掉
-  Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages\*\LocalCache\Local\UltraLinking Multi PC') -Directory -ErrorAction SilentlyContinue |
+  @('Local\UltraLinking Multi PC', 'Roaming\dev.ultralinking.multipc', 'Local\dev.ultralinking.multipc') |
+    ForEach-Object { Get-ChildItem (Join-Path $env:LOCALAPPDATA "Packages\*\LocalCache\$_") -Directory -ErrorAction SilentlyContinue } |
     ForEach-Object { Say "清理容器里的旧副本：$($_.FullName)"; Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
   $procId = Start-Outside "`"$exe`" /S"
   if ($procId) { Wait-Pid $procId } else { Start-Process -FilePath $exe -ArgumentList '/S' -Wait }
@@ -106,8 +107,9 @@ function Try-Release {
       if ($tok) {
         $h['Authorization'] = "Bearer $tok"
         # 草稿在列表里不按时间排，自己按创建时间排，取最新的
-        $rels = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $h |
-                Sort-Object { [datetime]$_.created_at } -Descending
+        # PowerShell 5.1 会把整个数组当成一个对象送进管道，先展开
+        $rels = @(Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $h) |
+                ForEach-Object { $_ } | Sort-Object { [datetime]$_.created_at } -Descending
         foreach ($r in $rels) {
           $asset = $r.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
           if ($asset) { Say "使用 $($r.name)"; break }
@@ -141,7 +143,10 @@ function Try-Release {
     try { Run-Installer $tmp } catch { Fail "安装程序运行失败：$($_.Exception.Message)" }
     Remove-Item $tmp -ErrorAction SilentlyContinue
     return $true
-  } catch { Say "没取到安装包（$($_.Exception.Message)），改为从源码编译。"; return $false }
+  } catch {
+    # 意外错误（不是「没有安装包」）：直接说清楚，不要悄悄去装开发工具编译
+    Fail "查找安装包时出错：$($_.Exception.Message)。重试一次；确实想从源码编译再设 ULTRALINKING_FROM_SOURCE=1。"
+  }
 }
 
 function Ensure-Toolchain {
