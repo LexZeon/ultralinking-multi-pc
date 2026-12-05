@@ -49,6 +49,17 @@ function stressDevices(n) {
   }));
 }
 
+// Windows 防火墙："ok" | "missing" | "blocked" | "notNeeded"
+export async function firewallStatus() {
+  if (inTauri) return tauri.core.invoke("firewall_status");
+  return "ok";
+}
+
+export async function fixFirewall() {
+  if (inTauri) return tauri.core.invoke("fix_firewall");
+  return "ok";
+}
+
 export async function loadLayout() {
   try {
     if (inTauri) return await tauri.core.invoke("load_layout");

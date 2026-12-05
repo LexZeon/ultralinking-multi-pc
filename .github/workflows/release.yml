@@ -1,0 +1,69 @@
+# 预编译安装包：普通用户不用装 Node、Rust、编译工具。
+# 推送 v* 标签时出一个草稿 Release（Windows x64 / ARM64 安装程序、macOS 通用版），确认后再手动发布。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+          - os: macos-latest
+            target: universal-apple-darwin
+            bundles: app,dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm install --no-audit --no-fund
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: UltraLinking Multi PC ${{ github.ref_name }}
+          releaseDraft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+      # 一键安装脚本（install.sh）下载的是 .app.tar.gz
+      - name: Pack macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd "src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          tar -czf "UltraLinking.Multi.PC_${GITHUB_REF_NAME#v}_universal.app.tar.gz" "UltraLinking Multi PC.app"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            gh release upload "${{ github.ref_name }}" *.app.tar.gz --clobber -R "${{ github.repository }}"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultralinking-${{ matrix.target }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.tar.gz
+          if-no-files-found: ignore

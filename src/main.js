@@ -965,6 +965,21 @@ async function refreshPermission() {
   }
 }
 
+let fwBusy = false;
+async function refreshFirewall() {
+  if (isMac() || fwBusy) return;
+  const st = await api.firewallStatus();
+  showFirewall(st);
+}
+
+function showFirewall(st) {
+  const ok = st === "ok" || st === "notNeeded";
+  const el = $("perm-fw-state");
+  el.textContent = t(ok ? "permOk" : st === "blocked" ? "permBlocked" : "permMissing");
+  el.classList.toggle("ok", ok);
+  $("perm-fw-btn").hidden = ok;
+}
+
 // —— 第一次打开：基础权限引导 ——
 let welcomeTimer = 0;
 async function setupWelcome() {
@@ -972,6 +987,17 @@ async function setupWelcome() {
   $("perm-ax-btn").addEventListener("click", async () => {
     await api.requestPermissions();
     api.openPermissionSettings();
+  });
+  $("perm-fw-btn").addEventListener("click", async () => {
+    // 弹一次 Windows 管理员确认；放行后状态变「已允许」
+    fwBusy = true;
+    $("perm-fw-btn").disabled = true;
+    try {
+      showFirewall(await api.fixFirewall());
+    } finally {
+      fwBusy = false;
+      $("perm-fw-btn").disabled = false;
+    }
   });
   $("welcome-done").addEventListener("click", async () => {
     await api.finishOnboarding();
@@ -987,6 +1013,7 @@ async function setupWelcome() {
 function openWelcome() {
   $("welcome-sheet").hidden = false;
   refreshPermission();
+  refreshFirewall();
   clearInterval(welcomeTimer);
   // 用户去系统设置里打开开关后，这里自动变成「已允许」
   welcomeTimer = setInterval(refreshPermission, 1000);

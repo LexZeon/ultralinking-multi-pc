@@ -100,7 +100,11 @@
   "permLan": "本地网络",
   "permLanWhy": "找到同一网络里的其他电脑。系统弹窗时点「允许」。",
   "permFw": "网络访问",
-  "permFwWhy": "让你的其他电脑能连到这台。Windows 防火墙弹窗时点「允许访问」。",
+  "permFwWhy": "让你的其他电脑能连到这台。点「允许」后 Windows 会请求一次管理员确认。",
   "welcomeOptional": "看屏、第三方授权等可选功能，会在你打开它们时再单独请求。",
-  "welcomeDone": "完成"
+  "welcomeDone": "完成",
+  "permBlocked": "被阻止",
+  "permInput": "键盘和鼠标",
+  "permInputWinWhy": "Windows 上不需要额外授权。",
+  "permNotNeeded": "无需授权"
 }

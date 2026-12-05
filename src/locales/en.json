@@ -100,7 +100,11 @@
   "permLan": "Local Network",
   "permLanWhy": "Finds your other computers on the same network. Choose Allow when macOS asks.",
   "permFw": "Network Access",
-  "permFwWhy": "Lets your other computers connect to this one. Choose Allow access when Windows Firewall asks.",
+  "permFwWhy": "Lets your other computers connect to this one. Choose Allow, then confirm the one Windows administrator prompt.",
   "welcomeOptional": "Optional features such as screen viewing or third-party access ask separately when you turn them on.",
-  "welcomeDone": "Done"
+  "welcomeDone": "Done",
+  "permBlocked": "Blocked",
+  "permInput": "Keyboard and Mouse",
+  "permInputWinWhy": "No extra permission needed on Windows.",
+  "permNotNeeded": "Not needed"
 }

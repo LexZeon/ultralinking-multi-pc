@@ -102,7 +102,7 @@ try_release() {
   json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null)" || return 1
   local want="aarch64"; [ "$ARCH" = "x86_64" ] && want="x64"
   url="$(printf '%s' "$json" | grep -o '"browser_download_url": *"[^"]*\.app\.tar\.gz"' \
-        | sed 's/.*"\(http[^"]*\)"/\1/' | grep -i "$want" | head -1 || true)"
+        | sed 's/.*"\(http[^"]*\)"/\1/' | grep -iE "$want|universal" | head -1 || true)"
   [ -n "$url" ] || { say "还没有可用的安装包，改为从源码编译。"; return 1; }
   local tmp; tmp="$(mktemp -d)"
   say "下载 $url"
