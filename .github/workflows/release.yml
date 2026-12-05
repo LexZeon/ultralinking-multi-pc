@@ -1,10 +1,12 @@
 # 预编译安装包：普通用户不用装 Node、Rust、编译工具。
 # 推送 v* 标签时出一个草稿 Release（Windows x64 / ARM64 安装程序、macOS 通用版），确认后再手动发布。
+# 开发分支上提交说明里带 [build] 时也出一个草稿内测版，用来在真机上按新用户流程测安装。
 name: release
 
 on:
   push:
     tags: ["v*"]
+    branches: ["claude/**"]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +28,10 @@ jobs:
             target: universal-apple-darwin
             bundles: app,dmg
     runs-on: ${{ matrix.os }}
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build]')
+    env:
+      # 标签用标签名；分支上的内测版用 v<版本>-build.<编号>（草稿，发布前不会真的建标签）
+      REL_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.1.0-build.{0}', github.run_number) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,20 +49,20 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-          releaseName: UltraLinking Multi PC ${{ github.ref_name }}
+          tagName: ${{ env.REL_TAG }}
+          releaseName: UltraLinking Multi PC ${{ env.REL_TAG }}
+          releaseBody: "Commit ${{ github.sha }}"
           releaseDraft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(env.REL_TAG, '-') }}
+          releaseCommitish: ${{ github.sha }}
       # 一键安装脚本（install.sh）下载的是 .app.tar.gz
       - name: Pack macOS app
         if: runner.os == 'macOS'
         shell: bash
         run: |
           cd "src-tauri/target/${{ matrix.target }}/release/bundle/macos"
-          tar -czf "UltraLinking.Multi.PC_${GITHUB_REF_NAME#v}_universal.app.tar.gz" "UltraLinking Multi PC.app"
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            gh release upload "${{ github.ref_name }}" *.app.tar.gz --clobber -R "${{ github.repository }}"
-          fi
+          tar -czf "UltraLinking.Multi.PC_${REL_TAG#v}_universal.app.tar.gz" "UltraLinking Multi PC.app"
+          gh release upload "$REL_TAG" *.app.tar.gz --clobber -R "${{ github.repository }}" || true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/upload-artifact@v4
