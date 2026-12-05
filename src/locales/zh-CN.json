@@ -55,6 +55,8 @@
   "views": "切换页面",
   "headingOverview": "总览",
   "subOverview": "所有电脑此刻的画面，不管挨不挨着。点一块屏放大来看，直接在画面上操作那台电脑。",
+  "subOverviewOff": "所有电脑和屏幕的位置，不管挨不挨着。实时画面现在关着，打开后每块屏会显示那台电脑此刻的画面，点开就能直接操作。",
+  "liveTurnOn": "打开实时画面",
   "mapHintOverview": "拖动移动视角，滚轮或双指缩放，点一块屏打开实时画面",
   "control": "操控",
   "controlTip": "把键盘鼠标交给「{name}」",

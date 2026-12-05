@@ -55,6 +55,8 @@
   "views": "Switch page",
   "headingOverview": "Overview",
   "subOverview": "What every computer is showing right now, touching or not. Click a display to look closer and work on it right in the picture.",
+  "subOverviewOff": "Where every computer and display is, touching or not. Live view is off; with it on, each display shows what that computer is showing right now and you can work on it in the picture.",
+  "liveTurnOn": "Turn on live view",
   "mapHintOverview": "Drag to pan, scroll or pinch to zoom, click a display to open its live view",
   "control": "Control",
   "controlTip": "Hand keyboard and mouse to “{name}”",

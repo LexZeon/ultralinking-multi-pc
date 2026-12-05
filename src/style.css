@@ -80,6 +80,10 @@ body.native .sidebar.glass { background: transparent; backdrop-filter: none; -we
 .heading { flex: 1; }
 h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 .heading p { margin: 8px 0 0; color: var(--label-2); font-size: 13px; }
+body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
+.inline-cta { font: inherit; color: var(--accent); background: none; border: 0; padding: 0; cursor: pointer; }
+.inline-cta:hover { text-decoration: underline; }
+.inline-cta:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 
 /* —— 开关：静止时是实心滑块，按住时变成玻璃 —— */
 .switch { display: flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; color: var(--label-2); }

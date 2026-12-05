@@ -24,12 +24,24 @@ const store = {
 
 export function init(c) {
   ctx = c;
-  enabled = store.get("ul.live") === "1";
+  const saved = store.get("ul.live");
+  enabled = saved === "1";
   api.subscribeFrames(onFrame);
   buildViewer();
   const btn = $("live-btn");
   btn.addEventListener("click", () => setEnabled(!enabled, true));
+  $("live-cta").addEventListener("click", () => setEnabled(true, true));
   reflect();
+  // 用户还没自己开关过：本机能截屏（Windows 总是可以，Mac 已经给过权限）就默认打开，
+  // 这样总览第一次打开看到的就是真画面；Mac 没权限时不弹框，标题下给「打开实时画面」，点了才请求
+  if (saved === null) {
+    api.screenPermission(false).then((ok) => {
+      if (!ok || store.get("ul.live") !== null) return;
+      enabled = true;
+      reflect();
+      sync();
+    });
+  }
   // 被拒绝的（对方没开协同、没给权限）隔一会儿再试，那边改好了这边自己就出来了
   setInterval(() => {
     for (const tl of tiles.values()) if (tl.err && tl.err !== "offline" && Date.now() - tl.errAt > 8000) (tl.err = null), (tl.want = null);
