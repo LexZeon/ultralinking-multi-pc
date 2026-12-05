@@ -8,6 +8,7 @@
 //! 下面这些要和正在运行的程序通信（本机 127.0.0.1 + 令牌，见 core 的 control 模块）：
 //!   ultralinking status                  本机 id、协同开关、权限、键鼠在哪、光标位置
 //!   ultralinking found                   附近还没配对的电脑
+//!   ultralinking stats                   正在发出的画面：帧率、截屏/编码耗时、对方确认用时
 //!   ultralinking pair <id> <code> [--addr IP:PORT]   和附近的电脑配对（码显示在对方屏幕上）
 //!   ultralinking pair preset <code> [分钟] 本机先放好一次性配对码，下一次有电脑来配对时用它
 //!   ultralinking collab on|off           开关协同模式
@@ -41,7 +42,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup]");
     2
 }
 
@@ -190,6 +191,7 @@ pub fn main(args: &[String]) -> i32 {
         }
         ["status"] => live("status", serde_json::json!({})),
         ["found"] => live("found", serde_json::json!({})),
+        ["stats"] => live("stats", serde_json::json!({})),
         ["pair", "preset", code, rest @ ..] => {
             let Some(dir) = config_dir() else { return 1 };
             let minutes = rest.first().and_then(|m| m.parse().ok()).unwrap_or(10);

@@ -183,7 +183,7 @@ body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
 .link:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent), 0 2px 8px rgba(0,0,0,.18); }
 .link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .stage.dragging-any .link, .stage.dragging-any .link-line { opacity: 0; pointer-events: none; }
-.stage.moving .link, .stage.moving .group-frame { transition: none; }
+.stage.moving .link, .stage.moving .group-frame, .stage.moving .group-name { transition: none; }
 
 /* —— 对齐参考线 —— */
 .guide { position: absolute; left: 0; top: 0; z-index: 6; pointer-events: none; }
@@ -198,8 +198,8 @@ body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
   background: light-dark(rgba(0,0,0,.015), rgba(255,255,255,.02));
   transition: transform .42s cubic-bezier(.25,1.3,.4,1), width .42s, height .42s;
 }
-.group-name { position: absolute; left: 12px; top: -9px; white-space: nowrap; padding: 0 6px; font-size: 11px; font-weight: 500; color: var(--label-2); background: var(--wall); border-radius: 4px; }
-.stage.dragging-any .group-frame { transition: none; }
+.group-name { position: absolute; z-index: 2; left: 0; top: 0; pointer-events: none; line-height: 16px; transition: transform .42s cubic-bezier(.25,1.3,.4,1); white-space: nowrap; padding: 0 6px; font-size: 11px; font-weight: 500; color: var(--label-2); background: var(--wall); border-radius: 4px; }
+.stage.dragging-any .group-frame, .stage.dragging-any .group-name { transition: none; }
 
 /* —— 侧栏：组、多选、路线 —— */
 .group-head { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 4px 0 8px; margin-top: 4px; font-size: 12px; font-weight: 600; color: var(--label-2); }

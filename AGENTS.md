@@ -44,6 +44,7 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking layout set <file>` (or `-` for stdin) | Replace the arrangement; the panel picks it up next time it opens |
 | `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are |
 | `ultralinking found` | Computers nearby that are not paired yet |
+| `ultralinking stats` | Live pictures this computer is sending: frames per second, capture and encode time, how long the viewer takes to confirm each frame |
 | `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |
 | `ultralinking pair preset <code> [minutes]` | Run on the computer that will be paired *to*, by its owner: pre-approves one pairing with this code (default 10 minutes, used once) |
 | `ultralinking collab on\|off` | Turn shared control on or off |

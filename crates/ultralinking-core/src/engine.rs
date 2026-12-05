@@ -1373,7 +1373,8 @@ impl Engine {
                 }
                 true
             });
-            let s = self.start_stream(display, want, send);
+            let s = self.start_stream(display.clone(), want, send);
+            s.set_label(&format!("本机 → 本机屏 {display}"));
             self.streams.insert(key, s);
             return;
         }
@@ -1441,7 +1442,8 @@ impl Engine {
         let send = Box::new(move |f: Frame| {
             tx.send(Msg::Frame { display: d2.clone(), seq: f.seq, w: f.w, h: f.h, region: f.region, cursor: f.cursor, jpeg: f.jpeg }).is_ok()
         });
-        let s = self.start_stream(display, want, send);
+        let s = self.start_stream(display.clone(), want, send);
+        s.set_label(&format!("{} → 本机屏 {display}", self.name_of(&peer)));
         self.streams.insert(key, s);
         self.refresh_watched();
     }

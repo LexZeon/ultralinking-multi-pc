@@ -31,7 +31,7 @@ pub trait Screen: Send + Sync + 'static {
 }
 
 /// 对方想要什么样的画面
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Want {
     /// 输出最大像素（按比例缩，不放大）
@@ -74,7 +74,39 @@ pub struct Frame {
     pub jpeg: Vec<u8>,
 }
 
-const CREDITS: u32 = 2;
+/// 同时在路上的帧数。截屏、编码、传输、对方解码是流水线，额度太少时每一段都在等别的段（实测 2 只有约 7 帧/秒）
+const CREDITS: u32 = 4;
+
+/// 一路画面的运行数据，给 `ultralinking stats` 看（单位毫秒；均值是指数平滑）
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamStats {
+    pub label: String,
+    pub want: Want,
+    pub sent: u64,
+    /// 画面没变、没发的次数
+    pub unchanged: u64,
+    pub size: [u32; 2],
+    pub capture_ms: f32,
+    pub encode_ms: f32,
+    pub kb: f32,
+    /// 发出到对方确认收下（含传输和对方解码、画上去）
+    pub ack_ms: f32,
+    /// 最近两秒实际发出的帧率
+    pub fps: f32,
+    pub in_flight: u32,
+}
+
+#[derive(Default)]
+struct Meter {
+    st: StreamStats,
+    sent_at: std::collections::VecDeque<Instant>,
+    recent: std::collections::VecDeque<Instant>,
+}
+
+fn ewma(old: f32, new: f32, first: bool) -> f32 {
+    if first { new } else { old * 0.8 + new * 0.2 }
+}
 
 struct Ctl {
     want: Mutex<Want>,
@@ -85,6 +117,25 @@ struct Ctl {
     force: AtomicBool,
     /// 线程已经结束（屏幕拔了、截屏一直失败、对方不在了）
     done: AtomicBool,
+    meter: Mutex<Meter>,
+}
+
+/// 所有正在发的画面，给统计用
+static LIVE: Mutex<Vec<std::sync::Weak<Ctl>>> = Mutex::new(Vec::new());
+
+/// 现在每一路画面的运行数据
+pub fn stats() -> Vec<StreamStats> {
+    let mut l = LIVE.lock().unwrap();
+    l.retain(|w| w.upgrade().is_some_and(|c| !c.done.load(Ordering::Acquire)));
+    l.iter()
+        .filter_map(|w| w.upgrade())
+        .map(|c| {
+            let mut st = c.meter.lock().unwrap().st.clone();
+            st.want = c.want.lock().unwrap().clone();
+            st.in_flight = CREDITS.saturating_sub(*c.credit.lock().unwrap());
+            st
+        })
+        .collect()
 }
 
 /// 一路画面。drop 即停止。
@@ -109,16 +160,35 @@ impl Stream {
             stop: AtomicBool::new(false),
             force: AtomicBool::new(true),
             done: AtomicBool::new(false),
+            meter: Mutex::new(Meter::default()),
         });
+        LIVE.lock().unwrap().push(Arc::downgrade(&ctl));
+        // 截屏和编码分两个线程：编码这一帧时已经在截下一帧
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Raw>(1);
         let c = ctl.clone();
         std::thread::Builder::new()
             .name("ulpc-screen".into())
             .spawn(move || {
-                run(c.clone(), screen, display_of, cursor, send);
+                run(c.clone(), screen, display_of, cursor, tx);
                 c.done.store(true, Ordering::Release);
             })
             .expect("开截屏线程失败");
+        let c = ctl.clone();
+        std::thread::Builder::new()
+            .name("ulpc-encode".into())
+            .spawn(move || {
+                encode_loop(c.clone(), rx, send);
+                c.done.store(true, Ordering::Release);
+                c.stop.store(true, Ordering::Release);
+                c.wake.notify_all();
+            })
+            .expect("开编码线程失败");
         Stream { ctl }
+    }
+
+    /// 统计里显示的名字（谁在看哪块屏）
+    pub fn set_label(&self, label: &str) {
+        self.ctl.meter.lock().unwrap().st.label = label.to_string();
     }
 
     pub fn update(&self, want: Want) {
@@ -140,6 +210,13 @@ impl Stream {
 
     /// 对方收下了一帧
     pub fn ack(&self) {
+        {
+            let mut m = self.ctl.meter.lock().unwrap();
+            if let Some(t) = m.sent_at.pop_front() {
+                let first = m.st.ack_ms == 0.0;
+                m.st.ack_ms = ewma(m.st.ack_ms, t.elapsed().as_secs_f32() * 1000.0, first);
+            }
+        }
         let mut c = self.ctl.credit.lock().unwrap();
         *c = (*c + 1).min(CREDITS);
         drop(c);
@@ -154,14 +231,23 @@ impl Drop for Stream {
     }
 }
 
+/// 截好、缩好、还没编码的一帧
+struct Raw {
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
+    bgra: bool,
+    region: Option<[f32; 4]>,
+    cursor: Option<[f32; 2]>,
+}
+
 fn run(
     ctl: Arc<Ctl>,
     screen: Arc<dyn Screen>,
     display_of: Box<dyn Fn() -> Option<Display> + Send>,
     cursor: Box<dyn Fn() -> (i32, i32) + Send>,
-    send: Box<dyn Fn(Frame) -> bool + Send>,
+    out: std::sync::mpsc::SyncSender<Raw>,
 ) {
-    let mut seq = 0u32;
     let mut last_print = 0u64;
     let mut last_at = Instant::now() - Duration::from_secs(1);
     let mut fails = 0;
@@ -175,6 +261,7 @@ fn run(
                 c = g;
                 if t.timed_out() && *c == 0 {
                     *c = 1;
+                    ctl.meter.lock().unwrap().sent_at.clear();
                 }
             }
         }
@@ -208,22 +295,63 @@ fn run(
                 continue;
             }
         };
+        let bgra = shot.bgra;
         let (w, h, px) = fit(&shot, want.max_w, want.max_h);
-        let grabbed = t0.elapsed();
+        let grabbed = t0.elapsed().as_secs_f32() * 1000.0;
         let force = ctl.force.swap(false, Ordering::AcqRel);
         let print = fingerprint(&px, w, h) ^ cur.map(|c| ((c[0] * 4096.0) as u64) << 20 | (c[1] * 4096.0) as u64).unwrap_or(1);
-        if !force && print == last_print {
-            continue;
+        {
+            let mut m = ctl.meter.lock().unwrap();
+            let first = m.st.sent == 0 && m.st.unchanged == 0;
+            m.st.capture_ms = ewma(m.st.capture_ms, grabbed, first);
+            if !force && print == last_print {
+                m.st.unchanged += 1;
+                continue;
+            }
         }
         last_print = print;
-        let jpeg = encode_jpeg(&px, w, h, if w * h > 1_500_000 { 70 } else { 75 }, shot.bgra);
-        log::debug!("截屏 {:?}，编码 {:?}，{}×{} {} KB", grabbed, t0.elapsed() - grabbed, w, h, jpeg.len() / 1024);
         {
             let mut c = ctl.credit.lock().unwrap();
             *c = c.saturating_sub(1);
         }
+        let px = match px {
+            std::borrow::Cow::Owned(v) => v,
+            std::borrow::Cow::Borrowed(_) => shot.px,
+        };
+        if out.send(Raw { w, h, px, bgra, region: want.region, cursor: cur }).is_err() {
+            return;
+        }
+    }
+}
+
+fn encode_loop(ctl: Arc<Ctl>, rx: std::sync::mpsc::Receiver<Raw>, send: Box<dyn Fn(Frame) -> bool + Send>) {
+    let mut seq = 0u32;
+    while let Ok(r) = rx.recv() {
+        if ctl.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let t0 = Instant::now();
+        let jpeg = encode_jpeg(&r.px, r.w, r.h, if r.w * r.h > 1_500_000 { 70 } else { 75 }, r.bgra);
+        {
+            let mut m = ctl.meter.lock().unwrap();
+            let first = m.st.sent == 0;
+            let now = Instant::now();
+            m.st.encode_ms = ewma(m.st.encode_ms, t0.elapsed().as_secs_f32() * 1000.0, first);
+            m.st.kb = ewma(m.st.kb, jpeg.len() as f32 / 1024.0, first);
+            m.st.sent += 1;
+            m.st.size = [r.w, r.h];
+            m.sent_at.push_back(now);
+            while m.sent_at.len() > CREDITS as usize {
+                m.sent_at.pop_front();
+            }
+            m.recent.push_back(now);
+            while m.recent.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2)) {
+                m.recent.pop_front();
+            }
+            m.st.fps = m.recent.len() as f32 / 2.0;
+        }
         seq = seq.wrapping_add(1);
-        if !send(Frame { seq, w, h, region: want.region, cursor: cur, jpeg }) {
+        if !send(Frame { seq, w: r.w, h: r.h, region: r.region, cursor: r.cursor, jpeg }) {
             return;
         }
     }
@@ -548,12 +676,12 @@ mod tests {
                 true
             }),
         );
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(1500));
         // 没确认：最多发出额度那么多帧
         assert_eq!(got.lock().unwrap().len(), CREDITS as usize);
         for _ in 0..3 {
             s.ack();
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(300));
         }
         let n = got.lock().unwrap().len();
         assert!(n > CREDITS as usize, "确认后应继续发：{n}");

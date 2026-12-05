@@ -323,7 +323,7 @@ function build() {
 // —— 连接点和分组外框：只在结构变化时重建 ——
 function buildOverlays() {
   linkEls.forEach(({ el, line }) => (el.remove(), line.remove()));
-  frameEls.forEach(({ el }) => el.remove());
+  frameEls.forEach(({ el, label }) => (el.remove(), label?.remove()));
   linkEls = [];
   frameEls = [];
   const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
@@ -350,12 +350,16 @@ function buildOverlays() {
     g.members.forEach((dev, i) => {
       const el = document.createElement("div");
       el.className = "group-frame";
+      // 组名单独放在屏幕之上，免得被上面那块屏挡住一半
+      let label = null;
       if (i === 0) {
-        el.innerHTML = `<span class="group-name"></span>`;
-        el.querySelector(".group-name").textContent = g.name;
+        label = document.createElement("span");
+        label.className = "group-name";
+        label.textContent = g.name;
+        stage.append(label);
       }
       stage.prepend(el);
-      frameEls.push({ el, dev });
+      frameEls.push({ el, dev, label });
     });
   }
 }
@@ -397,7 +401,7 @@ function place() {
     }
     el.style.transform = `translate3d(${X(x) - 13}px, ${Y(y) - 13}px, 0)`;
   }
-  for (const { el, dev } of frameEls) {
+  for (const { el, dev, label } of frameEls) {
     const rs = rects.filter((r) => r.dev === dev);
     if (!rs.length) continue;
     const pad = 8;
@@ -408,6 +412,7 @@ function place() {
     el.style.transform = `translate3d(${x0}px, ${y0}px, 0)`;
     el.style.width = `${x1 - x0}px`;
     el.style.height = `${y1 - y0}px`;
+    if (label) label.style.transform = `translate3d(${x0 + 12}px, ${y0 - 8}px, 0)`;
   }
   // 参考线：元素池，够用就复用
   while (guideEls.length < guides.length) {

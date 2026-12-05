@@ -257,8 +257,8 @@ function buildViewer() {
   $("v-close").addEventListener("click", close);
   $("v-op").addEventListener("click", () => setMode("operate"));
   $("v-look").addEventListener("click", () => setMode("look"));
-  $("v-in").addEventListener("click", () => zoomAt(1.5));
-  $("v-out").addEventListener("click", () => zoomAt(1 / 1.5));
+  $("v-in").addEventListener("click", () => zoomAt(1.25));
+  $("v-out").addEventListener("click", () => zoomAt(1 / 1.25));
   $("v-fit").addEventListener("click", fit);
   $("v-take").addEventListener("click", () => ctx.control(viewer.dev));
   // 看屏里的鼠标、滚轮、按键都不能漏到下面的地图上（否则地图跟着平移、缩放）
@@ -588,8 +588,8 @@ function onKey(e) {
   if (viewer.mode !== "operate") {
     if (!down) return;
     if (e.key === "Escape") close();
-    else if (e.key === "+" || e.key === "=") zoomAt(1.5);
-    else if (e.key === "-") zoomAt(1 / 1.5);
+    else if (e.key === "+" || e.key === "=") zoomAt(1.25);
+    else if (e.key === "-") zoomAt(1 / 1.25);
     else if (e.key === "0") fit();
     else return;
     e.preventDefault();
