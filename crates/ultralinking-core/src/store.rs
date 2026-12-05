@@ -27,6 +27,9 @@ pub struct PeerRecord {
     pub addrs: Vec<String>,
     #[serde(default)]
     pub paired_at: u64,
+    /// 上次断开（或最后一次确认在线）的时间，毫秒；0 = 不知道
+    #[serde(default)]
+    pub last_seen: u64,
 }
 
 pub fn hex(b: &[u8]) -> String {

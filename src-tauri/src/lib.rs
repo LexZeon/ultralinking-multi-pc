@@ -280,7 +280,8 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
         });
         let _ = handle.emit("engine", n);
     });
-    let cfg = ultralinking_core::Config::new(dir, computer_name(), ultralinking_core::input::native(), notify);
+    let mut cfg = ultralinking_core::Config::new(dir, computer_name(), ultralinking_core::input::native(), notify);
+    cfg.control_home = true;
     tauri::async_runtime::block_on(ultralinking_core::start(cfg))
 }
 

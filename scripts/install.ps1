@@ -9,6 +9,7 @@
 #   ULTRALINKING_REF       分支或标签，默认 main
 #   ULTRALINKING_FROM_SOURCE=1   跳过安装包，强制从源码编译
 #   ULTRALINKING_NO_LAUNCH=1     装完不自动打开
+#   ULTRALINKING_RELEASE   指定某一版安装包（名字或标签里的一段，比如 build.16），测试用
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -35,10 +36,32 @@ function Winget-Install($id, $extra = @()) {
   Refresh-Path
 }
 
+# 从应用商店版的 AI 助手（比如 Claude 桌面版）里运行时，本脚本处在那个应用的「容器」里：
+# 写到 AppData 的东西会被系统悄悄挪进那个应用的私有目录，装好的程序在外面就找不到了。
+# 所以安装程序和启动程序都交给 WMI 去开：它开的进程在容器外，装到真正的位置。
+function Start-Outside($cmd) {
+  try {
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } -ErrorAction Stop
+    if ($r.ReturnValue -eq 0) { return [int]$r.ProcessId }
+  } catch {}
+  return $null
+}
+
+function Wait-Pid($procId) {
+  while (Get-Process -Id $procId -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 300 }
+}
+
 function Run-Installer($exe) {
   Say "运行安装程序（当前用户，静默）…"
+  Say '装完 Windows 会请求一次管理员确认，用来让你的其他电脑能连进来（防火墙放行）。请点「是」。'
   Get-Process -Name 'ultralinking', $AppName -ErrorAction SilentlyContinue | Stop-Process -Force
-  Start-Process -FilePath $exe -ArgumentList '/S' -Wait
+  # 以前在 AI 助手的容器里装过的话，那份副本会挡住真正的安装（命令行会先找到它），清掉
+  @('Local\UltraLinking Multi PC', 'Roaming\dev.ultralinking.multipc', 'Local\dev.ultralinking.multipc') |
+    ForEach-Object { Get-ChildItem (Join-Path $env:LOCALAPPDATA "Packages\*\LocalCache\$_") -Directory -ErrorAction SilentlyContinue } |
+    ForEach-Object { Say "清理容器里的旧副本：$($_.FullName)"; Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+  $procId = Start-Outside "`"$exe`" /S"
+  if ($procId) { Wait-Pid $procId } else { Start-Process -FilePath $exe -ArgumentList '/S' -Wait }
+
 }
 
 # GitHub Desktop 自带 git，但不放进 PATH：先用它，免得再装一份
@@ -56,11 +79,15 @@ function Get-GitHubToken {
     $t = [Environment]::GetEnvironmentVariable($v); if ($t) { return $t }
   }
   if (-not (Find-Git)) { return $null }
+  $in = [IO.Path]::GetTempFileName(); $out = [IO.Path]::GetTempFileName()
   try {
-    $out = "protocol=https`nhost=github.com`n`n" | git -c credential.interactive=never credential fill 2>$null
-    $line = $out | Where-Object { $_ -like 'password=*' } | Select-Object -First 1
+    [IO.File]::WriteAllText($in, "protocol=https`nhost=github.com`n`n")
+    $git = (Get-Command git).Source
+    $p = Start-Process -FilePath $git -ArgumentList '-c', 'credential.interactive=never', 'credential', 'fill' `
+         -RedirectStandardInput $in -RedirectStandardOutput $out -NoNewWindow -Wait -PassThru
+    $line = Get-Content $out | Where-Object { $_ -like 'password=*' } | Select-Object -First 1
     if ($line) { return $line.Substring(9) }
-  } catch {}
+  } catch {} finally { Remove-Item $in, $out -ErrorAction SilentlyContinue }
   return $null
 }
 
@@ -80,7 +107,12 @@ function Try-Release {
       $tok = Get-GitHubToken
       if ($tok) {
         $h['Authorization'] = "Bearer $tok"
-        $rels = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=20" -Headers $h
+        # 草稿在列表里不按时间排，自己按创建时间排，取最新的
+        # PowerShell 5.1 会把整个数组当成一个对象送进管道，先展开
+        $rels = @(Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $h) |
+                ForEach-Object { $_ } | Sort-Object { [datetime]$_.created_at } -Descending
+        # 测试时可以指定某一版：ULTRALINKING_RELEASE=build.16（名字或标签里含这段即可）
+        if ($env:ULTRALINKING_RELEASE) { $rels = @($rels | Where-Object { $_.name -like "*$($env:ULTRALINKING_RELEASE)*" -or $_.tag_name -like "*$($env:ULTRALINKING_RELEASE)*" }) }
         foreach ($r in $rels) {
           $asset = $r.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
           if ($asset) { Say "使用 $($r.name)"; break }
@@ -88,23 +120,36 @@ function Try-Release {
       }
     }
     if (-not $asset) { Say '还没有可用的安装包，改为从源码编译。'; return $false }
-    $tmp = Join-Path $env:TEMP $asset.name
+    # 下到「下载」文件夹（不在 AppData 里，容器外的安装程序才看得到），装完删掉
+    $dl = Join-Path $env:USERPROFILE 'Downloads'
+    if (-not (Test-Path $dl)) { $dl = $env:USERPROFILE }
+    $tmp = Join-Path $dl $asset.name
     Say "下载 $($asset.name)（$([math]::Round($asset.size / 1MB, 1)) MB）"
-    $dh = $h.Clone(); $dh['Accept'] = 'application/octet-stream'
-    # GitHub 把下载转到存储服务器；PowerShell 5.1 跳转时会带上凭据导致被拒，所以先拿到跳转地址再不带凭据下载
-    $loc = $null
     try {
-      $r = Invoke-WebRequest $asset.url -Headers $dh -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
-      if ($r.StatusCode -ge 300) { $loc = $r.Headers.Location }
+      $url = $asset.browser_download_url
+      if ($h.ContainsKey('Authorization')) {
+        # 私有仓库：带凭据请求一次，拿到存储服务器的临时地址，再不带凭据下载
+        $req = [Net.HttpWebRequest]::Create($asset.url)
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'ultralinking-installer'
+        $req.Accept = 'application/octet-stream'
+        $req.Headers['Authorization'] = $h['Authorization']
+        $resp = $req.GetResponse()
+        $url = $resp.Headers['Location']; $resp.Close()
+        if (-not $url) { throw '没拿到下载地址' }
+      }
+      Invoke-WebRequest $url -OutFile $tmp -UseBasicParsing
     } catch {
-      $resp = $_.Exception.Response
-      if ($resp -and [int]$resp.StatusCode -ge 300 -and [int]$resp.StatusCode -lt 400) { $loc = $resp.Headers['Location'] } else { throw }
+      # 找到了安装包却下不下来：不要悄悄改成编译（那要装一堆开发工具），直接说清楚
+      Fail "安装包下载失败：$($_.Exception.Message)。检查网络后重试；确实想从源码编译再设 ULTRALINKING_FROM_SOURCE=1。"
     }
-    if ($loc) { Invoke-WebRequest $loc -OutFile $tmp -UseBasicParsing }
-    else { Invoke-WebRequest $asset.url -Headers $dh -OutFile $tmp -UseBasicParsing }
-    Run-Installer $tmp
+    try { Run-Installer $tmp } catch { Fail "安装程序运行失败：$($_.Exception.Message)" }
+    Remove-Item $tmp -ErrorAction SilentlyContinue
     return $true
-  } catch { Say "没取到安装包（$($_.Exception.Message)），改为从源码编译。"; return $false }
+  } catch {
+    # 意外错误（不是「没有安装包」）：直接说清楚，不要悄悄去装开发工具编译
+    Fail "查找安装包时出错：$($_.Exception.Message)。重试一次；确实想从源码编译再设 ULTRALINKING_FROM_SOURCE=1。"
+  }
 }
 
 function Ensure-Toolchain {
@@ -173,7 +218,7 @@ $exe = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
 if ($env:ULTRALINKING_NO_LAUNCH -ne '1' -and $exe) {
-  Start-Process $exe
+  if (-not (Start-Outside "`"$exe`"")) { Start-Process $exe }
   Say '已启动。看任务栏右下角的托盘图标（可能在 ^ 里）：单击打开排列面板，右键开关协同模式。'
 } else {
   Say '已安装。在开始菜单里搜索 UltraLinking Multi PC 打开。'
