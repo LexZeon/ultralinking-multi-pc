@@ -14,6 +14,8 @@
 //!   ultralinking pair preset <code> [分钟] 本机先放好一次性配对码，下一次有电脑来配对时用它
 //!   ultralinking collab on|off           开关协同模式
 //!   ultralinking take <id>               键鼠直接交给某台电脑（地图总览里的「操控」）
+//!   ultralinking perms                   每台电脑缺哪些系统权限（辅助功能、屏幕录制、防火墙）
+//!   ultralinking perm request <id> <kind> 让那台电脑弹出这一项的授权（那台前的人点允许）
 //!   ultralinking release                 键鼠回到本机（和 Ctrl+Alt+Esc 一样）
 //!   ultralinking forget <id>             忘掉一台电脑
 //!   ultralinking test push <side>        测试：假装光标从本机某条边推出去
@@ -201,6 +203,8 @@ pub fn main(args: &[String]) -> i32 {
             if crate::firewall::apply() { 0 } else { 1 }
         }
         ["status"] => live("status", serde_json::json!({})),
+        ["perms"] => live("perms", serde_json::json!({})),
+        ["perm", "request", id, kind] => live("permRequest", serde_json::json!({ "id": id, "kind": kind })),
         ["found"] => live("found", serde_json::json!({})),
         ["stats"] => live("stats", serde_json::json!({})),
         ["pair", "preset", code, rest @ ..] => {

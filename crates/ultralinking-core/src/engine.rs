@@ -9,7 +9,8 @@ use crate::geometry::{DeviceInfo, Display, World};
 use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
 use crate::net::{self, Link};
-use crate::proto::{Msg, VERSION, VERSION_WATCH};
+use crate::perms::{self, PermState};
+use crate::proto::{Msg, VERSION, VERSION_PERMS, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -44,13 +45,15 @@ pub struct Config {
     pub control: bool,
     /// 截屏（看屏功能）
     pub screen: Arc<dyn Screen>,
+    /// 应用层补充的权限（Windows 防火墙等）
+    pub extra_perms: Arc<dyn perms::Extra>,
     /// 控制接口的地址再写一份到用户目录 ~/.ultralinking/（正式程序打开；见 control::home_file）
     pub control_home: bool,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native() }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra) }
     }
 }
 
@@ -83,6 +86,10 @@ pub enum Notice {
     ScreenPermissionNeeded { by: String },
     /// 在总览画面上直接操作那台电脑结束了（对方没开协同、断线、急停）
     ViewEnded { dev: String, reason: String },
+    /// 某台电脑（含本机）的权限状态变了
+    Perms { dev: String },
+    /// 别的电脑请本机弹出某项授权：系统授权框/设置页已经打开，界面要说明是谁请求的、要做什么
+    PermRequested { by: String, kind: String },
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -122,6 +129,8 @@ pub struct DeviceView {
     pub addr: Option<String>,
     /// 离线电脑上次在线的时间（毫秒时间戳），界面显示「上次在线 X 分钟前」；在线或不知道时为 None
     pub last_seen: Option<u64>,
+    /// 这台电脑的系统权限（本机实时；别的电脑是它最后一次同步过来的，离线或旧版本为空）
+    pub perms: Vec<PermState>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -163,6 +172,8 @@ enum Cmd {
     Forget(String),
     TakeControl(String),
     RequestPermissions,
+    RequestPerm { dev: String, kind: String },
+    RefreshPerms,
     Release,
     TestPush(crate::geometry::Side),
     TestMove(f64, f64),
@@ -226,6 +237,14 @@ impl Handle {
     /// 请求系统权限（Mac：辅助功能，会弹系统授权框）。第一次打开软件时调用
     pub fn request_permissions(&self) {
         self.cmd(Cmd::RequestPermissions)
+    }
+    /// 界面打开时调用：马上重新查一次本机权限（协同关着时平时不轮询）
+    pub fn refresh_perms(&self) {
+        self.cmd(Cmd::RefreshPerms)
+    }
+    /// 请某台电脑（可以是本机）弹出某项权限的系统授权框 / 打开设置页。kind 见 [`perms`]
+    pub fn request_perm(&self, dev: &str, kind: &str) {
+        self.cmd(Cmd::RequestPerm { dev: dev.into(), kind: kind.into() })
     }
     /// 手动告诉引擎某台电脑的地址（发现服务被网络拦住时，或测试）
     pub fn add_peer_address(&self, id: &str, name: &str, os: &str, addr: SocketAddr) {
@@ -407,6 +426,10 @@ struct Engine {
     watched_names: Vec<String>,
     /// 每次运行只替用户弹一次屏幕录制授权框
     screen_asked: bool,
+    my_perms: Vec<PermState>,
+    peer_perms: HashMap<String, Vec<PermState>>,
+    /// 别的电脑请求弹授权框：每项 10 秒内只弹一次，免得被连续弹框
+    perm_asked: HashMap<String, Instant>,
 }
 
 fn text_hash(s: &str) -> u64 {
@@ -527,6 +550,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         view_ctl: None,
         watched_names: Vec::new(),
         screen_asked: false,
+        my_perms: Vec::new(),
+        peer_perms: HashMap::new(),
+        perm_asked: HashMap::new(),
         cfg,
     };
     if e.cfg.beacon_port != 0 || e.cfg.mdns {
@@ -543,6 +569,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         });
     }
     e.ensure_input(false);
+    e.my_perms = e.compute_perms();
     e.publish();
     tokio::spawn(e.run(ev_rx));
     let h = Handle { tx: ev_tx, shared, platform, screen: scr };
@@ -639,6 +666,76 @@ impl Engine {
         self.trusted.get(id).map(|p| p.name.clone()).or_else(|| self.found.get(id).map(|f| f.beacon.name.clone())).unwrap_or_else(|| id.into())
     }
 
+    // —— 权限 ——
+    fn compute_perms(&self) -> Vec<PermState> {
+        let mut v = Vec::new();
+        if self.me.os == "macos" {
+            v.push(PermState::new("accessibility", self.cfg.platform.trusted(false), true));
+            v.push(PermState::new("screenRecording", self.cfg.screen.permitted(false), false));
+        }
+        v.extend(self.cfg.extra_perms.list());
+        v
+    }
+
+    /// 权限变了：告诉界面和所有连着的电脑
+    fn refresh_perms(&mut self) {
+        // 协同关着时不轮询权限，界面要看时（打开面板）才查，顺便更新状态里的 permission
+        if !self.input_ok {
+            self.permission = self.cfg.platform.trusted(false);
+        }
+        let now = self.compute_perms();
+        if now == self.my_perms {
+            return;
+        }
+        self.my_perms = now;
+        for &cid in self.sessions.values() {
+            if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= VERSION_PERMS) {
+                let _ = c.tx.send(Msg::Perms(self.my_perms.clone()));
+            }
+        }
+        self.notify(Notice::Perms { dev: self.me.id.clone() });
+    }
+
+    /// 在本机弹出某项授权。by = 请求的电脑（None = 本机界面点的）
+    fn request_local(&mut self, kind: &str, by: Option<String>) {
+        if by.is_some() {
+            if self.perm_asked.get(kind).is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+                return;
+            }
+            self.perm_asked.insert(kind.to_string(), Instant::now());
+        }
+        match kind {
+            "accessibility" => {
+                // 没给过：弹系统授权框（会先清掉失效的旧条目）；同时打开设置页，弹框被关过也能直接开
+                self.ensure_input(true);
+                if !self.permission {
+                    perms::open_settings(kind);
+                }
+                self.refresh_zones();
+                self.notify(Notice::Permission { ok: self.permission });
+            }
+            "screenRecording" => {
+                if !self.cfg.screen.permitted(true) {
+                    perms::open_settings(kind);
+                }
+            }
+            _ => {
+                // 应用层的（比如 Windows 防火墙要弹管理员确认，会等用户点），放到别的线程
+                let extra = self.cfg.extra_perms.clone();
+                let k = kind.to_string();
+                let tx = self.ev_tx.clone();
+                std::thread::spawn(move || {
+                    extra.request(&k);
+                    let _ = tx.send(Ev::Cmd(Cmd::RefreshPerms));
+                });
+            }
+        }
+        if let Some(p) = by {
+            self.notify(Notice::PermRequested { by: self.name_of(&p), kind: kind.into() });
+        }
+        self.refresh_perms();
+    }
+
     // —— 快照给界面 ——
     fn publish(&self) {
         let mut devices = vec![DeviceView {
@@ -651,6 +748,7 @@ impl Engine {
             rtt_ms: None,
             addr: None,
             last_seen: None,
+            perms: self.my_perms.clone(),
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
         peers.sort_by_key(|p| p.paired_at);
@@ -666,6 +764,7 @@ impl Engine {
                 rtt_ms: c.and_then(|c| c.rtt),
                 addr: c.map(|c| c.addr.ip().to_string()),
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
+                perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
             });
         }
         let mut found: Vec<FoundView> = self
@@ -726,10 +825,11 @@ impl Engine {
     }
 
     /// 检查权限，有权限就装钩子（协同模式关着时钩子不吞任何事件）。prompt=true 时弹系统授权框
+    /// 检查权限；协同模式开着才装钩子（关着时完全不挂钩子，不耗性能）。prompt=true 时弹系统授权框
     fn ensure_input(&mut self, prompt: bool) {
         let p = self.cfg.platform.clone();
         self.permission = p.trusted(prompt);
-        if !self.input_ok && self.permission {
+        if !self.input_ok && self.permission && self.collab {
             match p.start(self.hub.clone()) {
                 Ok(()) => self.input_ok = true,
                 Err(e) => log::warn!("键鼠钩子装不上：{e}"),
@@ -811,6 +911,7 @@ impl Engine {
             c.task.abort();
             if self.sessions.get(&c.peer) == Some(&conn) {
                 self.sessions.remove(&c.peer);
+                self.peer_perms.remove(&c.peer);
                 if let Some(p) = self.trusted.get_mut(&c.peer) {
                     p.last_seen = now_ms();
                     self.save_peers();
@@ -914,6 +1015,10 @@ impl Engine {
             self.dial(id, addrs);
         }
         // 显示器变化（插拔、改分辨率、改缩放）
+        // 协同开着每 2 秒看一次权限；关着时 30 秒一次（界面打开时会主动刷新）
+        if (self.collab && n % 8 == 4) || n % 120 == 4 {
+            self.refresh_perms();
+        }
         if n % 8 == 0 {
             let d = self.cfg.platform.displays();
             if d != self.me.displays && !d.is_empty() {
@@ -934,18 +1039,18 @@ impl Engine {
                 self.notify(Notice::Found);
             }
             // Mac：用户在系统设置里关掉了辅助功能。钩子还在但已经收不到事件，界面要提示，键鼠先收回本机
-            if self.input_ok && self.permission && !self.cfg.platform.trusted(false) {
+            if self.collab && self.input_ok && self.permission && !self.cfg.platform.trusted(false) {
                 self.permission = false;
                 self.release_local(None);
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: false });
-            } else if self.input_ok && !self.permission && self.cfg.platform.trusted(false) {
+            } else if self.collab && self.input_ok && !self.permission && self.cfg.platform.trusted(false) {
                 self.permission = true;
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: true });
             }
-            // Mac：用户可能刚在系统设置里给了权限
-            if !self.input_ok {
+            // Mac：用户可能刚在系统设置里给了权限（协同关着时不轮询）
+            if !self.input_ok && self.collab {
                 self.ensure_input(false);
                 if self.input_ok {
                     self.refresh_zones();
@@ -1034,6 +1139,15 @@ impl Engine {
                 self.ensure_input(true);
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: self.permission });
+                self.refresh_perms();
+            }
+            Cmd::RefreshPerms => self.refresh_perms(),
+            Cmd::RequestPerm { dev, kind } => {
+                if dev == self.me.id {
+                    self.request_local(&kind, None);
+                } else if self.sessions.get(&dev).and_then(|c| self.conns.get(c)).is_some_and(|c| c.version >= VERSION_PERMS) {
+                    self.send(&dev, Msg::PermRequest { kind });
+                }
             }
             Cmd::Release => {
                 self.release_local(None);
@@ -1088,9 +1202,16 @@ impl Engine {
         self.save_settings();
         if on {
             self.ensure_input(true);
+            if self.input_ok {
+                self.cfg.platform.set_active(true);
+            }
             self.notify(Notice::Permission { ok: self.permission });
         } else {
             self.release_local(None);
+            // 停用钩子：系统不再把每个键鼠事件送进本程序
+            if self.input_ok {
+                self.cfg.platform.set_active(false);
+            }
             self.end_view("collabOff");
             self.streams.retain(|(v, _), _| v.is_empty());
             self.refresh_watched();
@@ -1179,6 +1300,9 @@ impl Engine {
                 let _ = conn.tx.send(Msg::Watch { display: display.clone(), want: want.clone() });
             }
         }
+        if conn.version >= VERSION_PERMS {
+            let _ = conn.tx.send(Msg::Perms(self.my_perms.clone()));
+        }
         self.conns.insert(up.conn, conn);
         self.sessions.insert(peer.clone(), up.conn);
         self.next_try.remove(&peer);
@@ -1239,6 +1363,13 @@ impl Engine {
                     self.notify(Notice::Devices);
                 }
             }
+            Msg::Perms(v) => {
+                if self.peer_perms.get(&peer) != Some(&v) {
+                    self.peer_perms.insert(peer.clone(), v);
+                    self.notify(Notice::Perms { dev: peer });
+                }
+            }
+            Msg::PermRequest { kind } => self.request_local(&kind, Some(peer)),
             Msg::Clipboard { text } => {
                 self.clip_known.insert(peer, text_hash(&text));
                 if let Some(c) = &self.clip {

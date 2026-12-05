@@ -25,6 +25,10 @@ async fn node(name: &str, dir: std::path::PathBuf, displays: Vec<Display>) -> No
 }
 
 async fn node_os(name: &str, dir: std::path::PathBuf, displays: Vec<Display>, os: &'static str) -> Node {
+    node_extra(name, dir, displays, os, Arc::new(ultralinking_core::perms::NoExtra)).await
+}
+
+async fn node_extra(name: &str, dir: std::path::PathBuf, displays: Vec<Display>, os: &'static str, extra: Arc<dyn ultralinking_core::perms::Extra>) -> Node {
     let v = Arc::new(Virtual::with_os(displays, os));
     let notes = Arc::new(Mutex::new(Vec::new()));
     let n2 = notes.clone();
@@ -33,6 +37,7 @@ async fn node_os(name: &str, dir: std::path::PathBuf, displays: Vec<Display>, os
     cfg.beacon_port = 0;
     cfg.mdns = false;
     cfg.clipboard = false;
+    cfg.extra_perms = extra;
     let h = ultralinking_core::start(cfg).await.unwrap();
     Node { h, v, notes, dir }
 }
@@ -565,5 +570,74 @@ async fn permission_revoked_while_running_and_last_seen() {
     a.h.release();
     b.h.shutdown();
     until("B 离线且有上次在线时间", || a.h.devices().iter().any(|d| d.id == bid && !d.online && d.last_seen.is_some())).await;
+    a.h.shutdown();
+}
+
+
+/// 假的防火墙：缺，被请求后变成放行
+struct FakeFw(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicU32);
+impl ultralinking_core::perms::Extra for FakeFw {
+    fn list(&self) -> Vec<ultralinking_core::perms::PermState> {
+        vec![ultralinking_core::perms::PermState::new("firewall", self.0.load(std::sync::atomic::Ordering::Relaxed), true)]
+    }
+    fn request(&self, _kind: &str) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 权限状态同步给配对的电脑；在一台上点「请求」，缺权限的那台弹授权（并告诉它的界面是谁请求的）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permissions_sync_and_remote_request() {
+    use std::sync::atomic::Ordering;
+    let a = node_os("Mac", tmpdir("ma"), vec![disp("1", 1440, 900, 0, 0, 1.0)], "macos").await;
+    let fw = Arc::new(FakeFw(false.into(), 0.into()));
+    let b = node_extra("Win", tmpdir("mb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)], "windows", fw.clone()).await;
+    a.v.trusted.store(false, Ordering::Relaxed);
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    let perm = |n: &Node, dev: &str, kind: &str| -> Option<String> {
+        n.h.devices().into_iter().find(|d| d.id == dev)?.perms.into_iter().find(|p| p.kind == kind).map(|p| p.state)
+    };
+    until("B 看到 Mac 缺辅助功能", || perm(&b, &aid, "accessibility").as_deref() == Some("missing")).await;
+    until("A 看到 Win 缺防火墙", || perm(&a, &bid, "firewall").as_deref() == Some("missing")).await;
+    assert_eq!(perm(&b, &aid, "screenRecording").as_deref(), Some("ok"));
+    // 在 Win 上点「在那台电脑上请求」
+    b.h.request_perm(&aid, "accessibility");
+    until("Mac 界面收到是谁请求的", || {
+        a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PermRequested { by, kind } if by == "Win" && kind == "accessibility"))
+    })
+    .await;
+    // Mac 前的人打开了开关
+    a.v.trusted.store(true, Ordering::Relaxed);
+    until("Win 上显示已允许", || perm(&b, &aid, "accessibility").as_deref() == Some("ok")).await;
+    // 反过来：在 Mac 上请 Win 放行防火墙
+    a.h.request_perm(&bid, "firewall");
+    until("Win 弹了一次", || fw.1.load(Ordering::Relaxed) == 1).await;
+    until("Mac 上显示放行", || perm(&a, &bid, "firewall").as_deref() == Some("ok")).await;
+    // 10 秒内重复请求不再弹
+    a.h.request_perm(&bid, "firewall");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fw.1.load(Ordering::Relaxed), 1);
+    // 本机自己点
+    b.h.request_perm(&bid, "firewall");
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+/// 协同模式关着：不挂键鼠钩子；打开才挂，再关掉就停用
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hooks_only_while_collab_on() {
+    use std::sync::atomic::Ordering;
+    let a = node("A", tmpdir("ha"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!a.h.status().collab);
+    assert!(!a.v.hooks_active.load(Ordering::Relaxed), "协同关着不应挂钩子");
+    a.h.set_collab(true);
+    until("打开协同后挂上钩子", || a.v.hooks_active.load(Ordering::Relaxed) && a.h.status().input).await;
+    a.h.set_collab(false);
+    until("关掉后停用", || !a.v.hooks_active.load(Ordering::Relaxed)).await;
+    a.h.set_collab(true);
+    until("再打开又启用", || a.v.hooks_active.load(Ordering::Relaxed)).await;
     a.h.shutdown();
 }

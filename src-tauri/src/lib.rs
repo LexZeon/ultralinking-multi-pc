@@ -5,7 +5,7 @@ pub mod cli;
 pub mod firewall;
 mod i18n;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -33,7 +33,28 @@ struct AppState {
     items: Mutex<Option<TrayItems>>,
     engine: Mutex<Option<Handle>>,
     /// Windows 防火墙状态（后台查一次，查的时候要起 PowerShell，约 1 秒）
-    firewall: Mutex<Option<firewall::State>>,
+    firewall: Arc<Mutex<Option<firewall::State>>>,
+}
+
+/// 把 Windows 防火墙接进核心库的权限列表：别的电脑也能看到这台没放行，并请这台弹管理员确认
+struct FirewallPerm(Arc<Mutex<Option<firewall::State>>>);
+
+impl ultralinking_core::perms::Extra for FirewallPerm {
+    fn list(&self) -> Vec<ultralinking_core::perms::PermState> {
+        let state = match *self.0.lock().unwrap() {
+            Some(firewall::State::Ok) => "ok",
+            Some(firewall::State::Missing) => "missing",
+            Some(firewall::State::Blocked) => "blocked",
+            _ => return Vec::new(),
+        };
+        vec![ultralinking_core::perms::PermState { kind: "firewall".into(), state: state.into(), required: true }]
+    }
+    fn request(&self, kind: &str) {
+        if kind == "firewall" {
+            firewall::setup();
+            *self.0.lock().unwrap() = Some(firewall::state());
+        }
+    }
 }
 
 fn engine(app: &AppHandle) -> Option<Handle> {
@@ -140,7 +161,26 @@ fn needs_onboarding(app: AppHandle) -> bool {
 async fn firewall_status(app: AppHandle) -> firewall::State {
     let s = tauri::async_runtime::spawn_blocking(firewall::state).await.unwrap_or(firewall::State::Missing);
     *app.state::<AppState>().firewall.lock().unwrap() = Some(s);
+    if let Some(e) = engine(&app) {
+        e.refresh_perms();
+    }
     s
+}
+
+/// 请某台电脑（可以是本机）弹出某项权限的授权：accessibility / screenRecording / firewall
+#[tauri::command]
+fn request_perm(app: AppHandle, dev: String, kind: String) {
+    if let Some(e) = engine(&app) {
+        e.request_perm(&dev, &kind);
+    }
+}
+
+/// 面板打开时：马上重新查一次本机权限（协同关着时平时不轮询）
+#[tauri::command]
+fn refresh_perms(app: AppHandle) {
+    if let Some(e) = engine(&app) {
+        e.refresh_perms();
+    }
 }
 
 /// Windows：请求一次管理员确认，放行本程序（同时清掉以前点「取消」留下的阻止规则）
@@ -277,12 +317,15 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
+            // 别的电脑请本机弹授权：把面板叫出来，说明是谁请求的、要打开什么
+            Notice::PermRequested { .. } => show_panel(&h),
             _ => {}
         });
         let _ = handle.emit("engine", n);
     });
     let mut cfg = ultralinking_core::Config::new(dir, computer_name(), ultralinking_core::input::native(), notify);
     cfg.control_home = true;
+    cfg.extra_perms = Arc::new(FirewallPerm(app.state::<AppState>().firewall.clone()));
     tauri::async_runtime::block_on(ultralinking_core::start(cfg))
 }
 
@@ -356,7 +399,7 @@ pub fn run() {
             lang: Mutex::new(i18n::system_lang()),
             items: Mutex::new(None),
             engine: Mutex::new(None),
-            firewall: Mutex::new(None),
+            firewall: Arc::new(Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
             list_devices,
@@ -385,7 +428,9 @@ pub fn run() {
             screen_permission,
             open_screen_settings,
             firewall_status,
-            fix_firewall
+            fix_firewall,
+            request_perm,
+            refresh_perms
         ])
         .setup(|app| {
             // Mac 上做成纯菜单栏应用，不占 Dock
@@ -473,6 +518,9 @@ pub fn run() {
                 std::thread::spawn(move || {
                     let s = firewall::state();
                     *h.state::<AppState>().firewall.lock().unwrap() = Some(s);
+                    if let Some(e) = engine(&h) {
+                        e.refresh_perms();
+                    }
                     if s != firewall::State::Ok {
                         let h2 = h.clone();
                         let _ = h.run_on_main_thread(move || show_panel(&h2));

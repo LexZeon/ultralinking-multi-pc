@@ -42,6 +42,7 @@ async function init() {
   setCollab(await api.getCollabMode(), false);
   api.onCollabModeChanged((on) => setCollab(on, false));
   api.onPanelShown(reloadIfClean);
+  api.onPanelShown(() => api.refreshPerms());
   window.addEventListener("focus", reloadIfClean);
   maybeTrayHint();
   setupPairing();
@@ -752,6 +753,37 @@ function deviceRow(d) {
   return li;
 }
 
+// 缺权限：设备下面一行，列出缺的项，一键请求。别的电脑缺的，请求会发到那台，由它弹系统授权框
+const PERM_LABEL = { accessibility: "permAx", screenRecording: "permScreen", firewall: "permFw" };
+function permRow(d) {
+  // 可选的（屏幕录制）只在总览里提示：那是看实时画面才用的
+  const need = (d.perms ?? []).filter((p) => p.state !== "ok" && (p.required || mode === "overview"));
+  if (!need.length || !d.online) return null;
+  const li = document.createElement("li");
+  li.className = "perm-need";
+  for (const p of need) {
+    const what = t(PERM_LABEL[p.kind] ?? p.kind);
+    const row = document.createElement("span");
+    row.className = "perm-item";
+    const label = document.createElement("span");
+    label.textContent = `${t(p.state === "blocked" ? "permBlockedOn" : "permMissingOn", { what })}`;
+    const b = document.createElement("button");
+    b.className = "btn small prominent";
+    b.textContent = d.local ? t("permAllow") : t("permAskRemote");
+    b.title = d.local ? what : t("permAskRemoteTip", { name: d.name, what });
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      b.disabled = true;
+      await api.requestPerm(d.id, p.kind);
+      if (!d.local) showToast(t("permAsked", { name: d.name, what }), 4000);
+      setTimeout(() => (b.disabled = false), 3000);
+    });
+    row.append(label, b);
+    li.append(row);
+  }
+  return li;
+}
+
 function renderSide() {
   const list = $("device-list");
   list.replaceChildren();
@@ -770,10 +802,19 @@ function renderSide() {
     list.appendChild(head);
     for (const m of g.members) {
       const d = devices[devIndex(m)];
-      if (d) list.appendChild(deviceRow(d)).classList.add("in-group");
+      if (d) {
+        list.appendChild(deviceRow(d)).classList.add("in-group");
+        const pr = permRow(d);
+        if (pr) list.appendChild(pr).classList.add("in-group");
+      }
     }
   }
-  for (const d of devices) if (!groups.some((g) => g.members.includes(d.id))) list.appendChild(deviceRow(d));
+  for (const d of devices) {
+    if (groups.some((g) => g.members.includes(d.id))) continue;
+    list.appendChild(deviceRow(d));
+    const pr = permRow(d);
+    if (pr) list.appendChild(pr);
+  }
 
   const sized = rects.filter((r) => selected.has(r.dev) && r.w !== baseSize(devices[devIndex(r.dev)].displays[r.di]).w);
   $("size-btn").hidden = !sized.length;
@@ -1008,7 +1049,13 @@ async function onEngine(n) {
   switch (n.type) {
     case "devices":
     case "layout":
+    case "perms":
       return refreshDevices();
+    case "permRequested": {
+      const what = t(PERM_LABEL[n.kind] ?? n.kind);
+      showToast(t("permRequestedBy", { name: n.by, what }), 8000);
+      return refreshPermission();
+    }
     case "found":
       if (!$("add-sheet").hidden && !$("add-pick").hidden) renderFound();
       return;

@@ -210,6 +210,9 @@ body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
 .small-btn { width: 22px; height: 22px; border-radius: 7px; }
 .small-btn svg { width: 12px; height: 12px; }
 .devices li.in-group { padding-left: 22px; }
+.devices li.perm-need { height: auto; flex-direction: column; align-items: stretch; gap: 4px; padding: 2px 8px 6px 31px; }
+.devices li.perm-need:hover { background: none; }
+.perm-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--orange); }
 .group-btn { margin: 8px 8px 0; width: calc(100% - 16px); background: var(--fill); color: var(--label); }
 .group-btn[hidden] { display: none; }
 .hint { font-size: 11px; color: var(--label-3); margin: 8px 8px 0; line-height: 1.5; }

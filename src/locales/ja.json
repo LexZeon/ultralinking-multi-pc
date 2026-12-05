@@ -137,5 +137,12 @@
   "permInput": "キーボードとマウス",
   "permInputWinWhy": "Windows では追加の許可は不要です。",
   "permNotNeeded": "不要",
-  "liveErrOld": "「{name}」は旧バージョンです。更新すると画面を表示できます"
+  "liveErrOld": "「{name}」は旧バージョンです。更新すると画面を表示できます",
+  "permScreen": "画面収録",
+  "permMissingOn": "{what}が未許可",
+  "permBlockedOn": "{what}がブロック中",
+  "permAskRemote": "相手側で許可を求める",
+  "permAskRemoteTip": "{name} に「{what}」の許可画面を表示します。そのコンピュータの前で許可してください",
+  "permAsked": "{name} に「{what}」の許可画面を表示しました。そのコンピュータで許可してください",
+  "permRequestedBy": "{name} がこのコンピュータで「{what}」をオンにするよう求めています。システムの画面で許可してください"
 }

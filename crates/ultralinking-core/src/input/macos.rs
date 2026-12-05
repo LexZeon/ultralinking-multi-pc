@@ -185,6 +185,8 @@ const FLAG_FN: u64 = 0x0080_0000;
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// 协同模式关着时整个事件监听停用（系统不再把事件送进来）
+static ACTIVE: AtomicBool = AtomicBool::new(true);
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 
 /// 左右修饰键各自的设备位（NX_DEVICE*KEYMASK），用来判断 FlagsChanged 是按下还是松开
@@ -206,7 +208,7 @@ extern "C" fn tap_cb(_proxy: CGEventTapProxy, ty: u32, ev: CGEventRef, _user: *m
     unsafe {
         if ty == TAP_DISABLED_TIMEOUT || ty == TAP_DISABLED_USER {
             let t = TAP.load(Ordering::Acquire);
-            if !t.is_null() {
+            if !t.is_null() && ACTIVE.load(Ordering::Acquire) {
                 CGEventTapEnable(t, true);
             }
             return ev;
@@ -424,12 +426,20 @@ impl Platform for Mac {
                 TAP.store(tap, Ordering::Release);
                 let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
                 CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
-                CGEventTapEnable(tap, true);
+                CGEventTapEnable(tap, ACTIVE.load(Ordering::Acquire));
                 let _ = tx.send(Ok(()));
                 CFRunLoopRun();
             })
             .map_err(|e| e.to_string())?;
         rx.recv().map_err(|e| e.to_string())?
+    }
+
+    fn set_active(&self, on: bool) {
+        ACTIVE.store(on, Ordering::Release);
+        let t = TAP.load(Ordering::Acquire);
+        if !t.is_null() {
+            unsafe { CGEventTapEnable(t, on) };
+        }
     }
 
     fn grab(&self, _x: i32, _y: i32) {

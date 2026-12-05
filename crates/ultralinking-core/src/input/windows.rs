@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, EnumDisplayMonitors, GetDeviceCaps, GetMonitorInfoW, HDC, HMONITOR, HORZSIZE, MONITORINFO, MONITORINFOEXW, VERTSIZE};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_PAUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CopyIcon, CreateCursor, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
+    CallNextHookEx, CopyIcon, PostThreadMessageW, UnhookWindowsHookEx, WM_APP, CreateCursor, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
     TranslateMessage, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_SETCURSORS, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
@@ -30,6 +30,10 @@ static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 /// 交出控制时光标停的位置（x 在高 32 位，y 在低 32 位）
 static PARK: AtomicI64 = AtomicI64::new(0);
 static CURSOR_TX: OnceLock<Mutex<mpsc::Sender<bool>>> = OnceLock::new();
+/// 钩子线程的 id：协同开关时发消息让它装上 / 摘掉钩子（钩子只能由装它的线程摘）
+static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const WM_HOOKS_OFF: u32 = WM_APP + 1;
+const WM_HOOKS_ON: u32 = WM_APP + 2;
 
 fn pack(x: i32, y: i32) -> i64 {
     ((x as i64) << 32) | (y as u32 as i64)
@@ -239,21 +243,51 @@ impl Platform for Win {
                 // 钩子回调必须很快返回，否则系统会悄悄摘掉钩子
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
                 let hmod = GetModuleHandleW(std::ptr::null());
-                let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
-                let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hmod, 0);
+                let mut m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
+                let mut k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hmod, 0);
                 if m.is_null() || k.is_null() {
                     let _ = tx.send(Err("键鼠钩子安装失败".to_string()));
                     return;
                 }
+                HOOK_TID.store(GetCurrentThreadId(), Ordering::Release);
                 let _ = tx.send(Ok(()));
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    match msg.message {
+                        WM_HOOKS_OFF => {
+                            if !m.is_null() {
+                                UnhookWindowsHookEx(m);
+                                m = std::ptr::null_mut();
+                            }
+                            if !k.is_null() {
+                                UnhookWindowsHookEx(k);
+                                k = std::ptr::null_mut();
+                            }
+                        }
+                        WM_HOOKS_ON => {
+                            if m.is_null() {
+                                m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
+                            }
+                            if k.is_null() {
+                                k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hmod, 0);
+                            }
+                        }
+                        _ => {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
                 }
             })
             .map_err(|e| e.to_string())?;
         rx.recv().map_err(|e| e.to_string())?
+    }
+
+    fn set_active(&self, on: bool) {
+        let tid = HOOK_TID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe { PostThreadMessageW(tid, if on { WM_HOOKS_ON } else { WM_HOOKS_OFF }, 0, 0) };
+        }
     }
 
     fn grab(&self, x: i32, y: i32) {

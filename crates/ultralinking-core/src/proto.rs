@@ -5,8 +5,10 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const VERSION_WATCH: u16 = 2;
+/// 从这一版起互相同步权限状态、可以请对方弹授权框
+pub const VERSION_PERMS: u16 = 3;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -63,6 +65,12 @@ pub enum Msg {
     WatchDenied { display: String, reason: String },
     /// 在总览画面上直接操作：光标移到绝对位置（被控方系统坐标）。先用 Enter 接管，之后用它
     Point { x: i32, y: i32 },
+
+    // —— 权限（双向）——
+    /// 本机的权限状态（变了就发）
+    Perms(Vec<crate::perms::PermState>),
+    /// 请对方在它那台电脑上弹出这一项的系统授权框 / 打开设置页（允许仍由那台前的人点）
+    PermRequest { kind: String },
 }
 
 impl Msg {
