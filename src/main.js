@@ -46,6 +46,7 @@ async function init() {
   setupPairing();
   api.onEngine(onEngine);
   refreshPermission();
+  setupWelcome();
   if (!api.inTauri) setupFakeTray();
   setupMap();
   setupViews();
@@ -954,7 +955,41 @@ async function onEngine(n) {
 
 async function refreshPermission() {
   const s = await api.engineStatus();
-  $("perm").hidden = !s || !s.collab || s.permission;
+  $("perm").hidden = !s || s.permission || !isMac();
+  const st = $("perm-ax-state");
+  if (st) {
+    const ok = !!s?.permission;
+    st.textContent = t(ok ? "permOk" : "permMissing");
+    st.classList.toggle("ok", ok);
+    $("perm-ax-btn").hidden = ok;
+  }
+}
+
+// —— 第一次打开：基础权限引导 ——
+let welcomeTimer = 0;
+async function setupWelcome() {
+  document.body.classList.add(isMac() ? "os-mac" : "os-win");
+  $("perm-ax-btn").addEventListener("click", async () => {
+    await api.requestPermissions();
+    api.openPermissionSettings();
+  });
+  $("welcome-done").addEventListener("click", async () => {
+    await api.finishOnboarding();
+    clearInterval(welcomeTimer);
+    $("welcome-sheet").hidden = true;
+  });
+  if (await api.needsOnboarding()) openWelcome();
+  api.onPanelShown(async () => {
+    if ($("welcome-sheet").hidden && (await api.needsOnboarding())) openWelcome();
+  });
+}
+
+function openWelcome() {
+  $("welcome-sheet").hidden = false;
+  refreshPermission();
+  clearInterval(welcomeTimer);
+  // 用户去系统设置里打开开关后，这里自动变成「已允许」
+  welcomeTimer = setInterval(refreshPermission, 1000);
 }
 
 // 电脑列表或排列变了（新配对、上下线、别的电脑改了排列）

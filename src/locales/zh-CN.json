@@ -89,5 +89,18 @@
   "permissionNeeded": "要在「系统设置 › 隐私与安全性 › 辅助功能」里允许 UltraLinking，键盘鼠标才能在电脑之间穿梭。",
   "permissionOpen": "打开设置",
   "forget": "忘记「{name}」",
-  "forgetConfirm": "再点一次忘记「{name}」，以后要重新配对。"
+  "forgetConfirm": "再点一次忘记「{name}」，以后要重新配对。",
+  "welcomeTitle": "开始之前",
+  "welcomeSub": "UltraLinking 需要下面几项基础权限，键盘鼠标才能在你的电脑之间穿梭。只用一次，以后不再问。",
+  "permAx": "辅助功能",
+  "permAxWhy": "读取和发送键盘鼠标。点「允许」后，在系统设置里打开 UltraLinking 的开关。",
+  "permAllow": "允许",
+  "permOk": "已允许",
+  "permMissing": "未允许",
+  "permLan": "本地网络",
+  "permLanWhy": "找到同一网络里的其他电脑。系统弹窗时点「允许」。",
+  "permFw": "网络访问",
+  "permFwWhy": "让你的其他电脑能连到这台。Windows 防火墙弹窗时点「允许访问」。",
+  "welcomeOptional": "看屏、第三方授权等可选功能，会在你打开它们时再单独请求。",
+  "welcomeDone": "完成"
 }

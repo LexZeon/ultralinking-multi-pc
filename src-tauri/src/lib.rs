@@ -107,6 +107,33 @@ fn take_control(app: AppHandle, id: String) {
     }
 }
 
+/// 第一次打开软件：一次性请求基础权限（Mac 辅助功能会弹系统授权框）
+#[tauri::command]
+fn request_permissions(app: AppHandle) {
+    if let Some(e) = engine(&app) {
+        e.request_permissions();
+    }
+}
+
+fn onboarded_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("onboarded"))
+}
+
+/// 需不需要显示「开始使用」引导：第一次打开，或基础权限还没给
+#[tauri::command]
+fn needs_onboarding(app: AppHandle) -> bool {
+    let first = onboarded_marker(&app).is_some_and(|p| !p.exists());
+    let missing = engine(&app).is_some_and(|e| !e.status().permission);
+    first || missing
+}
+
+#[tauri::command]
+fn finish_onboarding(app: AppHandle) {
+    if let Some(p) = onboarded_marker(&app) {
+        let _ = std::fs::write(p, "1");
+    }
+}
+
 /// Mac：打开「辅助功能」设置页
 #[tauri::command]
 fn open_permission_settings() {
@@ -251,7 +278,10 @@ pub fn run() {
             pair_cancel,
             forget_device,
             take_control,
-            open_permission_settings
+            open_permission_settings,
+            request_permissions,
+            needs_onboarding,
+            finish_onboarding
         ])
         .setup(|app| {
             // Mac 上做成纯菜单栏应用，不占 Dock
@@ -330,6 +360,14 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+
+            // 第一次打开（或基础权限还没给）：立刻请求权限，并打开面板显示引导
+            if needs_onboarding(app.handle().clone()) {
+                if let Some(e) = engine(app.handle()) {
+                    e.request_permissions();
+                }
+                show_panel(app.handle());
+            }
             Ok(())
         })
         // 关闭面板只是隐藏，程序继续留在托盘

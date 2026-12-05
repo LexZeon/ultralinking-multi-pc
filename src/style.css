@@ -355,3 +355,20 @@ body.view-overview .devices .forget { display: none; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 @keyframes pulse { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) { .scrim, .sheet, .pulse { animation: none; } }
+
+/* —— 第一次打开：权限引导 —— */
+.welcome { width: min(460px, calc(100% - 48px)); }
+.perms { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 6px; }
+.perms li { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 14px; background: var(--fill); }
+.perm-icon { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: var(--wall); flex: none; }
+.perm-icon svg { width: 18px; height: 18px; fill: none; stroke: var(--label); stroke-width: 1.4; stroke-linejoin: round; stroke-linecap: round; }
+.perm-text { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.perm-text b { font-size: 13px; font-weight: 500; }
+.perm-text small { font-size: 11px; color: var(--label-2); line-height: 1.45; }
+.perm-state { font-size: 11px; color: var(--orange); white-space: nowrap; }
+.perm-state.ok { color: var(--green); }
+.perm-state.ok::before { content: "✓ "; }
+.perms .btn[hidden] { display: none; }
+.sheet-foot.left { text-align: left; margin-top: 14px; }
+body:not(.os-mac) .only-mac, body:not(.os-win) .only-win { display: none !important; }
+.sheet.glass { background: light-dark(rgba(255,255,255,.84), rgba(38,38,42,.84)); }

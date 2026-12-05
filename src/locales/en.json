@@ -89,5 +89,18 @@
   "permissionNeeded": "Allow UltraLinking in System Settings › Privacy & Security › Accessibility so your keyboard and mouse can move between computers.",
   "permissionOpen": "Open Settings",
   "forget": "Forget “{name}”",
-  "forgetConfirm": "Click again to forget “{name}”. You'll need to pair again."
+  "forgetConfirm": "Click again to forget “{name}”. You'll need to pair again.",
+  "welcomeTitle": "Before You Start",
+  "welcomeSub": "UltraLinking needs a few basic permissions so your keyboard and mouse can move between your computers. You'll only be asked once.",
+  "permAx": "Accessibility",
+  "permAxWhy": "Reads and sends keyboard and mouse input. Choose Allow, then turn on UltraLinking in System Settings.",
+  "permAllow": "Allow",
+  "permOk": "Allowed",
+  "permMissing": "Not allowed",
+  "permLan": "Local Network",
+  "permLanWhy": "Finds your other computers on the same network. Choose Allow when macOS asks.",
+  "permFw": "Network Access",
+  "permFwWhy": "Lets your other computers connect to this one. Choose Allow access when Windows Firewall asks.",
+  "welcomeOptional": "Optional features such as screen viewing or third-party access ask separately when you turn them on.",
+  "welcomeDone": "Done"
 }

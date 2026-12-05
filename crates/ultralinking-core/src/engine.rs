@@ -119,6 +119,7 @@ enum Cmd {
     PairCancel,
     Forget(String),
     TakeControl(String),
+    RequestPermissions,
     Seen(Seen),
     Shutdown,
 }
@@ -169,6 +170,10 @@ impl Handle {
     /// 地图总览里直接操控某台电脑：键鼠直接跳过去，不管挨不挨着。Ctrl+Alt+Esc 回来
     pub fn take_control(&self, id: &str) {
         self.cmd(Cmd::TakeControl(id.into()))
+    }
+    /// 请求系统权限（Mac：辅助功能，会弹系统授权框）。第一次打开软件时调用
+    pub fn request_permissions(&self) {
+        self.cmd(Cmd::RequestPermissions)
     }
     /// 手动告诉引擎某台电脑的地址（发现服务被网络拦住时，或测试）
     pub fn add_peer_address(&self, id: &str, name: &str, os: &str, addr: SocketAddr) {
@@ -577,11 +582,11 @@ impl Engine {
         let _ = std::fs::write(self.cfg.dir.join("settings.json"), serde_json::json!({ "collab": self.collab }).to_string());
     }
 
-    /// 打开协同模式时才去要权限、装钩子
+    /// 检查权限，有权限就装钩子（协同模式关着时钩子不吞任何事件）。prompt=true 时弹系统授权框
     fn ensure_input(&mut self, prompt: bool) {
         let p = self.cfg.platform.clone();
-        self.permission = p.trusted(prompt && self.collab);
-        if !self.input_ok && self.permission && self.collab {
+        self.permission = p.trusted(prompt);
+        if !self.input_ok && self.permission {
             match p.start(self.hub.clone()) {
                 Ok(()) => self.input_ok = true,
                 Err(e) => log::warn!("键鼠钩子装不上：{e}"),
@@ -776,7 +781,7 @@ impl Engine {
                 self.notify(Notice::Found);
             }
             // Mac：用户可能刚在系统设置里给了权限
-            if self.collab && !self.input_ok {
+            if !self.input_ok {
                 self.ensure_input(false);
                 if self.input_ok {
                     self.refresh_zones();
@@ -860,6 +865,11 @@ impl Engine {
                 let exit = self.cfg.platform.cursor();
                 let (x, y) = (d.x + d.width as i32 / 2, d.y + d.height as i32 / 2);
                 self.enter_remote(id, d.id, x, y, exit);
+            }
+            Cmd::RequestPermissions => {
+                self.ensure_input(true);
+                self.refresh_zones();
+                self.notify(Notice::Permission { ok: self.permission });
             }
             Cmd::Seen(s) => self.on_seen(s),
             Cmd::Shutdown => {}

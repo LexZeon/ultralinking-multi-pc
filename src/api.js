@@ -152,3 +152,16 @@ export async function takeControl(id) {
 export async function openPermissionSettings() {
   if (inTauri) return tauri.core.invoke("open_permission_settings");
 }
+
+// —— 第一次打开：基础权限引导 ——
+export async function needsOnboarding() {
+  if (inTauri) return tauri.core.invoke("needs_onboarding");
+  return store.get("ul.onboarded") !== "1";
+}
+export async function requestPermissions() {
+  if (inTauri) return tauri.core.invoke("request_permissions");
+}
+export async function finishOnboarding() {
+  if (inTauri) return tauri.core.invoke("finish_onboarding");
+  store.set("ul.onboarded", "1");
+}

@@ -101,6 +101,34 @@
     </div>
   </div>
 
+  <!-- 第一次打开：基础权限一次说清楚；可选功能（看屏等）在打开时再单独请求 -->
+  <div id="welcome-sheet" class="scrim" hidden>
+    <div class="sheet glass welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+      <h3 id="welcome-title" data-i18n="welcomeTitle"></h3>
+      <p class="sheet-sub" data-i18n="welcomeSub"></p>
+      <ul class="perms">
+        <li class="only-mac" id="perm-ax">
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><rect x="3" y="5" width="14" height="10" rx="2.5"/><path d="M7 15v2M13 15v2"/></svg></span>
+          <span class="perm-text"><b data-i18n="permAx"></b><small data-i18n="permAxWhy"></small></span>
+          <span class="perm-state" id="perm-ax-state"></span>
+          <button class="btn small prominent" id="perm-ax-btn" data-i18n="permAllow"></button>
+        </li>
+        <li class="only-mac">
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5"/><path d="M3.5 10h13M10 3.5c2 2 2 11 0 13M10 3.5c-2 2-2 11 0 13"/></svg></span>
+          <span class="perm-text"><b data-i18n="permLan"></b><small data-i18n="permLanWhy"></small></span>
+        </li>
+        <li class="only-win">
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><path d="M10 3l6 2.5v4c0 3.5-2.6 6.2-6 7.5-3.4-1.3-6-4-6-7.5v-4z"/></svg></span>
+          <span class="perm-text"><b data-i18n="permFw"></b><small data-i18n="permFwWhy"></small></span>
+        </li>
+      </ul>
+      <p class="sheet-foot left" data-i18n="welcomeOptional"></p>
+      <div class="sheet-actions">
+        <button type="button" class="btn prominent" id="welcome-done" data-i18n="welcomeDone"></button>
+      </div>
+    </div>
+  </div>
+
   <!-- 别的电脑请求配对：在本机屏幕上显示配对码 -->
   <div id="code-sheet" class="scrim" hidden>
     <div class="sheet glass" role="alertdialog" aria-modal="true" aria-labelledby="req-title">
