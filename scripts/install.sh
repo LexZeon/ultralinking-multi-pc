@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # UltraLinking Multi PC 一键安装（macOS）。
 #   curl -fsSL https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.sh | bash
-# 也可以在仓库里直接运行：./scripts/install.sh
+# 也可以在仓库里直接运行：bash scripts/install.sh
 #
 # 先找 GitHub Releases 里的安装包；没有就从源码编译（自动装 Rust，Node 用已有的或 Homebrew 装）。
 # 不需要 sudo：应用装到 /Applications（可写时）或 ~/Applications。
