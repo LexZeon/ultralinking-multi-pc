@@ -132,5 +132,20 @@
   "permBlocked": "Blocked",
   "permInput": "Keyboard and Mouse",
   "permInputWinWhy": "No extra permission needed on Windows.",
-  "permNotNeeded": "Not needed"
+  "permNotNeeded": "Not needed",
+  "undo": "Undo",
+  "undoTip": "Undo the last change ({key})",
+  "undone": "Undone",
+  "autoSaved": "Changes save automatically and sync to your other computers",
+  "controlNeedsPermission": "This Mac hasn't allowed UltraLinking to control the keyboard and mouse yet. Turn it on under Accessibility, then try again.",
+  "collabAutoOn": "Turned on Collaboration for you. ",
+  "attachAll": "Move next to this computer",
+  "attached": "Moved. Press {key} to undo.",
+  "nearby": "Computers nearby that aren't connected",
+  "nearbyTag": "Nearby",
+  "nearbyTip": "Pair with “{name}”: a 6-digit code will appear on its screen",
+  "pairPlaced": "Connected to “{name}” and placed it on the {side} of this computer. If it sits elsewhere on your desk, just drag it there; it saves automatically.",
+  "trayAutostart": "Open at Login",
+  "autoTitle": "Open at login",
+  "autoWhy": "After a restart this computer reconnects on its own, no need to open the app"
 }

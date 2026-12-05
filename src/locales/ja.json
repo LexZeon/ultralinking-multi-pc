@@ -132,5 +132,20 @@
   "permBlocked": "ブロック中",
   "permInput": "キーボードとマウス",
   "permInputWinWhy": "Windows では追加の許可は不要です。",
-  "permNotNeeded": "不要"
+  "permNotNeeded": "不要",
+  "undo": "取り消す",
+  "undoTip": "直前の変更を取り消す（{key}）",
+  "undone": "取り消しました",
+  "autoSaved": "変更は自動で保存され、ほかのコンピュータにも同期されます",
+  "controlNeedsPermission": "この Mac はまだ UltraLinking にキーボードとマウスの操作を許可していません。「アクセシビリティ」でオンにしてから、もう一度お試しください。",
+  "collabAutoOn": "協調モードをオンにしました。",
+  "attachAll": "このコンピュータの隣に移動",
+  "attached": "移動しました。{key} で取り消せます。",
+  "nearby": "近くの未接続のコンピュータ",
+  "nearbyTag": "近く",
+  "nearbyTip": "「{name}」とペアリング：相手の画面に 6 桁のコードが表示されます",
+  "pairPlaced": "「{name}」に接続し、このコンピュータの{side}に置きました。実際の位置が違う場合はドラッグするだけで自動保存されます。",
+  "trayAutostart": "ログイン時に開く",
+  "autoTitle": "ログイン時に開く",
+  "autoWhy": "再起動後も自動でほかのコンピュータに再接続します"
 }

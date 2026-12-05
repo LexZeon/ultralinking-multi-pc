@@ -172,6 +172,16 @@ export async function needsOnboarding() {
 export async function requestPermissions() {
   if (inTauri) return tauri.core.invoke("request_permissions");
 }
+// 开机自动运行：null = 不支持（浏览器预览、开发版）
+export async function getAutostart() {
+  if (inTauri) return tauri.core.invoke("get_autostart");
+  return store.get("ul.autostart") !== "0";
+}
+export async function setAutostart(on) {
+  if (inTauri) return tauri.core.invoke("set_autostart", { on });
+  store.set("ul.autostart", on ? "1" : "0");
+  return on;
+}
 export async function finishOnboarding() {
   if (inTauri) return tauri.core.invoke("finish_onboarding");
   store.set("ul.onboarded", "1");

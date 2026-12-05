@@ -132,5 +132,20 @@
   "permBlocked": "被阻止",
   "permInput": "键盘和鼠标",
   "permInputWinWhy": "Windows 上不需要额外授权。",
-  "permNotNeeded": "无需授权"
+  "permNotNeeded": "无需授权",
+  "undo": "撤销",
+  "undoTip": "退回上一步（{key}）",
+  "undone": "已撤销",
+  "autoSaved": "改动自动保存，并同步到其他电脑",
+  "controlNeedsPermission": "这台 Mac 还没允许 UltraLinking 控制键盘鼠标。打开「辅助功能」里的开关后再试一次。",
+  "collabAutoOn": "已顺手打开协同模式。",
+  "attachAll": "贴到本机旁边",
+  "attached": "已贴过去。不想要按 {key} 撤销。",
+  "nearby": "附近还没连接的电脑",
+  "nearbyTag": "附近",
+  "nearbyTip": "和「{name}」配对：它的屏幕上会出现 6 位码",
+  "pairPlaced": "已连上「{name}」，先放在了本机{side}。如果它实际在别的方向，直接拖过去，自动保存。",
+  "trayAutostart": "开机时自动运行",
+  "autoTitle": "开机时自动运行",
+  "autoWhy": "电脑重启后自己连回其他电脑，不用再手动打开"
 }

@@ -135,6 +135,10 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 .monitor.offline .num { opacity: .5; }
 .stage.identify .monitor .num { font-size: clamp(40px, 7vw, 96px); opacity: 1; }
 .stage.identify .monitor .label { opacity: 0; }
+/* 刚配对上的电脑：亮两下，告诉用户「在这儿」 */
+.monitor.just-added { animation: just-added 1.2s ease-in-out 2; }
+@keyframes just-added { 50% { box-shadow: 0 0 0 3px var(--accent), 0 24px 40px -18px rgba(20,20,40,.35); } }
+@media (prefers-reduced-motion: reduce) { .monitor.just-added { animation: none; box-shadow: 0 0 0 3px var(--accent); } }
 
 /* 每块屏幕的「画」：几层柔和的光斑叠在一起 */
 .a0 { background: radial-gradient(60% 80% at 20% 20%, #ffb4c8 0, transparent 60%), radial-gradient(70% 90% at 90% 80%, #7c8cff 0, transparent 60%), radial-gradient(50% 60% at 60% 30%, #ffe3a3 0, transparent 70%), #b3a4ff; }
@@ -210,6 +214,7 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 .group-btn[hidden] { display: none; }
 .hint { font-size: 11px; color: var(--label-3); margin: 8px 8px 0; line-height: 1.5; }
 .hint[hidden] { display: none; }
+.attach-btn { display: block; margin-top: 8px; }
 .edges li { padding: 0; }
 .edges li.muted { padding: 5px 8px; font-size: 12px; color: var(--label-3); line-height: 1.5; }
 .route { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 8px; border-radius: 7px; font-size: 12px; color: var(--label-2); cursor: pointer; }
@@ -304,6 +309,12 @@ body.view-overview .monitor.offline { cursor: not-allowed; }
 body.view-arrange .devices .ctl { display: none; }
 body.view-overview .devices .count { display: none; }
 .devices .ctl[hidden] { display: none; }
+/* 附近的电脑：虚线小屏 = 还没连上 */
+.nearby[hidden] { display: none; }
+.nearby li { color: var(--label-2); }
+.nearby .swatch { background: none; box-shadow: none; outline: 1px dashed var(--label-3); outline-offset: -1px; }
+.nearby .near { font-size: 11px; color: var(--label-3); flex: none; }
+body.view-arrange .nearby .ctl { display: inline-block; }
 
 /* —— 添加电脑、配对 —— */
 .add-btn {
@@ -441,3 +452,4 @@ body.viewing .map-tools, body.viewing .map-hint { visibility: hidden; }
 @media (prefers-reduced-motion: reduce) { .viewer { animation: none; } .live-btn[aria-pressed=true] .rec { animation: none; } }
 /* 看屏时把标题收起来，留更多地方给画面 */
 body.viewing .heading h1, body.viewing .heading p { display: none; }
+.small-switch { flex: none; }
