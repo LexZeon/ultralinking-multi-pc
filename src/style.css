@@ -372,3 +372,72 @@ body.view-overview .devices .forget { display: none; }
 .sheet-foot.left { text-align: left; margin-top: 14px; }
 body:not(.os-mac) .only-mac, body:not(.os-win) .only-win { display: none !important; }
 .sheet.glass { background: light-dark(rgba(255,255,255,.84), rgba(38,38,42,.84)); }
+
+/* —— 屏幕大小：右下角把手，拖动等比缩放，双击回到实际大小 —— */
+.monitor { container-type: size; }
+.monitor .grip {
+  position: absolute; right: 0; bottom: 0; width: 22px; height: 22px; z-index: 3; cursor: nwse-resize; display: none;
+  background: linear-gradient(135deg, transparent 55%, rgba(255,255,255,.95) 55% 62%, transparent 62% 72%, rgba(255,255,255,.95) 72% 79%, transparent 79%);
+  filter: drop-shadow(0 0 2px rgba(0,0,0,.35));
+}
+body.view-arrange .monitor.selected .grip { display: block; }
+body.view-arrange .monitor.tiny .grip { width: 14px; height: 14px; }
+.monitor.resizing { transition: none; z-index: 5; }
+.stage.moving .monitor .live { transition: none; }
+
+/* —— 实时画面：画面盖在光斑画上，名字留在底下一条渐变里 —— */
+.monitor .live { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; transition: opacity .35s; pointer-events: none; }
+.monitor.live .live { opacity: 1; }
+.monitor.live .num { opacity: 0; }
+.monitor .rcursor {
+  position: absolute; left: -4px; top: -4px; width: 8px; height: 8px; border-radius: 50%; pointer-events: none; display: none;
+  background: #fff; box-shadow: 0 0 0 1.5px rgba(0,0,0,.5), 0 1px 4px rgba(0,0,0,.3);
+}
+.monitor.live .rcursor:not([hidden]) { display: block; }
+.monitor .live-msg {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 86%; padding: 5px 10px; border-radius: 10px;
+  font-size: 11px; line-height: 1.35; text-align: center; color: #fff; background: rgba(0,0,0,.42);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); pointer-events: none;
+}
+.monitor .live-msg[hidden], body:not(.live-on) .monitor .live-msg, body.view-arrange .monitor .live-msg { display: none; }
+.monitor.live-err .num, body.view-arrange .monitor.live .num { opacity: .9; }
+body.view-arrange .monitor .live, body.view-arrange .monitor .rcursor { display: none; }
+.monitor.tiny .live-msg { display: none; }
+
+.live-btn {
+  height: 28px; border: 0; border-radius: 10px; background: transparent; display: flex; align-items: center; gap: 6px; padding: 0 9px 0 7px;
+  font-size: 12px; color: var(--label-2); cursor: pointer;
+}
+.live-btn:hover { background: var(--fill); color: var(--label); }
+.live-btn:focus-visible { outline: 2px solid var(--accent); }
+.live-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.live-btn .rec { fill: currentColor; stroke: none; opacity: .35; }
+.live-btn[aria-pressed=true] { color: var(--label); }
+.live-btn[aria-pressed=true] .rec { fill: #ff453a; opacity: 1; animation: rec 2s ease-in-out infinite; }
+@keyframes rec { 50% { opacity: .45; } }
+
+.toast .btn { margin-left: 10px; pointer-events: auto; vertical-align: middle; background: var(--fill); color: var(--label); }
+.toast:has(.btn) { pointer-events: auto; }
+
+/* —— 看屏：画面铺满展厅；工具条是唯一一块玻璃 —— */
+.viewer { position: absolute; inset: 0; z-index: 20; background: color-mix(in srgb, var(--wall) 94%, #000); animation: vin .28s cubic-bezier(.25,1.1,.4,1); }
+.viewer[hidden] { display: none; }
+@keyframes vin { from { opacity: 0; transform: scale(.985); } }
+.viewer canvas { position: absolute; inset: 0; width: 100%; height: 100%; outline: none; cursor: grab; touch-action: none; }
+.viewer.operate canvas { cursor: default; }
+.viewer.panning canvas { cursor: grabbing; }
+.vbar { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 14px; white-space: nowrap; }
+.vtitle { font-size: 12px; font-weight: 600; padding: 0 8px 0 4px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.seg { display: flex; gap: 2px; padding: 2px; border-radius: 10px; background: var(--fill); }
+.seg button { height: 24px; display: flex; align-items: center; gap: 5px; padding: 0 9px 0 7px; border: 0; border-radius: 8px; background: transparent; color: var(--label-2); font-size: 12px; cursor: pointer; }
+.seg button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.seg button[aria-checked=true] { background: var(--wall); color: var(--label); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.seg button:disabled { opacity: .35; cursor: default; }
+.seg button:focus-visible { outline: 2px solid var(--accent); }
+.vhint { position: absolute; left: 0; right: 0; bottom: 12px; margin: 0; text-align: center; font-size: 11px; color: var(--label-3); pointer-events: none; }
+.vmsg { position: absolute; left: 50%; top: 58px; transform: translateX(-50%); margin: 0; padding: 8px 14px; border-radius: 12px; font-size: 12.5px; max-width: 70%; text-align: center; }
+.vmsg[hidden] { display: none; }
+body.viewing .map-tools, body.viewing .map-hint { visibility: hidden; }
+@media (prefers-reduced-motion: reduce) { .viewer { animation: none; } .live-btn[aria-pressed=true] .rec { animation: none; } }
+/* 看屏时把标题收起来，留更多地方给画面 */
+body.viewing .heading h1, body.viewing .heading p { display: none; }

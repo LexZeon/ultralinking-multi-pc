@@ -1,6 +1,7 @@
 import * as api from "./api.js";
 import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.js";
-import { adjacency, isolated, normalize, defaultRects, displayRects, offsetsOf, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
+import { adjacency, isolated, normalize, defaultRects, displayRects, deviceRects, positionsOf, baseSize, inches, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
+import * as live from "./live.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -49,6 +50,16 @@ async function init() {
   setupWelcome();
   if (!api.inTauri) setupFakeTray();
   setupMap();
+  live.init({
+    stage,
+    mode: () => mode,
+    devices: () => devices,
+    rects: () => rects,
+    view: () => view,
+    toast: showToast,
+    escKey,
+    control: controlFromMap,
+  });
   setupViews();
   fitView();
   render();
@@ -66,7 +77,7 @@ async function reloadIfClean() {
   const next = mergeLayout(stored, devices);
   const nextGroups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
   const nextDisabled = new Set(stored?.links?.disabled ?? []);
-  const nextKey = JSON.stringify([offsetsOf(devices, next), nextGroups, [...nextDisabled].sort()]);
+  const nextKey = JSON.stringify([positionsOf(next), nextGroups, [...nextDisabled].sort()]);
   if (nextKey === saved) return;
   rects = next;
   groups = nextGroups;
@@ -87,28 +98,26 @@ function maybeTrayHint() {
 
 const devIndex = (id) => devices.findIndex((d) => d.id === id);
 const localDev = () => devices.find((d) => d.local)?.id ?? devices[0]?.id;
-const key = () => JSON.stringify([offsetsOf(devices, rects), groups, [...disabled].sort()]);
+const key = () => JSON.stringify([positionsOf(rects), groups, [...disabled].sort()]);
 
-// 读已保存的布局。v2 存每台电脑的偏移；v1（按电脑一块屏）的 x/y 正好也是偏移，直接沿用。
-// 新出现的电脑放到最右边，再吸回主群。
+// 读已保存的布局。v3 存每块屏的位置和大小（实际物理大小，可被用户调过）。
+// v1/v2 是按像素记的电脑偏移，单位不同：按实际大小重新排一次。新出现的电脑放到最右边。
 function mergeLayout(stored, devs) {
-  const list = stored?.devices ?? stored?.rects;
-  if (!list?.length) return defaultRects(devs);
-  const offsets = {};
-  let right = 0;
+  if (!(stored?.version >= 3) || !(stored.devices?.length || stored.displays?.length)) return defaultRects(devs);
+  const pos = {};
+  for (const p of stored.displays ?? []) if (p.w > 0 && p.h > 0) pos[p.id] = p;
+  const origins = {};
+  for (const p of stored.devices ?? []) if (Number.isFinite(p.x)) origins[p.id] = { x: p.x, y: p.y };
+  const known = devs.filter((d) => origins[d.id] || d.displays.some((s) => pos[`${d.id}/${s.id}`]));
+  let right = Math.max(0, ...displayRects(known, pos, origins).map((r) => r.x + r.w));
   for (const d of devs) {
-    const s = list.find((r) => r.id === d.id);
-    if (s) offsets[d.id] = { x: s.x, y: s.y };
+    if (known.includes(d)) continue;
+    const rs = deviceRects(d.displays);
+    const minX = Math.min(...rs.map((r) => r.x));
+    origins[d.id] = { x: right - minX, y: 0 };
+    right += Math.max(...rs.map((r) => r.x + r.w)) - minX;
   }
-  const known = displayRects(devs.filter((d) => offsets[d.id]), offsets);
-  right = Math.max(0, ...known.map((r) => r.x + r.w));
-  for (const d of devs) {
-    if (offsets[d.id]) continue;
-    const minX = Math.min(...d.displays.map((s) => s.x));
-    offsets[d.id] = { x: right - minX, y: 0 };
-    right += Math.max(...d.displays.map((s) => s.x + s.width)) - minX;
-  }
-  return normalize(displayRects(devs, offsets), localDev());
+  return normalize(displayRects(devs, pos, origins), localDev());
 }
 
 // —— 两个页面 ——
@@ -143,6 +152,8 @@ function setView(next, push = true, first = false) {
     b.tabIndex = on ? 0 : -1;
   }
   if (push && location.hash !== "#" + mode) history.replaceState(null, "", "#" + mode);
+  if (mode !== "overview") live.close();
+  live.sync();
   if (first) return;
   guides = [];
   const cam = cams[mode];
@@ -219,7 +230,8 @@ function setupMap() {
     };
     const up = (ev) => {
       stage.classList.remove("panning");
-      if (!panned && mon && ev.type === "pointerup") controlFromMap(rects.find((x) => x.id === mon.dataset.id).dev);
+      // 总览里点一块屏 = 打开它的实时画面（可以直接在画面上操作）
+      if (!panned && mon && ev.type === "pointerup") live.open(rects.find((x) => x.id === mon.dataset.id));
       stage.removeEventListener("pointermove", move);
       stage.removeEventListener("pointerup", up);
       stage.removeEventListener("pointercancel", up);
@@ -236,7 +248,7 @@ function setupMap() {
     place();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.target.closest("input, select, textarea")) return;
+    if (e.target.closest("input, select, textarea") || live.isOpen()) return;
     if (e.key === "+" || e.key === "=") zoomAt(1.25);
     else if (e.key === "-") zoomAt(0.8);
     else if (e.key === "0") $("zoom-fit").click();
@@ -283,8 +295,21 @@ function build() {
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
+    const inch = inches(s);
+    const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${s.width}×${s.height}${d.online ? "" : " · " + t("offline")}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${d.online ? "" : " · " + t("offline")}`;
+    // 右下角的把手：拖动调大小（保持比例），双击恢复实际大小。只在排列页、选中的电脑上出现
+    const grip = document.createElement("span");
+    grip.className = "grip";
+    grip.title = t("resizeTip");
+    grip.addEventListener("pointerdown", (e) => mode === "arrange" && startResize(e, rects.find((x) => x.id === el.dataset.id)));
+    grip.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      resetSize([rects.find((x) => x.id === el.dataset.id)]);
+    });
+    el.append(grip);
+    live.decorate(el, r, d);
     el.setAttribute("aria-label", t("monitorAria", { n: num, name: `${d.name} ${s.name}` }));
     el.addEventListener("pointerdown", (e) => mode === "arrange" && startDrag(e, rects.find((x) => x.id === el.dataset.id)));
     els.set(r.id, el);
@@ -409,6 +434,7 @@ function place() {
   });
   const z = `${Math.round((k / 0.1) * 100)}%`;
   if (zoomText !== z) $("zoom-level").textContent = zoomText = z;
+  live.sync();
 }
 
 // 平移、缩放时关掉位置动画，避免拖影；停下 120ms 后再打开
@@ -421,9 +447,17 @@ function moving() {
 
 // —— 从地图直接操控：不管挨不挨着，双击哪块屏就把键鼠交给哪台电脑 ——
 let toastTimer = 0;
-function showToast(text, ms = 2600) {
+function showToast(text, ms = 2600, action = null) {
   const toast = $("toast");
   toast.textContent = text;
+  if (action) {
+    const b = document.createElement("button");
+    b.className = "btn small";
+    b.textContent = action.label;
+    b.addEventListener("click", action.run);
+    b.addEventListener("pointerdown", (e) => e.stopPropagation());
+    toast.append(b);
+  }
   toast.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (toast.hidden = true), ms);
@@ -472,9 +506,11 @@ function startDrag(e, r) {
   }
   if (!selected.has(r.dev) || selected.size > 1) select(r.dev, false);
   focus = r.dev;
+  // 每块屏可以单独挪（多屏电脑也一样）。按住 Option/Alt 拖 = 整台电脑一起挪；编了组的整组一起挪
   const u = unit(r);
-  const group = rects.filter((x) => unit(x) === u);
-  const others = rects.filter((x) => unit(x) !== u);
+  const whole = e.altKey || u !== r.dev;
+  const group = whole ? rects.filter((x) => unit(x) === u) : [r];
+  const others = rects.filter((x) => !group.includes(x));
   const gEls = group.map((g) => els.get(g.id));
   els.forEach((m, id) => m.classList.toggle("selected", selected.has(rects.find((x) => x.id === id)?.dev)));
   stage.classList.add("dragging-any");
@@ -527,6 +563,55 @@ function startDrag(e, r) {
   target.addEventListener("pointermove", move);
   target.addEventListener("pointerup", up);
   target.addEventListener("pointercancel", up);
+}
+
+// —— 调大小：拖右下角，保持比例；靠近实际大小时吸住 ——
+function startResize(e, r) {
+  e.preventDefault();
+  e.stopPropagation();
+  const d = devices[devIndex(r.dev)];
+  const base = baseSize(d.displays[r.di]);
+  const ar = r.h / r.w;
+  const start = { px: e.clientX, py: e.clientY, w: r.w };
+  const el = els.get(r.id);
+  const target = e.currentTarget;
+  target.setPointerCapture(e.pointerId);
+  el.classList.add("resizing");
+  const move = (ev) => {
+    const dx = (ev.clientX - start.px) / view.scale;
+    const dy = (ev.clientY - start.py) / view.scale / ar;
+    let w = Math.max(base.w * 0.25, Math.min(base.w * 4, start.w + (Math.abs(dx) > Math.abs(dy) ? dx : dy)));
+    if (Math.abs(w / base.w - 1) < 0.04) w = base.w; // 吸到实际大小
+    r.w = Math.round(w);
+    r.h = Math.round(w * ar);
+    el.querySelector(".meta").textContent = `${Math.round((r.w / base.w) * 100)}%${r.w === base.w ? " · " + t("actualSize") : ""}`;
+    schedule();
+  };
+  const up = () => {
+    target.removeEventListener("pointermove", move);
+    target.removeEventListener("pointerup", up);
+    target.removeEventListener("pointercancel", up);
+    el.classList.remove("resizing");
+    const others = rects.filter((x) => x !== r);
+    if (others.some((o) => overlaps(r, o))) shift([r], snapGroup([r], others));
+    build();
+    renderSide();
+  };
+  target.addEventListener("pointermove", move);
+  target.addEventListener("pointerup", up);
+  target.addEventListener("pointercancel", up);
+}
+
+function resetSize(list) {
+  for (const r of list) {
+    const b = baseSize(devices[devIndex(r.dev)].displays[r.di]);
+    r.w = b.w;
+    r.h = b.h;
+    const others = rects.filter((x) => x !== r);
+    if (others.some((o) => overlaps(r, o))) shift([r], snapGroup([r], others));
+  }
+  build();
+  renderSide();
 }
 
 // —— 连接：两块屏挨着就默认连着；点连接点可以断开，鼠标就不会从这条边穿过去 ——
@@ -685,6 +770,10 @@ function renderSide() {
   }
   for (const d of devices) if (!groups.some((g) => g.members.includes(d.id))) list.appendChild(deviceRow(d));
 
+  const sized = rects.filter((r) => selected.has(r.dev) && r.w !== baseSize(devices[devIndex(r.dev)].displays[r.di]).w);
+  $("size-btn").hidden = !sized.length;
+  $("size-btn").onclick = () => resetSize(sized);
+
   const gb = $("group-btn");
   const canGroup = selected.size > 1 && !groups.some((g) => [...selected].every((s) => g.members.includes(s)) && g.members.length === selected.size);
   gb.hidden = !canGroup;
@@ -756,11 +845,13 @@ $("collab").addEventListener("change", (e) => setCollab(e.target.checked));
 $("group-btn").addEventListener("click", makeGroup);
 
 $("save").addEventListener("click", async () => {
-  const offsets = offsetsOf(devices, rects);
-  // v2：每台电脑一个偏移；电脑内部的屏位置来自系统。pose 留给以后的 VR/AR 版（三维位置和朝向）。
+  // v3：每块屏一条（位置 + 大小，单位 0.25 毫米）；devices 里是每台电脑第一块屏的位置，给只认电脑的地方用。
+  // pose 留给以后的 VR/AR 版（三维位置和朝向）。
+  const first = (id) => rects.find((r) => r.dev === id && r.di === 0);
   await api.saveLayout({
-    version: 2,
-    devices: devices.map((d) => ({ id: d.id, ...offsets[d.id], pose: null })),
+    version: 3,
+    devices: devices.map((d) => ({ id: d.id, x: first(d.id)?.x ?? 0, y: first(d.id)?.y ?? 0, pose: null })),
+    displays: rects.map((r) => ({ id: r.id, x: r.x, y: r.y, w: r.w, h: r.h })),
     groups,
     links: { disabled: [...disabled].sort() },
   });
@@ -950,6 +1041,11 @@ async function onEngine(n) {
       return;
     case "permission":
       return refreshPermission();
+    case "watchError":
+    case "viewEnded":
+    case "screenPermissionNeeded":
+    case "watched":
+      return live.onEngine(n);
   }
 }
 
@@ -1000,7 +1096,7 @@ async function refreshDevices() {
   if (key() === saved || changedSet || !sameGeo) {
     // 没有未保存的改动：整个重读（包括别的电脑同步过来的排列）
     const clean = key() === saved;
-    const keep = clean ? null : offsetsOf(devices, rects);
+    const keep = clean ? null : positionsOf(rects);
     devices = next;
     const stored = await api.loadLayout();
     if (clean) {
@@ -1009,7 +1105,7 @@ async function refreshDevices() {
       rects = mergeLayout(stored, devices);
       saved = key();
     } else {
-      rects = mergeLayout({ devices: Object.entries(keep).map(([id, o]) => ({ id, ...o })) }, devices);
+      rects = mergeLayout({ version: 3, displays: Object.entries(keep).map(([id, p]) => ({ id, ...p })) }, devices);
     }
     if (!devices.some((d) => d.id === focus)) focus = localDev();
     selected = new Set([...selected].filter((id) => devices.some((d) => d.id === id)));

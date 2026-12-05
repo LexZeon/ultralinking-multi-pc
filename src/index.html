@@ -20,6 +20,7 @@
       </div>
       <div class="only-arrange">
         <button id="group-btn" class="btn group-btn" hidden data-i18n="group"></button>
+        <button id="size-btn" class="btn group-btn" hidden data-i18n="resetSize"></button>
         <p id="group-hint" class="hint" data-i18n="groupHint"></p>
         <h2 data-i18n="routes"></h2>
         <ul id="edges" class="edges"></ul>
@@ -54,6 +55,8 @@
 
       <div id="stage" class="stage" data-i18n-aria="stage">
         <div class="map-tools glass" role="toolbar">
+          <button id="live-btn" class="live-btn only-overview" aria-pressed="false"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.75" y="4" width="14.5" height="10" rx="2.25"/><path d="M7.5 17h5"/><circle class="rec" cx="10" cy="9" r="1.6"/></svg><span></span></button>
+          <span class="tool-sep only-overview"></span>
           <button id="zoom-out" class="icon-btn" data-i18n-title="zoomOut" data-i18n-aria="zoomOut"><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
           <span id="zoom-level" class="zoom-level" aria-live="polite"></span>
           <button id="zoom-in" class="icon-btn" data-i18n-title="zoomIn" data-i18n-aria="zoomIn"><svg viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></svg></button>
