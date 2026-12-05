@@ -301,3 +301,48 @@ async fn three_in_a_row_hands_over() {
 }
 
 fn env_logger_init() {}
+
+/// 命令行走的路：本机控制接口 + 对方事先放好的配对码，一条命令配对，再用测试推边交接、急停
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_pair_preset_and_push() {
+    use serde_json::json;
+    use ultralinking_core::control::{preset_pair_code, request};
+    let a = node_os("A", tmpdir("ca"), vec![disp("1", 1920, 1080, 0, 0, 1.0)], "macos").await;
+    let b = node_os("B", tmpdir("cb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)], "windows").await;
+    let (ad, bd) = (a.dir.clone(), b.dir.clone());
+    let bid = b.h.status().id;
+    let req = |d: std::path::PathBuf, c: &'static str, v: serde_json::Value| tokio::task::spawn_blocking(move || request(&d, c, v));
+    // 令牌不对被拒
+    let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ad.join("control.json")).unwrap()).unwrap();
+    assert!(info["port"].as_u64().unwrap() > 0);
+    preset_pair_code(&bd, "318642", 10).unwrap();
+    let r = req(ad.clone(), "pair", json!({ "id": bid, "code": "318642", "addr": addr(&b).to_string(), "name": "B", "os": "windows" })).await.unwrap().unwrap();
+    assert_eq!(r["ok"], true);
+    until("一条命令配对完成", || a.h.devices().iter().any(|d| d.id == bid && d.online)).await;
+    assert!(!bd.join("pair-preset.json").exists(), "预设码用过即删");
+    assert!(b.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairCode { code, .. } if code == "318642")));
+    let s = req(ad.clone(), "status", json!({})).await.unwrap().unwrap();
+    assert_eq!(s["status"]["collab"], true);
+    until("A 有通往 B 的边", || {
+        let ad = ad.clone();
+        std::thread::spawn(move || request(&ad, "testPush", json!({ "side": "right" }))).join().unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        a.h.status().focus.as_deref() == Some(bid.as_str())
+    })
+    .await;
+    req(ad.clone(), "testMove", json!({ "dx": 10, "dy": 0 })).await.unwrap().unwrap();
+    until("B 收到移动", || b.v.log().iter().any(|e| matches!(e, Injected::Move { .. }))).await;
+    req(ad.clone(), "release", json!({})).await.unwrap().unwrap();
+    until("急停回本机", || a.h.status().focus.is_none()).await;
+    let bad = std::net::TcpStream::connect(("127.0.0.1", info["port"].as_u64().unwrap() as u16)).unwrap();
+    {
+        use std::io::{BufRead, Write};
+        let mut w = &bad;
+        w.write_all(b"{\"token\":\"x\",\"cmd\":\"status\"}\n").unwrap();
+        let mut l = String::new();
+        std::io::BufReader::new(&bad).read_line(&mut l).unwrap();
+        assert!(l.contains("badToken"));
+    }
+    a.h.shutdown();
+    b.h.shutdown();
+}

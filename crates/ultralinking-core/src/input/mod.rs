@@ -114,6 +114,10 @@ impl Hub {
         *self.zones.write().unwrap() = z;
     }
 
+    pub fn zones(&self) -> Vec<Zone> {
+        self.zones.read().unwrap().clone()
+    }
+
     pub fn set_displays(&self, d: Vec<Display>) {
         *self.displays.write().unwrap() = d;
     }

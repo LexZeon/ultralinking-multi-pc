@@ -35,11 +35,20 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 
 | Command | What it does |
 |---|---|
-| `ultralinking devices` | List the computers (mock data in this prototype) |
+| `ultralinking devices` | List this computer and the paired ones |
 | `ultralinking layout` | Print the saved arrangement, or `null` |
 | `ultralinking layout path` | Print where the arrangement file lives |
 | `ultralinking layout set <file>` (or `-` for stdin) | Replace the arrangement; the panel picks it up next time it opens |
+| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are |
+| `ultralinking found` | Computers nearby that are not paired yet |
+| `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |
+| `ultralinking pair preset <code> [minutes]` | Run on the computer that will be paired *to*, by its owner: pre-approves one pairing with this code (default 10 minutes, used once) |
+| `ultralinking collab on\|off` | Turn shared control on or off |
+| `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
+| `ultralinking forget <id>` | Unpair a computer |
+
+Commands from `status` on talk to the running app over 127.0.0.1 with a token only the local user can read; if the app is not running they print `{"ok":false,"error":"notRunning"}`. Never pair a computer the person did not ask for, and never guess a code.
 
 Binary location: macOS `/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking` (or under `~/Applications`); Windows `%LOCALAPPDATA%\UltraLinking Multi PC\ultralinking.exe`.
 
-Planned, so agents can help people connect their computers: `pair <code>` to link a new computer, `collab on|off` to switch shared control on a running app, and an MCP server exposing the same actions. Until they exist, say so rather than guessing.
+Planned: an MCP server exposing the same actions.

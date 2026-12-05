@@ -5,8 +5,19 @@
 //!   ultralinking layout set <file|->     用 JSON 文件（或标准输入）替换布局，面板下次打开时生效
 //!   ultralinking layout path             布局文件的位置
 //!
-//! 以后会加：pair <code>（配对新电脑）、collab on|off（需要和正在运行的程序通信）、
-//! 以及同样能力的 MCP 服务，让 agent 帮用户连接各台电脑。
+//! 下面这些要和正在运行的程序通信（本机 127.0.0.1 + 令牌，见 core 的 control 模块）：
+//!   ultralinking status                  本机 id、协同开关、权限、键鼠在哪、光标位置
+//!   ultralinking found                   附近还没配对的电脑
+//!   ultralinking pair <id> <code> [--addr IP:PORT]   和附近的电脑配对（码显示在对方屏幕上）
+//!   ultralinking pair preset <code> [分钟] 本机先放好一次性配对码，下一次有电脑来配对时用它
+//!   ultralinking collab on|off           开关协同模式
+//!   ultralinking take <id>               键鼠直接交给某台电脑（地图总览里的「操控」）
+//!   ultralinking release                 键鼠回到本机（和 Ctrl+Alt+Esc 一样）
+//!   ultralinking forget <id>             忘掉一台电脑
+//!   ultralinking test push <side>        测试：假装光标从本机某条边推出去
+//!   ultralinking test move <dx> <dy>     测试：键鼠在别的电脑上时假装鼠标移动
+//!
+//! 以后会加同样能力的 MCP 服务。
 
 use std::{fs, io::Read, path::PathBuf};
 
@@ -30,8 +41,56 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy>");
     2
+}
+
+/// 发给正在运行的程序，打印回复
+fn live(cmd: &str, args: serde_json::Value) -> i32 {
+    let Some(dir) = config_dir() else { return 1 };
+    match ultralinking_core::control::request(&dir, cmd, args) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            if v.get("ok").and_then(|o| o.as_bool()) == Some(true) { 0 } else { 1 }
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({ "ok": false, "error": e }));
+            if e == "notRunning" {
+                eprintln!("UltraLinking Multi PC 没在运行，先打开它");
+            }
+            1
+        }
+    }
+}
+
+/// 配对：发起后等结果（最多 30 秒），成功时打印对方的设备信息
+fn pair(id: &str, code: &str, addr: Option<&str>) -> i32 {
+    use serde_json::json;
+    let Some(dir) = config_dir() else { return 1 };
+    let mut args = json!({ "id": id, "code": code });
+    if let Some(a) = addr {
+        args["addr"] = a.into();
+    }
+    if let Err(e) = ultralinking_core::control::request(&dir, "pair", args) {
+        println!("{}", json!({ "ok": false, "error": e }));
+        return 1;
+    }
+    let t = std::time::Instant::now();
+    while t.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let Ok(v) = ultralinking_core::control::request(&dir, "devices", json!({})) else { continue };
+        if let Some(d) = v["devices"].as_array().and_then(|a| a.iter().find(|d| d["id"] == id)) {
+            println!("{}", json!({ "ok": true, "device": d }));
+            return 0;
+        }
+        let st = ultralinking_core::control::request(&dir, "status", json!({})).unwrap_or_default();
+        if st["status"]["pairing"].is_null() && t.elapsed() > std::time::Duration::from_secs(3) {
+            println!("{}", json!({ "ok": false, "error": "pairFailed" }));
+            return 1;
+        }
+    }
+    println!("{}", json!({ "ok": false, "error": "timeout" }));
+    1
 }
 
 pub fn main(args: &[String]) -> i32 {
@@ -107,6 +166,33 @@ pub fn main(args: &[String]) -> i32 {
                     1
                 }
             }
+        }
+        ["status"] => live("status", serde_json::json!({})),
+        ["found"] => live("found", serde_json::json!({})),
+        ["pair", "preset", code, rest @ ..] => {
+            let Some(dir) = config_dir() else { return 1 };
+            let minutes = rest.first().and_then(|m| m.parse().ok()).unwrap_or(10);
+            match ultralinking_core::control::preset_pair_code(&dir, code, minutes) {
+                Ok(()) => {
+                    println!("{}", serde_json::json!({ "ok": true, "minutes": minutes }));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        ["pair", id, code] => pair(id, code, None),
+        ["pair", id, code, "--addr", addr] => pair(id, code, Some(addr)),
+        ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
+        ["take", id] => live("take", serde_json::json!({ "id": id })),
+        ["release"] => live("release", serde_json::json!({})),
+        ["forget", id] => live("forget", serde_json::json!({ "id": id })),
+        ["test", "push", side] => live("testPush", serde_json::json!({ "side": side })),
+        ["test", "move", dx, dy] => {
+            let (Ok(dx), Ok(dy)) = (dx.parse::<f64>(), dy.parse::<f64>()) else { return usage() };
+            live("testMove", serde_json::json!({ "dx": dx, "dy": dy }))
         }
         _ => usage(),
     }

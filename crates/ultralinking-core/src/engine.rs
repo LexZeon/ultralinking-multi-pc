@@ -39,11 +39,13 @@ pub struct Config {
     pub clipboard: bool,
     pub platform: Arc<dyn Platform>,
     pub notify: Box<dyn Fn(Notice) + Send + Sync>,
+    /// 本机控制接口（127.0.0.1，令牌在 dir/control.json），给命令行和 agent 用
+    pub control: bool,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true }
     }
 }
 
@@ -120,6 +122,9 @@ enum Cmd {
     Forget(String),
     TakeControl(String),
     RequestPermissions,
+    Release,
+    TestPush(crate::geometry::Side),
+    TestMove(f64, f64),
     Seen(Seen),
     Shutdown,
 }
@@ -128,6 +133,7 @@ enum Cmd {
 pub struct Handle {
     tx: UnboundedSender<Ev>,
     shared: Arc<Mutex<Shared>>,
+    platform: Arc<dyn Platform>,
 }
 
 impl Handle {
@@ -182,6 +188,22 @@ impl Handle {
     }
     pub fn shutdown(&self) {
         self.cmd(Cmd::Shutdown)
+    }
+    /// 和急停一样：键鼠回到本机
+    pub fn release(&self) {
+        self.cmd(Cmd::Release)
+    }
+    /// 本机光标位置（系统坐标）
+    pub fn cursor(&self) -> (i32, i32) {
+        self.platform.cursor()
+    }
+    /// 测试用：假装光标从本机某条通往别的电脑的边推出去（走和真实钩子相同的路径）
+    pub fn test_push(&self, side: crate::geometry::Side) {
+        self.cmd(Cmd::TestPush(side))
+    }
+    /// 测试用：键鼠在别的电脑上时，假装鼠标移动了 (dx, dy) 原生单位
+    pub fn test_move(&self, dx: f64, dy: f64) {
+        self.cmd(Cmd::TestMove(dx, dy))
     }
 }
 
@@ -314,6 +336,17 @@ fn confirm(key: &[u8], hh: &[u8], role: &str) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
+/// 本机用户可以用命令行预先放一个配对码（`ultralinking pair preset <code>`），
+/// 下一次别的电脑来配对时用它代替随机码，用过即删。码只能本机写入，等于本机用户事先同意。
+fn preset_code(dir: &std::path::Path) -> Option<String> {
+    let path = dir.join("pair-preset.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let code = v.get("code")?.as_str()?.to_string();
+    let until = v.get("untilMs")?.as_u64()?;
+    (until > now_ms() && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
+}
+
 fn new_code() -> String {
     // 只在调试版里：真机自动化测试用固定的码，发布版忽略
     #[cfg(debug_assertions)]
@@ -372,6 +405,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let clip = cfg.clipboard.then(|| clipboard_thread(ev_tx.clone()));
     let injector = Injector::new(cfg.platform.clone());
+    let (platform, control, dir) = (cfg.platform.clone(), cfg.control, cfg.dir.clone());
     let mut e = Engine {
         me,
         private: Arc::new(private),
@@ -419,7 +453,13 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     e.ensure_input(false);
     e.publish();
     tokio::spawn(e.run(ev_rx));
-    Ok(Handle { tx: ev_tx, shared })
+    let h = Handle { tx: ev_tx, shared, platform };
+    if control {
+        if let Err(e) = crate::control::serve(h.clone(), &dir).await {
+            log::warn!("本机控制接口没起来：{e}");
+        }
+    }
+    Ok(h)
 }
 
 fn clipboard_thread(ev: UnboundedSender<Ev>) -> std::sync::mpsc::Sender<ClipReq> {
@@ -871,6 +911,28 @@ impl Engine {
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: self.permission });
             }
+            Cmd::Release => self.release_local(None),
+            Cmd::TestPush(side) => {
+                if let Some(z) = self.hub.zones().into_iter().find(|z| z.side == side) {
+                    let along = (z.from + z.to) / 2;
+                    let (x, y) = match side {
+                        crate::geometry::Side::Left | crate::geometry::Side::Right => (z.at, along),
+                        _ => (along, z.at),
+                    };
+                    let (dx, dy) = match side {
+                        crate::geometry::Side::Left => (-4.0, 0.0),
+                        crate::geometry::Side::Right => (4.0, 0.0),
+                        crate::geometry::Side::Top => (0.0, -4.0),
+                        crate::geometry::Side::Bottom => (0.0, 4.0),
+                    };
+                    self.hub.on_motion(x, y, dx, dy);
+                }
+            }
+            Cmd::TestMove(dx, dy) => {
+                if self.hub.grabbed() {
+                    self.hub.on_motion(0, 0, dx, dy);
+                }
+            }
             Cmd::Seen(s) => self.on_seen(s),
             Cmd::Shutdown => {}
         }
@@ -1190,7 +1252,7 @@ impl Engine {
             self.conns.remove(&conn);
             return;
         }
-        let code = new_code();
+        let code = preset_code(&self.cfg.dir).unwrap_or_else(new_code);
         let hh = self.conns[&conn].hh.clone();
         let (spake, msg) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric(&spake2::Password::new(code.as_bytes()), &spake2::Identity::new(&hh));
         let c = &self.conns[&conn];
