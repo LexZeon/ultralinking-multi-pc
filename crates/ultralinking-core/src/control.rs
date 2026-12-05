@@ -78,7 +78,7 @@ fn handle(h: &Handle, cmd: &str, a: Value) -> Value {
     match cmd {
         "status" => {
             let (x, y) = h.cursor();
-            json!({ "ok": true, "status": h.status(), "cursor": [x, y] })
+            json!({ "ok": true, "status": h.status(), "cursor": [x, y], "edges": h.edges() })
         }
         "devices" => json!({ "ok": true, "devices": h.devices() }),
         "found" => json!({ "ok": true, "found": h.found() }),

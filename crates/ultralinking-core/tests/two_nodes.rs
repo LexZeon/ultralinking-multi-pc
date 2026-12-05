@@ -377,3 +377,34 @@ async fn stale_sample_layout_is_replaced_on_pair() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 第三台只和中间那台配对：它发来的排列里没有第一台，中间那台要把第一台留住
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn third_computer_keeps_existing_neighbours() {
+    use ultralinking_core::geometry::Side;
+    let a = node("A", tmpdir("ka"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir("kb"), vec![disp("1", 1280, 720, 0, 0, 1.0)], "macos").await;
+    let c = node("C", tmpdir("kc"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await; // B 放在 A 右边
+    let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
+    pair(&c, &a).await; // C 发起：它的排列里只有 C 和 A
+    let ids = |n: &Node| -> Vec<String> {
+        n.h.layout().unwrap_or_default()["devices"].as_array().map(|v| v.iter().map(|d| d["id"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default()
+    };
+    until("A 的排列有三台", || { let v = ids(&a); v.contains(&aid) && v.contains(&bid) && v.contains(&cid) }).await;
+    until("B、C 也同步到三台", || ids(&b).len() == 3 && ids(&c).len() == 3).await;
+    // A 右边仍通 B，左边通 C
+    for (side, want) in [(Side::Right, bid.clone()), (Side::Left, cid.clone())] {
+        until("A 推边交接", || {
+            a.h.test_push(side);
+            std::thread::sleep(Duration::from_millis(20));
+            a.h.status().focus.as_deref() == Some(want.as_str())
+        })
+        .await;
+        a.h.release();
+        until("回本机", || a.h.status().focus.is_none()).await;
+    }
+    for n in [&a, &b, &c] {
+        n.h.shutdown();
+    }
+}

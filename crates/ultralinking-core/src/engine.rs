@@ -111,6 +111,7 @@ struct Shared {
     found: Vec<FoundView>,
     layout: Option<serde_json::Value>,
     status: Status,
+    edges: Vec<serde_json::Value>,
 }
 
 enum Cmd {
@@ -192,6 +193,10 @@ impl Handle {
     /// 和急停一样：键鼠回到本机
     pub fn release(&self) {
         self.cmd(Cmd::Release)
+    }
+    /// 本机现在通往别的电脑的边（诊断用：推边没反应时先看这里）
+    pub fn edges(&self) -> Vec<serde_json::Value> {
+        self.shared.lock().unwrap().edges.clone()
     }
     /// 本机光标位置（系统坐标）
     pub fn cursor(&self) -> (i32, i32) {
@@ -610,11 +615,16 @@ impl Engine {
     /// 重新计算本机通往别的电脑的边，交给钩子
     fn refresh_zones(&self) {
         if !self.collab || !self.input_ok {
+            self.shared.lock().unwrap().edges.clear();
             self.hub.set_zones(vec![]);
             return;
         }
         let sessions = &self.sessions;
         let z = self.world().zones(&self.me.id, &|d| sessions.contains_key(d));
+        self.shared.lock().unwrap().edges = z
+            .iter()
+            .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev }))
+            .collect();
         self.hub.set_zones(z);
     }
 
@@ -1067,9 +1077,10 @@ impl Engine {
             Msg::Layout { rev, json } => {
                 if rev > self.rev {
                     if let Ok(v) = serde_json::from_str(&json) {
-                        self.layout = v;
+                        let old = std::mem::replace(&mut self.layout, v);
                         self.rev = rev;
                         self.store.save_layout(&self.layout);
+                        self.keep_missing(&old);
                         self.refresh_zones();
                         self.notify(Notice::Layout);
                     }
@@ -1423,6 +1434,48 @@ impl Engine {
         let right = w.rects.iter().map(|r| r.x + r.w).max().unwrap_or(0);
         if let Some(list) = self.layout.get_mut("devices").and_then(|d| d.as_array_mut()) {
             list.push(serde_json::json!({ "id": self.me.id, "x": right, "y": 0, "pose": null }));
+        }
+    }
+
+    /// 收到别的电脑的新排列时，它可能不认识我配对过的某台电脑（比如第三台只和我配了对），
+    /// 新排列里就没有那台。把它按原来相对本机的位置补回去；补回去会压到别的屏就重新找空位。
+    fn keep_missing(&mut self, old: &serde_json::Value) {
+        let entries = |l: &serde_json::Value| -> Vec<serde_json::Value> { l.get("devices").and_then(|d| d.as_array()).cloned().unwrap_or_default() };
+        let pos = |e: &serde_json::Value| (e.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0), e.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0));
+        let id_of = |e: &serde_json::Value| e.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (olds, news) = (entries(old), entries(&self.layout));
+        let missing: Vec<serde_json::Value> =
+            olds.iter().filter(|e| self.trusted.contains_key(&id_of(e)) && !news.iter().any(|n| id_of(n) == id_of(e))).cloned().collect();
+        if missing.is_empty() || self.layout.get("devices").is_none() {
+            return;
+        }
+        let me_old = olds.iter().find(|e| id_of(e) == self.me.id).map(pos);
+        let me_new = news.iter().find(|e| id_of(e) == self.me.id).map(pos);
+        let mut redo = Vec::new();
+        for mut e in missing {
+            let id = id_of(&e);
+            if let (Some((ox, oy)), Some((nx, ny))) = (me_old, me_new) {
+                let (x, y) = pos(&e);
+                e["x"] = (x - ox + nx).into();
+                e["y"] = (y - oy + ny).into();
+            }
+            if let Some(list) = self.layout.get_mut("devices").and_then(|d| d.as_array_mut()) {
+                list.push(e);
+            }
+            let w = self.world();
+            let overlaps = w.rects.iter().filter(|a| a.dev == id).any(|a| {
+                w.rects.iter().any(|b| b.dev != id && a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y)
+            });
+            if overlaps {
+                if let Some(list) = self.layout.get_mut("devices").and_then(|d| d.as_array_mut()) {
+                    list.retain(|x| id_of(x) != id);
+                }
+                redo.push(id);
+            }
+        }
+        self.on_cmd(Cmd::SetLayout(self.layout.clone()));
+        for id in redo {
+            self.place_new(&id);
         }
     }
 
