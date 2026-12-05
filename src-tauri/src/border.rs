@@ -9,6 +9,8 @@ use ultralinking_core::Notice;
 struct State {
     watched: Vec<String>,
     controlled: Option<String>,
+    /// 本机的键鼠交给了哪台电脑（光标在本机藏起来了，要告诉人它去哪了、怎么回来）
+    away: Option<String>,
     /// 当前开着的边框窗口
     labels: Vec<String>,
     text: String,
@@ -27,16 +29,19 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
     match n {
         Some(Notice::Watched { names }) => st.watched = names,
         Some(Notice::ControlledBy { name, .. }) => st.controlled = name,
+        Some(Notice::Focus { dev, name }) => st.away = dev.map(|d| name.unwrap_or(d)),
         _ => {}
     }
     let lang = app.state::<crate::AppState>().lang.lock().unwrap().clone();
     let t = |k: &str| crate::i18n::t(&lang, k);
-    let text = match (&st.controlled, st.watched.is_empty()) {
-        (Some(c), _) => t("borderControlled").replace("{name}", c),
-        (None, false) => t("borderWatched").replace("{names}", &st.watched.join("、")),
-        (None, true) => String::new(),
+    let keys = if cfg!(target_os = "macos") { "Ctrl+Option+Esc" } else { "Ctrl+Alt+Esc" };
+    // away：只亮顶上那枚说明，不亮整圈（本机没有被别人操作）
+    let (text, hint, away) = match (&st.controlled, &st.away, st.watched.is_empty()) {
+        (Some(c), _, _) => (t("borderControlled").replace("{name}", c), t("borderHint"), false),
+        (None, Some(a), _) => (t("borderAway").replace("{name}", a), t("borderAwayHint").replace("{keys}", keys), true),
+        (None, None, false) => (t("borderWatched").replace("{names}", &st.watched.join("、")), t("borderHint"), false),
+        (None, None, true) => (String::new(), String::new(), false),
     };
-    let hint = t("borderHint");
     if text.is_empty() {
         for l in st.labels.drain(..) {
             if let Some(w) = app.get_webview_window(&l) {
@@ -90,7 +95,7 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
             let _ = w.set_size(tauri::PhysicalSize::new(d.width, d.height));
         }
         let _ = w.set_ignore_cursor_events(true);
-        let _ = w.eval(format!("window.setBorder && setBorder({}, {})", js_str(&text), js_str(&hint)));
+        let _ = w.eval(format!("window.setBorder && setBorder({}, {}, {})", js_str(&text), js_str(&hint), away));
         let _ = w.show();
     }
     st.labels = want;

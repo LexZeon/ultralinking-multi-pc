@@ -273,7 +273,8 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             // 配对成功会自动打开协同模式
             Notice::PairDone { ok: true, .. } => reflect_collab(&h, true),
             // 被看、被操控时在本机屏幕四周亮一圈边框
-            Notice::Watched { .. } | Notice::ControlledBy { .. } => border::update(&h, Some(n2)),
+            // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
+            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             _ => {}

@@ -23,6 +23,9 @@
   .hint { opacity: .78; font-weight: 400; }
   @keyframes breathe { 50% { opacity: .62; } }
   @keyframes blink { 50% { opacity: .35; } }
+  /* 键鼠在别的电脑上：不亮整圈，只在顶上放一枚灰色说明，光标藏起来时人也知道去哪了、怎么回来 */
+  body.away .ring { display: none; }
+  body.away .pill { background: rgb(28 28 30 / .86); }
   @media (prefers-reduced-motion: reduce) { .ring, .dot { animation: none; } }
 </style>
 </head>
@@ -30,7 +33,8 @@
   <div class="ring"></div>
   <div class="pill"><span class="dot"></span><span id="text"></span><span class="hint" id="hint"></span></div>
   <script>
-    window.setBorder = (text, hint) => {
+    window.setBorder = (text, hint, away) => {
+      document.body.classList.toggle("away", !!away);
       document.getElementById("text").textContent = text;
       document.getElementById("hint").textContent = hint;
     };

@@ -131,6 +131,8 @@
   "borderWatched": "{names} 正在查看本机屏幕",
   "borderControlled": "「{name}」正在操作本机",
   "borderHint": "关掉协同模式即可停止",
+  "borderAway": "键盘和鼠标在「{name}」上",
+  "borderAwayHint": "按 {keys} 回到本机",
   "permBlocked": "被阻止",
   "permInput": "键盘和鼠标",
   "permInputWinWhy": "Windows 上不需要额外授权。",
