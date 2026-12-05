@@ -104,6 +104,8 @@ function syncNow() {
     const w = r.w * v.scale;
     const h = r.h * v.scale;
     const visible = x < box.width && y < box.height && x + w > 0 && y + h > 0 && w > 24;
+    // 那台电脑回来了：「不在线」的提示要消失
+    if (tl.err === "offline" && tl.online) (tl.err = null), showErr(tl);
     if (!on || !visible || !tl.online || tl.err) {
       stop(tl);
       continue;
@@ -176,7 +178,7 @@ function showErr(tl) {
   tl.el.classList.toggle("live-err", !!text);
 }
 
-const ERR_TEXT = { collabOff: "liveErrCollab", permission: "liveErrPerm", offline: "liveErrOffline", noDisplay: "liveErr" };
+const ERR_TEXT = { collabOff: "liveErrCollab", permission: "liveErrPerm", offline: "liveErrOffline", noDisplay: "liveErr", oldVersion: "liveErrOld" };
 const deviceName = (id) => ctx.devices().find((d) => d.id === id)?.name ?? id;
 
 // 核心库的通知
@@ -247,7 +249,8 @@ function buildViewer() {
   $("v-out").addEventListener("click", () => zoomAt(1 / 1.5));
   $("v-fit").addEventListener("click", fit);
   $("v-take").addEventListener("click", () => ctx.control(viewer.dev));
-  v.addEventListener("pointerdown", (e) => e.stopPropagation()); // 不让地图跟着平移
+  // 看屏里的鼠标、滚轮、按键都不能漏到下面的地图上（否则地图跟着平移、缩放）
+  for (const t of ["pointerdown", "wheel", "keydown", "keyup"]) v.addEventListener(t, (e) => e.stopPropagation());
   const c = $("vcanvas");
   c.addEventListener("pointerdown", onDown);
   c.addEventListener("pointermove", onMove);

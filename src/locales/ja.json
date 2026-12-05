@@ -132,5 +132,6 @@
   "permBlocked": "ブロック中",
   "permInput": "キーボードとマウス",
   "permInputWinWhy": "Windows では追加の許可は不要です。",
-  "permNotNeeded": "不要"
+  "permNotNeeded": "不要",
+  "liveErrOld": "「{name}」は旧バージョンです。更新すると画面を表示できます"
 }

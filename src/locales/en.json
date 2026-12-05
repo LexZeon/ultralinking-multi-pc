@@ -132,5 +132,6 @@
   "permBlocked": "Blocked",
   "permInput": "Keyboard and Mouse",
   "permInputWinWhy": "No extra permission needed on Windows.",
-  "permNotNeeded": "Not needed"
+  "permNotNeeded": "Not needed",
+  "liveErrOld": "“{name}” runs an older version; update it to see its screen"
 }

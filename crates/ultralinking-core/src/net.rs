@@ -176,7 +176,14 @@ impl LinkReader {
                 if self.plain.len() >= 4 + n {
                     let m = Msg::decode(&self.plain[4..4 + n]);
                     self.plain.drain(..4 + n);
-                    return m;
+                    match m {
+                        Ok(m) => return Ok(m),
+                        // 新版本才有的消息：跳过，不断开（长度在帧头里，后面的消息不受影响）
+                        Err(e) => {
+                            log::debug!("跳过不认识的消息：{e}");
+                            continue;
+                        }
+                    }
                 }
             }
             read_frame(&mut self.r, &mut self.frame).await?;

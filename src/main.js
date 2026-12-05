@@ -248,7 +248,7 @@ function setupMap() {
     place();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.target.closest("input, select, textarea") || live.isOpen()) return;
+    if (e.target.closest("input, select, textarea, #viewer") || live.isOpen()) return;
     if (e.key === "+" || e.key === "=") zoomAt(1.25);
     else if (e.key === "-") zoomAt(0.8);
     else if (e.key === "0") $("zoom-fit").click();

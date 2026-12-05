@@ -4,7 +4,9 @@ use crate::geometry::Display;
 use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 1;
+/// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
+pub const VERSION: u16 = 2;
+pub const VERSION_WATCH: u16 = 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
