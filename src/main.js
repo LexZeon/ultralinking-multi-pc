@@ -301,7 +301,7 @@ function build() {
     const inch = inches(s);
     const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${d.online ? "" : " · " + t("offline")}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${d.online ? "" : " · " + offlineText(d)}`;
     // 右下角的把手：拖动调大小（保持比例），双击恢复实际大小。只在排列页、选中的电脑上出现
     const grip = document.createElement("span");
     grip.className = "grip";
@@ -484,6 +484,16 @@ async function controlFromMap(dev) {
   // 不受「挨着才互联」的限制：键鼠直接跳过去，急停键回来
   api.takeControl(dev);
   showToast((wasOff ? t("collabAutoOn") : "") + t("controlSent", { name: d.name, key: escKey() }), 5000);
+}
+
+// 「离线 · 12 分钟前」：核心库知道上次在线时间（lastSeen，毫秒）时带上
+function offlineText(d) {
+  if (!d.lastSeen) return t("offline");
+  const mins = Math.round((d.lastSeen - Date.now()) / 60000);
+  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: "auto" });
+  const ago =
+    mins > -60 ? rtf.format(mins, "minute") : mins > -60 * 24 ? rtf.format(Math.round(mins / 60), "hour") : rtf.format(Math.round(mins / 1440), "day");
+  return `${t("offline")} · ${ago}`;
 }
 
 function isMac() {
@@ -698,7 +708,7 @@ function deviceRow(d) {
   li.classList.toggle("selected", selected.has(d.id));
   li.tabIndex = 0;
   li.setAttribute("aria-selected", String(selected.has(d.id)));
-  li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${t(d.online ? "online" : "offline")}"></span>`;
+  li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${d.online ? t("online") : offlineText(d)}"></span>`;
   li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
   if (d.displays.length > 1) {
