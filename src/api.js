@@ -176,3 +176,100 @@ export async function finishOnboarding() {
   if (inTauri) return tauri.core.invoke("finish_onboarding");
   store.set("ul.onboarded", "1");
 }
+
+// —— 看屏（总览的实时画面） ——
+// 每帧：head = { dev, display, seq, w, h, region, cursor }，blob = JPEG
+export function subscribeFrames(cb) {
+  if (inTauri) {
+    const ch = new tauri.core.Channel();
+    ch.onmessage = (msg) => {
+      const buf = msg instanceof ArrayBuffer ? new Uint8Array(msg) : ArrayBuffer.isView(msg) ? new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength) : new Uint8Array(msg);
+      const n = buf[0] | (buf[1] << 8);
+      const head = JSON.parse(new TextDecoder().decode(buf.subarray(2, 2 + n)));
+      cb(head, new Blob([buf.subarray(2 + n)], { type: "image/jpeg" }));
+    };
+    tauri.core.invoke("subscribe_frames", { channel: ch });
+    return;
+  }
+  previewFrames.cb = cb;
+}
+export async function watchScreen(dev, display, want) {
+  if (inTauri) return tauri.core.invoke("watch_screen", { dev, display, want });
+  previewWatch(dev, display, want);
+}
+export async function unwatchScreen(dev, display) {
+  if (inTauri) return tauri.core.invoke("unwatch_screen", { dev, display });
+  previewFrames.watching.delete(`${dev}/${display}`);
+}
+export async function frameAck(dev, display) {
+  if (inTauri) return tauri.core.invoke("frame_ack", { dev, display });
+}
+// 在总览画面上直接操作：{type:"point",display,nx,ny} / {type:"button",b,down} / {type:"wheel",dx,dy} / {type:"key",hid,down} / {type:"end"}
+export async function viewInput(dev, input) {
+  if (inTauri) return tauri.core.invoke("view_input", { dev, input });
+  if (input.type === "point") previewFrames.cursor[dev] = [input.nx, input.ny];
+}
+export async function screenPermission(prompt) {
+  if (inTauri) return tauri.core.invoke("screen_permission", { prompt });
+  return true;
+}
+export async function openScreenSettings() {
+  if (inTauri) return tauri.core.invoke("open_screen_settings");
+}
+
+// 浏览器预览：没有真的电脑，画一幅会动的「桌面」代替（窗口、时钟、光标），按请求的区域和大小出图
+const previewFrames = { cb: null, watching: new Map(), cursor: {}, timer: 0 };
+function previewWatch(dev, display, want) {
+  previewFrames.watching.set(`${dev}/${display}`, { dev, display, want });
+  if (previewFrames.timer) return;
+  previewFrames.timer = setInterval(async () => {
+    for (const w of [...previewFrames.watching.values()]) {
+      const d = MOCK_DEVICES.find((x) => x.id === w.dev) ?? stressDevices(1)[0];
+      const s = d.displays.find((x) => x.id === w.display) ?? d.displays[0];
+      const blob = await fakeDesktop(d, s, w.want, previewFrames.cursor[w.dev]);
+      const r = w.want.region ?? [0, 0, 1, 1];
+      const k = Math.min(w.want.maxW / (s.width * r[2]), w.want.maxH / (s.height * r[3]), 1);
+      previewFrames.cb?.({ dev: w.dev, display: w.display, seq: 0, w: Math.round(s.width * r[2] * k), h: Math.round(s.height * r[3] * k), region: w.want.region, cursor: previewFrames.cursor[w.dev] ?? [0.62, 0.48] }, blob);
+    }
+  }, 200);
+}
+
+async function fakeDesktop(d, s, want, cursor) {
+  const r = want.region ?? [0, 0, 1, 1];
+  const k = Math.min(want.maxW / (s.width * r[2]), want.maxH / (s.height * r[3]), 1);
+  const W = Math.max(1, Math.round(s.width * r[2] * k));
+  const H = Math.max(1, Math.round(s.height * r[3] * k));
+  const c = new OffscreenCanvas(W, H);
+  const g = c.getContext("2d");
+  // 整块屏的坐标系：先移到所看的区域
+  const S = W / (s.width * r[2]);
+  g.scale(S, S);
+  g.translate(-r[0] * s.width, -r[1] * s.height);
+  const hue = (d.id.length * 47 + s.width) % 360;
+  const bg = g.createLinearGradient(0, 0, s.width, s.height);
+  bg.addColorStop(0, `hsl(${hue} 60% 72%)`);
+  bg.addColorStop(1, `hsl(${(hue + 60) % 360} 55% 48%)`);
+  g.fillStyle = bg;
+  g.fillRect(0, 0, s.width, s.height);
+  const u = s.width / 100;
+  const win = (x, y, w, h, title) => {
+    g.fillStyle = "rgba(0,0,0,.18)";
+    g.fillRect(x * u + u * 0.4, y * u + u * 0.6, w * u, h * u);
+    g.fillStyle = "#fbfbfd";
+    g.fillRect(x * u, y * u, w * u, h * u);
+    g.fillStyle = "#ececf0";
+    g.fillRect(x * u, y * u, w * u, 3 * u);
+    g.fillStyle = "#333";
+    g.font = `${1.5 * u}px -apple-system, Segoe UI, sans-serif`;
+    g.fillText(title, (x + 1.5) * u, (y + 2) * u);
+    g.fillStyle = "#c9c9d1";
+    for (let i = 0; i < Math.floor(h / 3) - 2; i++) g.fillRect((x + 2) * u, (y + 5.5 + i * 2.6) * u, (w - 4 - ((i * 7) % 11)) * u, 0.9 * u);
+  };
+  win(8, 8, 46, 30, d.name);
+  win(40, 20, 50, 32, d.os === "macos" ? "Finder" : "Explorer");
+  const now = new Date();
+  g.fillStyle = "rgba(255,255,255,.9)";
+  g.font = `200 ${6 * u}px -apple-system, Segoe UI, sans-serif`;
+  g.fillText(now.toLocaleTimeString(), 6 * u, (s.height / u - 6) * u);
+  return c.convertToBlob({ type: "image/jpeg", quality: 0.8 });
+}

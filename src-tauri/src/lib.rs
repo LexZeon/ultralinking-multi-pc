@@ -11,7 +11,11 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, Wry,
 };
+use ultralinking_core::engine::{FrameOut, ViewInput};
+use ultralinking_core::screen::Want;
 use ultralinking_core::{DeviceView, FoundView, Handle, Notice, Status};
+
+mod border;
 
 /// 布局按原样存取（JSON）。v2：{"version":2,"devices":[{"id","x","y","pose":null}],"links":{...},"rev":...}，
 /// pose 留给 VR/AR 版放三维位置和朝向；rev 由核心库维护，用于多台电脑之间同步。
@@ -153,6 +157,69 @@ fn finish_onboarding(app: AppHandle) {
     }
 }
 
+// —— 看屏（总览里的实时画面） ——
+
+/// 面板订阅画面。每帧一条二进制消息：2 字节头长度（小端）+ JSON 头 + JPEG。
+/// 走 Channel 的原始字节，不转 base64，30 帧/秒也不卡界面线程。
+#[tauri::command]
+fn subscribe_frames(app: AppHandle, channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>) {
+    let Some(e) = engine(&app) else { return };
+    e.set_frame_sink(Some(std::sync::Arc::new(move |f: FrameOut| {
+        let head = serde_json::json!({
+            "dev": f.dev, "display": f.display, "seq": f.frame.seq, "w": f.frame.w, "h": f.frame.h,
+            "region": f.frame.region, "cursor": f.frame.cursor,
+        })
+        .to_string();
+        let mut buf = Vec::with_capacity(2 + head.len() + f.frame.jpeg.len());
+        buf.extend_from_slice(&(head.len() as u16).to_le_bytes());
+        buf.extend_from_slice(head.as_bytes());
+        buf.extend_from_slice(&f.frame.jpeg);
+        let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(buf));
+    })));
+}
+
+#[tauri::command]
+fn watch_screen(app: AppHandle, dev: String, display: String, want: Want) {
+    if let Some(e) = engine(&app) {
+        e.watch(&dev, &display, want);
+    }
+}
+
+#[tauri::command]
+fn unwatch_screen(app: AppHandle, dev: String, display: String) {
+    if let Some(e) = engine(&app) {
+        e.unwatch(&dev, &display);
+    }
+}
+
+#[tauri::command]
+fn frame_ack(app: AppHandle, dev: String, display: String) {
+    if let Some(e) = engine(&app) {
+        e.frame_ack(&dev, &display);
+    }
+}
+
+/// 在总览画面上直接操作那台电脑
+#[tauri::command]
+fn view_input(app: AppHandle, dev: String, input: ViewInput) {
+    if let Some(e) = engine(&app) {
+        e.view_input(&dev, input);
+    }
+}
+
+/// 本机能否截屏（Mac：屏幕录制）。prompt=true：用户刚打开「实时画面」，请求权限
+#[tauri::command]
+fn screen_permission(app: AppHandle, prompt: bool) -> bool {
+    engine(&app).map(|e| e.screen_permission(prompt)).unwrap_or(false)
+}
+
+/// Mac：打开「屏幕与系统录音」设置页
+#[tauri::command]
+fn open_screen_settings() {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
+}
+
 /// Mac：打开「辅助功能」设置页
 #[tauri::command]
 fn open_permission_settings() {
@@ -205,6 +272,11 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PairCode { .. } => show_panel(&h),
             // 配对成功会自动打开协同模式
             Notice::PairDone { ok: true, .. } => reflect_collab(&h, true),
+            // 被看、被操控时在本机屏幕四周亮一圈边框
+            // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
+            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } => border::update(&h, Some(n2)),
+            // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
+            Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             _ => {}
         });
         let _ = handle.emit("engine", n);
@@ -278,6 +350,8 @@ fn show_panel(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
+        // 必须是第一个插件：第二份进程启动时直接退出，把面板交给已经在跑的那份（不然会抢走本机控制接口）
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_panel(app)))
         .manage(AppState {
             lang: Mutex::new(i18n::system_lang()),
             items: Mutex::new(None),
@@ -303,6 +377,13 @@ pub fn run() {
             request_permissions,
             needs_onboarding,
             finish_onboarding,
+            subscribe_frames,
+            watch_screen,
+            unwatch_screen,
+            frame_ack,
+            view_input,
+            screen_permission,
+            open_screen_settings,
             firewall_status,
             fix_firewall
         ])

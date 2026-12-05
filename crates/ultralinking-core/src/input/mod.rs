@@ -118,6 +118,10 @@ impl Hub {
         self.zones.read().unwrap().clone()
     }
 
+    pub fn displays(&self) -> Vec<Display> {
+        self.displays.read().unwrap().clone()
+    }
+
     pub fn set_displays(&self, d: Vec<Display>) {
         *self.displays.write().unwrap() = d;
     }
@@ -261,6 +265,14 @@ impl Injector {
         self.leaving = false;
         self.p.show_cursor();
         self.p.inject_move(x, y, 0, 0, self.buttons);
+    }
+
+    /// 总览画面上直接操作：光标跳到绝对位置（按着的键保持，Mac 上会变成拖动）
+    pub fn point(&mut self, x: i32, y: i32) {
+        let (ox, oy) = self.pos();
+        self.pos = (x as f64, y as f64);
+        self.leaving = false;
+        self.p.inject_move(x, y, x - ox, y - oy, self.buttons);
     }
 
     pub fn motion(&mut self, displays: &[Display], dx: f32, dy: f32) -> Option<Push> {

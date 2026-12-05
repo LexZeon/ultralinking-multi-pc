@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
+use windows_sys::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, EnumDisplayMonitors, GetDeviceCaps, GetMonitorInfoW, HDC, HMONITOR, HORZSIZE, MONITORINFO, MONITORINFOEXW, VERTSIZE};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
@@ -198,6 +198,17 @@ impl Platform for Win {
                 let (mut dx, mut dy) = (96u32, 96u32);
                 unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
                 let (w, hgt) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+                // 实际物理尺寸（显示器 EDID 报的毫米数）；拿不到就按缩放估计。排列默认按它显示真实大小
+                let real = unsafe {
+                    let dc = CreateDCW(std::ptr::null(), mi.szDevice.as_ptr(), std::ptr::null(), std::ptr::null());
+                    if dc.is_null() {
+                        None
+                    } else {
+                        let r = (GetDeviceCaps(dc, HORZSIZE as i32), GetDeviceCaps(dc, VERTSIZE as i32));
+                        DeleteDC(dc);
+                        (r.0 > 50 && r.1 > 30).then_some([r.0 as u32, r.1 as u32])
+                    }
+                };
                 let mm = |px: u32| (px as f64 / dx.max(1) as f64 * 25.4).round() as u32;
                 Display {
                     name: id.replace("DISPLAY", "Display "),
@@ -206,7 +217,7 @@ impl Platform for Win {
                     height: hgt,
                     x: r.left,
                     y: r.top,
-                    physical_mm: [mm(w), mm(hgt)],
+                    physical_mm: real.unwrap_or([mm(w), mm(hgt)]),
                     scale: dx as f64 / 96.0,
                 }
             })

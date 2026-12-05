@@ -1,9 +1,10 @@
 // 布局计算：吸附、重叠检测、连通性、邻接边。
-// 排列的单位是「显示器」。一台电脑自己的几块屏之间的相对位置来自它的系统设置，
-// 所以拖动其中一块时，这台电脑的所有屏一起移动；跨电脑的鼠标路线按每块屏的边计算。
-// 坐标都是虚拟桌面像素，和真实分辨率一致。
+// 排列的单位是「显示器」，每块屏单独摆放（同一台电脑的几块屏也能分开挪）。
+// v3：屏默认按实际物理大小显示（1 单位 = 0.25 毫米，数值和像素差不多），用户可以单独调大小。
+// 跨电脑的鼠标路线按每块屏的边计算，核心库（geometry.rs）按同样的规则换算回各自的像素。
 
-export const MIN_OVERLAP = 100; // 两块屏至少要共享这么多像素的边，光标才能穿过去
+export const MIN_OVERLAP = 100; // 两块屏至少要共享这么多单位的边，光标才能穿过去
+export const UNITS_PER_MM = 4;
 
 export function overlaps(a, b) {
   return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
@@ -13,16 +14,79 @@ function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
 
-// 把设备列表 + 每台电脑的偏移量，展开成一块块显示器矩形
-export function displayRects(devices, offsets) {
+// 一块屏的实际大小（排列单位）。系统报的物理尺寸不可信（0、比例对不上）时按「1 逻辑点 ≈ 0.25 毫米」估。
+// 和 geometry.rs 的 base_size 一致。
+export function baseSize(s) {
+  const [pw, ph] = s.physicalMm ?? [0, 0];
+  const ar = Math.max(1, s.height) / Math.max(1, s.width);
+  const trusted = pw >= 80 && ph >= 40 && Math.abs(ph / pw / ar - 1) < 0.15;
+  const w = trusted ? pw * UNITS_PER_MM : s.width / Math.max(0.1, s.scale ?? 1);
+  return { w: Math.max(1, Math.round(w)), h: Math.max(1, Math.round(w * ar)) };
+}
+
+// 对角线英寸（显示在屏上），没有可信的物理尺寸就不显示
+export function inches(s) {
+  const [pw, ph] = s.physicalMm ?? [0, 0];
+  const ar = Math.max(1, s.height) / Math.max(1, s.width);
+  if (!(pw >= 80 && ph >= 40 && Math.abs(ph / pw / ar - 1) < 0.15)) return null;
+  return Math.round(Math.hypot(pw, ph) / 25.4);
+}
+
+// 一台电脑的几块屏按实际大小的默认摆法（第一块屏左上角为原点）：
+// 系统设置里谁挨着谁、贴哪条边不变，沿边的错位按比例换算。和 geometry.rs 的 device_rects 一致。
+export function deviceRects(ds) {
+  const out = ds.map(() => null);
+  if (!ds.length) return [];
+  const b0 = baseSize(ds[0]);
+  out[0] = { x: 0, y: 0, ...b0 };
+  for (let n = 1; n < ds.length; n++) {
+    let best = null;
+    ds.forEach((d, j) => {
+      if (out[j]) return;
+      ds.forEach((p, i) => {
+        if (!out[i]) return;
+        const gx = Math.max(0, p.x - (d.x + d.width), d.x - (p.x + p.width));
+        const gy = Math.max(0, p.y - (d.y + d.height), d.y - (p.y + p.height));
+        const g = gx * gx + gy * gy;
+        if (!best || g < best.g) best = { g, j, i };
+      });
+    });
+    const d = ds[best.j];
+    const p = ds[best.i];
+    const o = out[best.i];
+    const { w, h } = baseSize(d);
+    const kx = o.w / Math.max(1, p.width);
+    const ky = o.h / Math.max(1, p.height);
+    const dx = d.x >= p.x + p.width ? d.x - (p.x + p.width) : d.x + d.width <= p.x ? p.x - (d.x + d.width) : -1;
+    const dy = d.y >= p.y + p.height ? d.y - (p.y + p.height) : d.y + d.height <= p.y ? p.y - (d.y + d.height) : -1;
+    const ax = o.x + Math.round((d.x - p.x) * kx);
+    const ay = o.y + Math.round((d.y - p.y) * ky);
+    out[best.j] =
+      dx >= dy
+        ? { x: d.x >= p.x ? o.x + o.w : o.x - w, y: ay, w, h }
+        : { x: ax, y: d.y >= p.y ? o.y + o.h : o.y - h, w, h };
+  }
+  return out;
+}
+
+// 把设备列表展开成一块块显示器矩形。pos：屏 id（"电脑/屏"）→ {x,y,w,h}；origins：电脑 id → {x,y}（没有逐屏记录时按默认摆法摆开）
+export function displayRects(devices, pos = {}, origins = {}) {
   const out = [];
   for (const d of devices) {
-    const o = offsets[d.id] ?? { x: 0, y: 0 };
+    const def = deviceRects(d.displays);
+    const o = origins[d.id] ?? { x: 0, y: 0 };
     d.displays.forEach((s, i) => {
-      out.push({ id: `${d.id}/${s.id}`, dev: d.id, di: i, x: o.x + s.x, y: o.y + s.y, w: s.width, h: s.height });
+      const id = `${d.id}/${s.id}`;
+      const p = pos[id] ?? { x: o.x + def[i].x, y: o.y + def[i].y, w: def[i].w, h: def[i].h };
+      out.push({ id, dev: d.id, di: i, x: Math.round(p.x), y: Math.round(p.y), w: Math.round(p.w), h: Math.round(p.h) });
     });
   }
   return out;
+}
+
+// 保存用：每块屏的位置和大小
+export function positionsOf(rects) {
+  return Object.fromEntries(rects.map((r) => [r.id, { x: r.x, y: r.y, w: r.w, h: r.h }]));
 }
 
 // 反过来：从矩形算出每台电脑的偏移量（用第一块屏）
@@ -224,17 +288,18 @@ export function normalize(rects, localDev) {
   return rects.map((r) => ({ ...r, x: r.x - dx, y: r.y - dy }));
 }
 
-// 默认排法：按电脑一字排开，再把没挨上的吸回来
+// 默认排法：每台电脑按实际大小摆好自己的几块屏，电脑之间一字排开，再把没挨上的吸回来
 export function defaultRects(devices, unit = byDev) {
-  const offsets = {};
+  const origins = {};
   let cursor = 0;
   for (const d of devices) {
-    const minX = Math.min(...d.displays.map((s) => s.x));
-    const maxX = Math.max(...d.displays.map((s) => s.x + s.width));
-    offsets[d.id] = { x: cursor - minX, y: 0 };
+    const rs = deviceRects(d.displays);
+    const minX = Math.min(...rs.map((r) => r.x));
+    const maxX = Math.max(...rs.map((r) => r.x + r.w));
+    origins[d.id] = { x: cursor - minX, y: 0 };
     cursor += maxX - minX;
   }
   const local = devices.find((d) => d.local)?.id ?? devices[0]?.id;
-  const rects = displayRects(devices, offsets);
+  const rects = displayRects(devices, {}, origins);
   return normalize(reconnect(rects, unit(rects.find((r) => r.dev === local)), unit), local);
 }

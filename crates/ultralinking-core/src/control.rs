@@ -104,6 +104,8 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             json!({ "ok": true, "status": h.status(), "cursor": [x, y], "edges": h.edges() })
         }
         "devices" => json!({ "ok": true, "devices": h.devices() }),
+        // 本机正在发出的每一路画面：帧率、截屏/编码耗时、对方确认用时
+        "stats" => json!({ "ok": true, "streams": crate::screen::stats() }),
         "found" => json!({ "ok": true, "found": h.found() }),
         "layout" => json!({ "ok": true, "layout": h.layout() }),
         "setLayout" => match a.get("layout") {

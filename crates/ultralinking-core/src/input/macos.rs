@@ -93,6 +93,60 @@ extern "C" {
     fn CGSSetConnectionProperty(cid: i32, target: i32, key: CFStringRef, value: *const c_void) -> i32;
 }
 
+// —— 屏幕的真实名字（「系统设置 › 显示器」里那个，比如 AW2726DL）——
+// 只有 NSScreen.localizedName 给得出来；用 Objective-C 运行时直接调用，不额外引依赖。
+#[link(name = "AppKit", kind = "framework")]
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+    fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
+    fn objc_msgSend();
+}
+
+/// 显示器 id → 名字。取不到（太老的系统、出错）就是空表，用「Display N」
+fn screen_names() -> std::collections::HashMap<CGDirectDisplayID, String> {
+    let mut out = std::collections::HashMap::new();
+    unsafe {
+        type Id = *mut c_void;
+        let send0: extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let send1: extern "C" fn(Id, Id, Id) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let send_idx: extern "C" fn(Id, Id, usize) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let send_count: extern "C" fn(Id, Id) -> usize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let send_u32: extern "C" fn(Id, Id) -> u32 = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let send_str: extern "C" fn(Id, Id) -> *const std::ffi::c_char = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let sel = |n: &[u8]| sel_registerName(n.as_ptr() as *const _);
+        let cls = objc_getClass(b"NSScreen\0".as_ptr() as *const _);
+        if cls.is_null() {
+            return out;
+        }
+        let responds = sel(b"respondsToSelector:\0");
+        let localized = sel(b"localizedName\0");
+        let screens = send0(cls, sel(b"screens\0"));
+        if screens.is_null() {
+            return out;
+        }
+        let key = CFString::from_static_string("NSScreenNumber");
+        for i in 0..send_count(screens, sel(b"count\0")) {
+            let scr = send_idx(screens, sel(b"objectAtIndex:\0"), i);
+            let desc = send0(scr, sel(b"deviceDescription\0"));
+            let num = send1(desc, sel(b"objectForKey:\0"), key.as_concrete_TypeRef() as Id);
+            if num.is_null() || send1(scr, responds, localized).is_null() {
+                continue;
+            }
+            let id = send_u32(num, sel(b"unsignedIntValue\0"));
+            let name = send0(scr, localized);
+            if name.is_null() {
+                continue;
+            }
+            let c = send_str(name, sel(b"UTF8String\0"));
+            if !c.is_null() {
+                out.insert(id, std::ffi::CStr::from_ptr(c).to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
+}
+
 // 事件类型
 const LEFT_DOWN: u32 = 1;
 const LEFT_UP: u32 = 2;
@@ -300,16 +354,19 @@ impl Platform for Mac {
         let mut list: Vec<u32> = ids[..n as usize].to_vec();
         list.sort_by_key(|&d| d != main);
         let mut ext = 0;
+        let screen_names = screen_names();
         list.into_iter()
             .map(|d| unsafe {
                 let b = CGDisplayBounds(d);
                 let mm = CGDisplayScreenSize(d);
                 let builtin = CGDisplayIsBuiltin(d) != 0;
-                let name = if builtin {
-                    "Built-in Display".to_string()
-                } else {
-                    ext += 1;
-                    format!("Display {ext}")
+                let name = match screen_names.get(&d) {
+                    Some(n) if !n.is_empty() => n.clone(),
+                    _ if builtin => "Built-in Display".to_string(),
+                    _ => {
+                        ext += 1;
+                        format!("Display {ext}")
+                    }
                 };
                 Display {
                     id: d.to_string(),
