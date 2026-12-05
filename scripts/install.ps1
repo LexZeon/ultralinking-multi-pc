@@ -91,7 +91,17 @@ function Try-Release {
     $tmp = Join-Path $env:TEMP $asset.name
     Say "下载 $($asset.name)（$([math]::Round($asset.size / 1MB, 1)) MB）"
     $dh = $h.Clone(); $dh['Accept'] = 'application/octet-stream'
-    Invoke-WebRequest $asset.url -Headers $dh -OutFile $tmp
+    # GitHub 把下载转到存储服务器；PowerShell 5.1 跳转时会带上凭据导致被拒，所以先拿到跳转地址再不带凭据下载
+    $loc = $null
+    try {
+      $r = Invoke-WebRequest $asset.url -Headers $dh -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+      if ($r.StatusCode -ge 300) { $loc = $r.Headers.Location }
+    } catch {
+      $resp = $_.Exception.Response
+      if ($resp -and [int]$resp.StatusCode -ge 300 -and [int]$resp.StatusCode -lt 400) { $loc = $resp.Headers['Location'] } else { throw }
+    }
+    if ($loc) { Invoke-WebRequest $loc -OutFile $tmp -UseBasicParsing }
+    else { Invoke-WebRequest $asset.url -Headers $dh -OutFile $tmp -UseBasicParsing }
     Run-Installer $tmp
     return $true
   } catch { Say "没取到安装包（$($_.Exception.Message)），改为从源码编译。"; return $false }

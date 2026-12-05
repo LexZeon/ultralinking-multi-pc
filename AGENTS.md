@@ -8,18 +8,21 @@ If a person gave you this repository's URL and asked you to install it (or just 
 | Windows 10 1809+ / 11, x64 or ARM64 (PowerShell) | `irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 \| iex` |
 | You already have a clone | macOS: `./scripts/install.sh` · Windows: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` |
 
+If the one-line command fails with 404, the repository is still private: clone it with the git credentials already on the computer (`git clone https://github.com/LexZeon/ultralinking-multi-pc.git`; on Windows, git may only exist inside GitHub Desktop at `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`), then run the "already have a clone" command. The script reuses those credentials to fetch the prebuilt installer, so nothing has to be compiled.
+
 What the script does, so you can explain it or recover from a failure:
 
-1. Downloads the latest installer from GitHub Releases if one exists for this OS and CPU.
-2. Otherwise builds from source: installs what is missing (macOS: Rust via rustup in the user's home, Node via Homebrew; Windows: Git, Node LTS, Rustup and the MSVC C++ Build Tools via winget), runs `npm install` and `npx tauri build`.
+1. Downloads the prebuilt installer for this OS and CPU (Windows x64 or ARM64, macOS universal) from GitHub Releases. While the repository is private it signs in with the computer's git credentials and also accepts test builds.
+2. Only if no installer exists, builds from source: installs what is missing (macOS: Rust via rustup in the user's home, Node via Homebrew; Windows: Git, Node LTS, Rustup and the MSVC C++ Build Tools via winget), runs `npm install` and `npx tauri build`.
 3. Installs the app (macOS: `/Applications` or `~/Applications`, no sudo; Windows: per-user NSIS install, no admin except for the one-time Build Tools install) and starts it.
 
 Rules:
 
 - Do not use sudo or change system settings beyond what the script does.
-- The first source build takes 3 to 10 minutes. Use a long timeout; do not restart it midway.
+- Do not install developer tools (Node, Rust, compilers) yourself. With a prebuilt installer the script needs none; set `ULTRALINKING_FROM_SOURCE=1` only if the person asks for a source build. A source build takes 3 to 10 minutes; use a long timeout and do not restart it midway.
 - If Xcode Command Line Tools are missing on macOS, the script opens Apple's installer and stops. Tell the person to finish that dialog, then run the command again.
-- Windows may show one administrator prompt for the C++ Build Tools. Tell the person to accept it.
+- Windows shows one administrator prompt at the end of the install: it lets the person's other computers through Windows Firewall. Tell them to choose Yes. (A source build may show one more, for the C++ Build Tools.)
+- On first launch the app opens a short "Before You Start" sheet. On a Mac, tell the person to turn on UltraLinking under System Settings › Privacy & Security › Accessibility when asked.
 - Linux is not supported yet. Say so instead of improvising.
 - Success check: macOS has `UltraLinking Multi PC.app` in `/Applications` or `~/Applications` and an icon in the menu bar; Windows has `UltraLinking Multi PC` in the Start menu and an icon in the notification area.
 
