@@ -22,6 +22,8 @@ pub struct Virtual {
     pub grabbed: Mutex<bool>,
     /// 测试里模拟用户在系统设置里关掉/打开权限
     pub trusted: std::sync::atomic::AtomicBool,
+    /// 钩子装了没有、现在是否启用（测试「协同关着不耗性能」）
+    pub hooks_active: std::sync::atomic::AtomicBool,
     os: &'static str,
 }
 
@@ -46,6 +48,7 @@ impl Virtual {
             log: Mutex::new(Vec::new()),
             hub: Mutex::new(None),
             trusted: std::sync::atomic::AtomicBool::new(true),
+            hooks_active: std::sync::atomic::AtomicBool::new(false),
             grabbed: Mutex::new(false),
         }
     }
@@ -89,7 +92,11 @@ impl Platform for Virtual {
     }
     fn start(&self, hub: Arc<Hub>) -> Result<(), String> {
         *self.hub.lock().unwrap() = Some(hub);
+        self.hooks_active.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+    fn set_active(&self, on: bool) {
+        self.hooks_active.store(on, std::sync::atomic::Ordering::Relaxed);
     }
     fn trusted(&self, _prompt: bool) -> bool {
         self.trusted.load(std::sync::atomic::Ordering::Relaxed)

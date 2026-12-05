@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod input;
 pub mod keymap;
 pub mod net;
+pub mod perms;
 pub mod proto;
 pub mod screen;
 pub mod store;

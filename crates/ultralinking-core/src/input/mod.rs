@@ -56,6 +56,8 @@ pub trait Platform: Send + Sync + 'static {
     fn inject_key(&self, hid: u16, down: bool, held: &HashSet<u16>);
     /// 光标出现在被控电脑上时调用（例如 Mac 上取消隐藏）
     fn show_cursor(&self) {}
+    /// 协同模式关着时停用钩子（不再经过本程序，零开销），打开时恢复。start 之后才有意义
+    fn set_active(&self, _on: bool) {}
 }
 
 /// 当前平台的实现；不支持的平台（Linux 等）用虚拟实现，只能当被测对象

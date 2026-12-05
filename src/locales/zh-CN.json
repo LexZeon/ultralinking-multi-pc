@@ -141,5 +141,12 @@
   "permInput": "键盘和鼠标",
   "permInputWinWhy": "Windows 上不需要额外授权。",
   "permNotNeeded": "无需授权",
-  "liveErrOld": "「{name}」还是旧版，更新后才能看屏"
+  "liveErrOld": "「{name}」还是旧版，更新后才能看屏",
+  "permScreen": "屏幕录制",
+  "permMissingOn": "缺{what}权限",
+  "permBlockedOn": "{what}被阻止",
+  "permAskRemote": "在那台上请求",
+  "permAskRemoteTip": "在 {name} 上弹出「{what}」授权，需要那台电脑前的人点允许",
+  "permAsked": "已在 {name} 上弹出「{what}」授权，请到那台电脑上点允许",
+  "permRequestedBy": "{name} 请求在这台电脑上打开「{what}」，请在弹出的系统窗口里点允许"
 }

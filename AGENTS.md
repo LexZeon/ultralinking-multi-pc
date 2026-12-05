@@ -48,6 +48,8 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |
 | `ultralinking pair <id>` then `ultralinking pair code <code>` | The same in two steps: the first makes the code appear on the other computer, the second sends what the person reads to you |
 | `ultralinking pair preset <code> [minutes]` | Run on the computer that will be paired *to*, by its owner: pre-approves one pairing with this code (default 10 minutes, used once) |
+| `ultralinking perms` | Which system permissions each computer still lacks (accessibility, screenRecording, firewall) |
+| `ultralinking perm request <id> <kind>` | Make that computer show the system prompt or settings page for this permission; the person at that computer still has to allow it |
 | `ultralinking collab on\|off` | Turn shared control on or off |
 | `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
 | `ultralinking forget <id>` | Unpair a computer |

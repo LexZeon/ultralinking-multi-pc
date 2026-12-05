@@ -141,5 +141,12 @@
   "permInput": "Keyboard and Mouse",
   "permInputWinWhy": "No extra permission needed on Windows.",
   "permNotNeeded": "Not needed",
-  "liveErrOld": "“{name}” runs an older version; update it to see its screen"
+  "liveErrOld": "“{name}” runs an older version; update it to see its screen",
+  "permScreen": "Screen Recording",
+  "permMissingOn": "{what} not allowed",
+  "permBlockedOn": "{what} blocked",
+  "permAskRemote": "Ask There",
+  "permAskRemoteTip": "Show the {what} prompt on {name}; someone at that computer needs to allow it",
+  "permAsked": "The {what} prompt is open on {name}. Allow it at that computer.",
+  "permRequestedBy": "{name} asked to turn on {what} on this computer. Choose Allow in the system window."
 }

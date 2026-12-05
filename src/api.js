@@ -172,6 +172,13 @@ export async function needsOnboarding() {
 export async function requestPermissions() {
   if (inTauri) return tauri.core.invoke("request_permissions");
 }
+// 请某台电脑（可以是本机）弹出权限授权：accessibility / screenRecording / firewall
+export async function requestPerm(dev, kind) {
+  if (inTauri) return tauri.core.invoke("request_perm", { dev, kind });
+}
+export async function refreshPerms() {
+  if (inTauri) return tauri.core.invoke("refresh_perms");
+}
 export async function finishOnboarding() {
   if (inTauri) return tauri.core.invoke("finish_onboarding");
   store.set("ul.onboarded", "1");

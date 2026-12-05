@@ -156,6 +156,11 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             h.take_control(&s("id"));
             ok
         }
+        "perms" => json!({ "ok": true, "devices": h.devices().into_iter().map(|d| json!({ "id": d.id, "name": d.name, "online": d.online, "perms": d.perms })).collect::<Vec<_>>() }),
+        "permRequest" => {
+            h.request_perm(&s("id"), &s("kind"));
+            ok
+        }
         "release" => {
             h.release();
             ok
