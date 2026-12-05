@@ -1,0 +1,98 @@
+//! 被看、被操控时，在本机每块屏的四周亮一圈边框，顶上一句说明：谁在看、怎么停。
+//! 边框窗口透明、置顶、不接收鼠标，不挡任何操作。
+
+use std::sync::Mutex;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use ultralinking_core::Notice;
+
+#[derive(Default)]
+struct State {
+    watched: Vec<String>,
+    controlled: Option<String>,
+    /// 当前开着的边框窗口
+    labels: Vec<String>,
+    text: String,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn js_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// 在主线程调用。n = 新通知；None = 只按当前状态重画（换语言、显示器变了）
+pub fn update(app: &AppHandle, n: Option<Notice>) {
+    let mut g = STATE.lock().unwrap();
+    let st = g.get_or_insert_with(State::default);
+    match n {
+        Some(Notice::Watched { names }) => st.watched = names,
+        Some(Notice::ControlledBy { name, .. }) => st.controlled = name,
+        _ => {}
+    }
+    let lang = app.state::<crate::AppState>().lang.lock().unwrap().clone();
+    let t = |k: &str| crate::i18n::t(&lang, k);
+    let text = match (&st.controlled, st.watched.is_empty()) {
+        (Some(c), _) => t("borderControlled").replace("{name}", c),
+        (None, false) => t("borderWatched").replace("{names}", &st.watched.join("、")),
+        (None, true) => String::new(),
+    };
+    let hint = t("borderHint");
+    if text.is_empty() {
+        for l in st.labels.drain(..) {
+            if let Some(w) = app.get_webview_window(&l) {
+                let _ = w.close();
+            }
+        }
+        st.text.clear();
+        return;
+    }
+    let displays = crate::engine(app).and_then(|e| e.devices().into_iter().find(|d| d.local)).map(|d| d.displays).unwrap_or_default();
+    let want: Vec<String> = (0..displays.len()).map(|i| format!("border-{i}")).collect();
+    for l in st.labels.iter().filter(|l| !want.contains(l)) {
+        if let Some(w) = app.get_webview_window(l) {
+            let _ = w.close();
+        }
+    }
+    for (i, d) in displays.iter().enumerate() {
+        let label = &want[i];
+        let w = match app.get_webview_window(label) {
+            Some(w) => w,
+            None => {
+                let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App("border.html".into()))
+                    .title("UltraLinking")
+                    .decorations(false)
+                    .transparent(true)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .focused(false)
+                    .shadow(false)
+                    .visible_on_all_workspaces(true)
+                    .visible(false);
+                match b.build() {
+                    Ok(w) => w,
+                    Err(e) => {
+                        eprintln!("边框窗口建不了：{e}");
+                        continue;
+                    }
+                }
+            }
+        };
+        // Mac 的系统坐标是点（= 逻辑像素），Windows 是物理像素
+        #[cfg(target_os = "macos")]
+        {
+            let _ = w.set_position(tauri::LogicalPosition::new(d.x as f64, d.y as f64));
+            let _ = w.set_size(tauri::LogicalSize::new(d.width as f64, d.height as f64));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = w.set_position(tauri::PhysicalPosition::new(d.x, d.y));
+            let _ = w.set_size(tauri::PhysicalSize::new(d.width, d.height));
+        }
+        let _ = w.set_ignore_cursor_events(true);
+        let _ = w.eval(format!("window.setBorder && setBorder({}, {})", js_str(&text), js_str(&hint)));
+        let _ = w.show();
+    }
+    st.labels = want;
+    st.text = text;
+}

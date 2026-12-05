@@ -130,7 +130,8 @@ async fn pair_cross_and_return() {
     until("排列同步到 B", || b.h.layout().is_some_and(|l| l["devices"].as_array().is_some_and(|d| d.len() == 2))).await;
     let la = a.h.layout().unwrap();
     let pb = la["devices"].as_array().unwrap().iter().find(|d| d["id"] == bid.as_str()).unwrap().clone();
-    assert_eq!((pb["x"].as_i64(), pb["y"].as_i64()), (Some(2880), Some(0)));
+    // v3：按实际物理大小摆，A 的屏 600 毫米宽 = 2400 单位
+    assert_eq!((pb["x"].as_i64(), pb["y"].as_i64()), (Some(2400), Some(0)));
     assert!(a.h.status().collab && b.h.status().collab, "配对成功后自动打开协同");
 
     // —— 推右边 → 到 B ——
@@ -141,15 +142,16 @@ async fn pair_cross_and_return() {
     })
     .await;
     until("B 收到进入", || b.v.log().iter().any(|e| matches!(e, Injected::Move { x: 0, .. }))).await;
-    // B 的屏 982 高，A 的 y=900 → B 的 y=900
-    assert!(b.v.log().contains(&Injected::Move { x: 0, y: 900 }));
+    // 排列按实际物理大小（两块屏都约 600 毫米宽）：A 的 y=900（1800 高的一半）→ B 的一半附近（982 高）
+    let entry_y = b.v.log().iter().find_map(|e| if let Injected::Move { x: 0, y } = e { Some(*y) } else { None }).unwrap();
+    assert!((entry_y - 472).abs() <= 2, "落点 {entry_y}");
     until("A 显示焦点在 B", || a.h.status().focus.as_deref() == Some(bid.as_str())).await;
     until("B 知道被 A 控制", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
 
     // 位移：A 的 1.5 原生像素 = 1 逻辑点 = B 的 1 点
     b.v.clear_log();
     hub.on_motion(0, 0, 15.0, -30.0);
-    until("B 移动", || b.v.log().contains(&Injected::Move { x: 10, y: 880 })).await;
+    until("B 移动", || b.v.log().contains(&Injected::Move { x: 10, y: entry_y - 20 })).await;
 
     // 键盘：Windows 的 Ctrl 到 Mac 变成 ⌘（HID 0xE3）
     hub.on_key(0xE0, true);
@@ -187,7 +189,9 @@ async fn pair_cross_and_return() {
     // —— 推回左边 → 回到 A ——
     hub.on_motion(0, 0, -3000.0, 0.0);
     until("回到 A", || !hub.grabbed()).await;
-    assert_eq!(a.v.cursor(), (2879, 880), "从 B 的 y=880 回到 A 的右边缘同一高度");
+    let (cx, cy) = a.v.cursor();
+    let want = ((entry_y - 20) as f64 + 0.5) * 1559.0 / 982.0 * 1800.0 / 1500.0;
+    assert!(cx == 2879 && (cy as f64 - want).abs() <= 3.0, "从 B 回到 A 的右边缘同一高度：{cx},{cy}（应约 {want:.0}）");
     until("B 不再被控", || b.h.status().controlled_by.is_none()).await;
     assert!(a.h.status().focus.is_none());
 

@@ -1718,7 +1718,7 @@ impl Engine {
             return;
         }
         if self.layout.is_null() || self.layout.get("devices").is_none() {
-            self.layout = serde_json::json!({ "version": 2, "devices": [{ "id": self.me.id, "x": 0, "y": 0, "pose": null }], "links": { "disabled": [] } });
+            self.layout = serde_json::json!({ "version": 3, "devices": [{ "id": self.me.id, "x": 0, "y": 0, "pose": null }], "displays": [], "links": { "disabled": [] } });
         }
         let w = self.world();
         let mine: Vec<_> = w.rects.iter().filter(|r| r.dev == self.me.id).collect();
@@ -1727,14 +1727,20 @@ impl Engine {
         }
         let (l, t) = (mine.iter().map(|r| r.x).min().unwrap(), mine.iter().map(|r| r.y).min().unwrap());
         let (r, b) = (mine.iter().map(|r| r.x + r.w).max().unwrap(), mine.iter().map(|r| r.y + r.h).max().unwrap());
-        let ds = &rec.displays;
-        let (dl, dt) = (ds.iter().map(|d| d.x).min().unwrap() as i64, ds.iter().map(|d| d.y).min().unwrap() as i64);
-        let (dr, db) = (ds.iter().map(|d| d.x + d.width as i32).max().unwrap() as i64, ds.iter().map(|d| d.y + d.height as i32).max().unwrap() as i64);
+        // 新电脑的屏（相对它自己的原点）：v3 按实际物理大小，v2 按系统坐标一比一
+        let v3 = self.layout.get("version").and_then(|v| v.as_u64()).unwrap_or(0) >= 3;
+        let ds: Vec<(i64, i64, i64, i64)> = if v3 {
+            crate::geometry::device_rects(&rec.displays)
+        } else {
+            rec.displays.iter().map(|d| (d.x as i64, d.y as i64, d.width as i64, d.height as i64)).collect()
+        };
+        let (dl, dt) = (ds.iter().map(|d| d.0).min().unwrap(), ds.iter().map(|d| d.1).min().unwrap());
+        let (dr, db) = (ds.iter().map(|d| d.0 + d.2).max().unwrap(), ds.iter().map(|d| d.1 + d.3).max().unwrap());
         let main = mine[0];
         let cands = [(r - dl, main.y - dt), (l - dr, main.y - dt), (main.x - dl, b - dt), (main.x - dl, t - db)];
         let free = |ox: i64, oy: i64| {
-            ds.iter().all(|d| {
-                let (x, y, ww, hh) = (ox + d.x as i64, oy + d.y as i64, d.width as i64, d.height as i64);
+            ds.iter().all(|&(dx, dy, ww, hh)| {
+                let (x, y) = (ox + dx, oy + dy);
                 w.rects.iter().all(|o| !(x < o.x + o.w && x + ww > o.x && y < o.y + o.h && y + hh > o.y))
             })
         };
