@@ -398,7 +398,11 @@ function place() {
       line.style.transform = `translate3d(${X(left)}px, ${Y(y) - 1}px, 0)`;
       line.style.width = `${len}px`;
     }
-    el.style.transform = `translate3d(${X(x) - 13}px, ${Y(y) - 13}px, 0)`;
+    // 缩得很小时连接点也缩小，别把屏盖住
+    const mini = len < 70;
+    if (el.classList.contains("mini") !== mini) el.classList.toggle("mini", mini);
+    const half = mini ? 9 : 13;
+    el.style.transform = `translate3d(${X(x) - half}px, ${Y(y) - half}px, 0)`;
   }
   for (const { el, dev } of frameEls) {
     const rs = rects.filter((r) => r.dev === dev);
@@ -709,14 +713,17 @@ function deviceRow(d) {
   li.tabIndex = 0;
   li.setAttribute("aria-selected", String(selected.has(d.id)));
   li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${d.online ? t("online") : offlineText(d)}"></span>`;
-  li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
+  li.querySelector(".dn").textContent = d.name;
+  li.title = d.name;
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
-  if (d.displays.length > 1) {
-    const c = document.createElement("span");
-    c.className = "count";
-    c.textContent = t("displays", { n: d.displays.length });
-    li.querySelector(".dn").after(c);
-  }
+  // 名字后面的小字：本机 / 几块屏 / 离线多久。空间不够时先缩这段，名字尽量完整
+  const extra = [d.local ? t("localTag") : null, d.displays.length > 1 && mode === "arrange" ? t("displays", { n: d.displays.length }) : null, d.online ? null : offlineText(d)]
+    .filter(Boolean)
+    .join(" · ");
+  const c = document.createElement("span");
+  c.className = "count";
+  c.textContent = extra;
+  li.querySelector(".dn").after(c);
   const pick = (e) => {
     if (mode === "overview") {
       // 总览里点侧栏的电脑 = 把地图飞到它那里
@@ -733,8 +740,7 @@ function deviceRow(d) {
   ctl.className = "ctl";
   ctl.textContent = t("control");
   ctl.title = t(d.online ? "controlTip" : "controlOffline", { name: d.name });
-  ctl.disabled = !d.online;
-  ctl.hidden = d.local; // 本机不用「操控」
+  ctl.hidden = d.local || !d.online; // 本机不用「操控」；离线的按了也没用，不放一个灰按钮
   ctl.addEventListener("click", (e) => {
     e.stopPropagation();
     controlFromMap(d.id);

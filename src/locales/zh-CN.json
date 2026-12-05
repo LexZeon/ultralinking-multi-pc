@@ -2,7 +2,7 @@
   "_name": "简体中文",
   "title": "UltraLinking Multi PC",
   "heading": "排列",
-  "sub": "每块屏按实际大小显示，可以单独拖动（按住 Option/Alt 拖动整台电脑），拖右下角调大小。只有挨着的电脑之间鼠标才会穿过去。",
+  "sub": "把每块屏拖到和桌上一样的位置。只有挨着的电脑之间，鼠标才会穿过去。",
   "collab": "协同模式",
   "collabTip": "和托盘菜单里的开关是同一个",
   "computers": "电脑",
@@ -35,7 +35,7 @@
   "zoomIn": "放大",
   "zoomOut": "缩小",
   "fit": "显示全部",
-  "mapHint": "拖动空白处移动视角，滚轮或双指缩放",
+  "mapHint": "按住 Option/Alt 拖整台电脑 · 拖右下角调大小 · 拖空白处移动视角，滚轮缩放",
   "displays": "{n} 块屏",
   "group": "把选中的电脑编组",
   "ungroup": "取消编组",
@@ -148,5 +148,6 @@
   "trayAutostart": "开机时自动运行",
   "autoTitle": "开机时自动运行",
   "autoWhy": "电脑重启后自己连回其他电脑，不用再手动打开",
-  "liveErrOld": "「{name}」还是旧版，更新后才能看屏"
+  "liveErrOld": "「{name}」还是旧版，更新后才能看屏",
+  "localTag": "本机"
 }

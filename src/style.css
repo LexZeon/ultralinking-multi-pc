@@ -58,7 +58,7 @@ body.native .sidebar.glass { background: transparent; backdrop-filter: none; -we
 .lang select { font: inherit; font-size: 12px; color: var(--label); background: var(--fill); border: 0; border-radius: 6px; height: 24px; padding: 0 6px; }
 .lang select:focus-visible { outline: 2px solid var(--accent); }
 
-.window { display: grid; grid-template-columns: 232px minmax(0,1fr); height: 100%; }
+.window { display: grid; grid-template-columns: 248px minmax(0,1fr); height: 100%; }
 .sidebar { margin: 10px 0 10px 10px; border-radius: 16px; padding: 0 10px 16px; overflow-y: auto; }
 .titlebar-space { height: 38px; }
 .sidebar h2 { font-size: 11px; font-weight: 600; color: var(--label-3); margin: 16px 8px 6px; }
@@ -68,7 +68,9 @@ body.native .sidebar.glass { background: transparent; backdrop-filter: none; -we
 .devices li.selected { background: var(--fill-2); }
 .devices li:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .swatch { width: 14px; height: 10px; border-radius: 3px; flex: none; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
-.dn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dn { flex: 0 1 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 名字后的小字先缩，名字尽量完整；它把右边的圆点和按钮推到行尾 */
+.devices .count { flex: 0 1000 auto; min-width: 0; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--label-3); flex: none; }
 .dot.on { background: var(--green); }
 .edges li { font-size: 12px; color: var(--label-2); padding: 4px 8px; }
@@ -124,7 +126,7 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 .monitor .meta { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 100 auto; }
 .monitor .meta { font-size: 10px; opacity: .8; }
 .monitor .num {
-  position: absolute; inset: 0; display: grid; place-items: center; color: #fff;
+  position: absolute; inset: 0 0 24px; /* 让开底部的名字，小屏上编号和名字不叠在一起 */ display: grid; place-items: center; color: #fff;
   font: 200 clamp(20px, 3.4vw, 44px)/1 var(--display); letter-spacing: -.03em; text-shadow: 0 2px 12px rgba(0,0,0,.2);
   transition: font-size .3s, opacity .3s; opacity: .9;
 }
@@ -151,7 +153,8 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 .monitor.d1 .art { filter: hue-rotate(-18deg) saturate(1.1); }
 .monitor.d2 .art { filter: hue-rotate(18deg) brightness(1.05); }
 .monitor.tiny .label { display: none; }
-.monitor.tiny .num { font-size: 14px; }
+.monitor.tiny .num { font-size: 14px; inset: 0; }
+.stage.identify .monitor .num { inset: 0; }
 
 /* —— 地图工具：浮在展厅右上角的一小块玻璃 —— */
 .stage { cursor: grab; user-select: none; -webkit-user-select: none; }
@@ -180,6 +183,8 @@ h1 { font: 500 30px/1.05 var(--display); letter-spacing: -.02em; margin: 0; }
 }
 .link svg { width: 14px; height: 14px; fill: none; stroke: var(--label); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .link.off svg { stroke: var(--orange); }
+.link.mini { width: 18px; height: 18px; border-radius: 9px; }
+.link.mini svg { width: 11px; height: 11px; }
 .link:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent), 0 2px 8px rgba(0,0,0,.18); }
 .link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .stage.dragging-any .link, .stage.dragging-any .link-line { opacity: 0; pointer-events: none; }
@@ -253,6 +258,14 @@ body:not(.native) .actions { padding-right: 76px; }
 .tray-menu button:disabled { color: var(--label-3); }
 .tray-menu hr { border: 0; border-top: 1px solid var(--sep); margin: 4px 8px; }
 
+/* —— 矮窗口：说明文字收起，底部按钮不被挤出去 —— */
+@media (max-height: 620px) {
+  .toolbar { padding-top: 20px; }
+  .heading p { display: none; }
+  .stage { margin-top: 12px; min-height: 180px; }
+  .actions { padding-top: 10px; padding-bottom: 14px; }
+}
+
 /* —— 窄窗口 —— */
 @media (max-width: 700px) {
   body { overflow: auto; }
@@ -301,19 +314,19 @@ body.view-overview .monitor { cursor: pointer; }
 body.view-overview .monitor:not(.offline):hover { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 60%, transparent), 0 24px 40px -18px rgba(20,20,40,.35); }
 body.view-overview .monitor.offline { cursor: not-allowed; }
 .devices .ctl {
-  margin-left: 4px; border: 0; border-radius: 7px; padding: 3px 9px; font-size: 11px; cursor: pointer;
+  flex: none; margin-left: 4px; border: 0; border-radius: 7px; padding: 3px 9px; font-size: 11px; cursor: pointer;
   background: var(--fill-2); color: var(--label);
 }
 .devices .ctl:hover { background: var(--accent); color: #fff; }
 .devices .ctl:disabled { opacity: .4; cursor: default; background: var(--fill-2); color: var(--label-2); }
 body.view-arrange .devices .ctl { display: none; }
-body.view-overview .devices .count { display: none; }
+
 .devices .ctl[hidden] { display: none; }
 /* 附近的电脑：虚线小屏 = 还没连上 */
 .nearby[hidden] { display: none; }
 .nearby li { color: var(--label-2); }
 .nearby .swatch { background: none; box-shadow: none; outline: 1px dashed var(--label-3); outline-offset: -1px; }
-.nearby .near { font-size: 11px; color: var(--label-3); flex: none; }
+.nearby .near { font-size: 11px; color: var(--label-3); flex: none; margin-right: auto; }
 body.view-arrange .nearby .ctl { display: inline-block; }
 
 /* —— 添加电脑、配对 —— */
