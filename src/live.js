@@ -255,8 +255,8 @@ function buildViewer() {
     <p class="vmsg glass" id="v-msg" role="status" hidden></p>`;
   ctx.stage.append(v);
   $("v-close").addEventListener("click", close);
-  $("v-op").addEventListener("click", () => setMode("operate"));
-  $("v-look").addEventListener("click", () => setMode("look"));
+  $("v-op").addEventListener("click", () => (store.set("ul.viewMode", "operate"), setMode("operate")));
+  $("v-look").addEventListener("click", () => (store.set("ul.viewMode", "look"), setMode("look")));
   $("v-in").addEventListener("click", () => zoomAt(1.25));
   $("v-out").addEventListener("click", () => zoomAt(1 / 1.25));
   $("v-fit").addEventListener("click", fit);
@@ -312,7 +312,8 @@ export async function open(r) {
   const tl = tiles.get(viewer.key);
   if (tl?.err) setViewerMsg(t(ERR_TEXT[tl.err] ?? "liveErr", { name: d.name }));
   if (tl) (tl.err = null), (tl.want = null);
-  setMode(d.local ? "look" : "operate");
+  // 默认先「查看」：鼠标一进画面就发过去容易误操作；点过「操作」以后记住这个选择
+  setMode(d.local ? "look" : store.get("ul.viewMode") === "operate" ? "operate" : "look");
   layout();
   fit();
   $("vcanvas").focus();
