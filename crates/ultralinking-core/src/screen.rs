@@ -1,6 +1,6 @@
 //! 看屏：采集本机某块屏的画面，缩到对方要的大小，压成 JPEG，按对方的节奏一帧一帧发出去。
 //!
-//! 第一版刻意简单、能在三台电脑上直接跑：系统截屏（Mac CoreGraphics / Windows GDI，经 xcap）+ 纯 Rust JPEG。
+//! 第一版刻意简单、能在三台电脑上直接跑：系统截屏（Mac CoreGraphics / Windows GDI）直接按要的大小出图 + 纯 Rust JPEG。
 //! 节奏靠「额度」控制：对方每收下一帧就还一个额度，网络慢或对方忙时自动降帧，不会越积越多、越看越卡。
 //! 画面没变（光标也没动）就不发，静止的屏几乎不占流量。
 //! 以后换成硬件 H.264/HEVC（VideoToolbox / Media Foundation）时，只换这里的 Capturer 和编码，消息不变。
@@ -13,19 +13,21 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-/// 一张截图：RGBA，紧密排列
+/// 一张截图：每像素 4 字节，紧密排列；bgra=true 时是 BGRA（系统原生），否则 RGBA
 pub struct Shot {
     pub w: u32,
     pub h: u32,
-    pub rgba: Vec<u8>,
+    pub px: Vec<u8>,
+    pub bgra: bool,
 }
 
 /// 系统截屏能力
 pub trait Screen: Send + Sync + 'static {
     /// 有没有截屏权限（Mac：屏幕录制）。prompt=true 时请求（Mac 第一次会弹系统授权框）
     fn permitted(&self, prompt: bool) -> bool;
-    /// 截 display 的 region（相对这块屏的 0..1：x, y, w, h；None = 整块）
-    fn capture(&self, display: &Display, region: Option<[f32; 4]>) -> Result<Shot, String>;
+    /// 截 display 的 region（相对这块屏的 0..1：x, y, w, h；None = 整块），并缩到 max_w × max_h 以内。
+    /// 实现应该让系统直接按目标大小出图（缩略图不碰全分辨率像素），这是总览流畅的关键。
+    fn capture(&self, display: &Display, region: Option<[f32; 4]>, max_w: u32, max_h: u32) -> Result<Shot, String>;
 }
 
 /// 对方想要什么样的画面
@@ -191,7 +193,8 @@ fn run(
         let Some(d) = display_of() else { return };
         let (cx, cy) = cursor();
         let cur = d.contains(cx, cy).then(|| [(cx - d.x) as f32 / d.width.max(1) as f32, (cy - d.y) as f32 / d.height.max(1) as f32]);
-        let shot = match screen.capture(&d, want.region) {
+        let t0 = Instant::now();
+        let shot = match screen.capture(&d, want.region, want.max_w, want.max_h) {
             Ok(s) if s.w > 0 && s.h > 0 => {
                 fails = 0;
                 s
@@ -206,13 +209,15 @@ fn run(
             }
         };
         let (w, h, px) = fit(&shot, want.max_w, want.max_h);
+        let grabbed = t0.elapsed();
         let force = ctl.force.swap(false, Ordering::AcqRel);
         let print = fingerprint(&px, w, h) ^ cur.map(|c| ((c[0] * 4096.0) as u64) << 20 | (c[1] * 4096.0) as u64).unwrap_or(1);
         if !force && print == last_print {
             continue;
         }
         last_print = print;
-        let jpeg = encode_jpeg(&px, w, h, if w * h > 1_500_000 { 70 } else { 75 });
+        let jpeg = encode_jpeg(&px, w, h, if w * h > 1_500_000 { 70 } else { 75 }, shot.bgra);
+        log::debug!("截屏 {:?}，编码 {:?}，{}×{} {} KB", grabbed, t0.elapsed() - grabbed, w, h, jpeg.len() / 1024);
         {
             let mut c = ctl.credit.lock().unwrap();
             *c = c.saturating_sub(1);
@@ -228,7 +233,7 @@ fn run(
 pub fn fit(s: &Shot, max_w: u32, max_h: u32) -> (u32, u32, std::borrow::Cow<'_, [u8]>) {
     let k = (max_w as f64 / s.w as f64).min(max_h as f64 / s.h as f64);
     if k >= 1.0 {
-        return (s.w, s.h, std::borrow::Cow::Borrowed(&s.rgba));
+        return (s.w, s.h, std::borrow::Cow::Borrowed(&s.px));
     }
     let w = ((s.w as f64 * k).round() as u32).max(1);
     let h = ((s.h as f64 * k).round() as u32).max(1);
@@ -242,8 +247,8 @@ pub fn fit(s: &Shot, max_w: u32, max_h: u32) -> (u32, u32, std::borrow::Cow<'_, 
         let sy = (((ty as u64 * step_y) + step_y / 2) >> 16) as usize;
         let y0 = sy.min(sh - 1);
         let y1 = (sy + 1).min(sh - 1);
-        let r0 = &s.rgba[y0 * stride..y0 * stride + stride];
-        let r1 = &s.rgba[y1 * stride..y1 * stride + stride];
+        let r0 = &s.px[y0 * stride..y0 * stride + stride];
+        let r1 = &s.px[y1 * stride..y1 * stride + stride];
         let o = &mut out[ty * w as usize * 4..(ty + 1) * w as usize * 4];
         for tx in 0..w as usize {
             let sx = (((tx as u64 * step_x) + step_x / 2) >> 16) as usize;
@@ -275,10 +280,11 @@ pub fn fingerprint(px: &[u8], w: u32, h: u32) -> u64 {
     hsh ^ ((w as u64) << 48) ^ ((h as u64) << 32)
 }
 
-pub fn encode_jpeg(px: &[u8], w: u32, h: u32, quality: u8) -> Vec<u8> {
+pub fn encode_jpeg(px: &[u8], w: u32, h: u32, quality: u8, bgra: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h / 6) as usize);
     let enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    if enc.encode(px, w.min(65535) as u16, h.min(65535) as u16, jpeg_encoder::ColorType::Rgba).is_err() {
+    let ct = if bgra { jpeg_encoder::ColorType::Bgra } else { jpeg_encoder::ColorType::Rgba };
+    if enc.encode(px, w.min(65535) as u16, h.min(65535) as u16, ct).is_err() {
         out.clear();
     }
     out
@@ -302,7 +308,7 @@ impl Screen for Synthetic {
     fn permitted(&self, _prompt: bool) -> bool {
         true
     }
-    fn capture(&self, d: &Display, region: Option<[f32; 4]>) -> Result<Shot, String> {
+    fn capture(&self, d: &Display, region: Option<[f32; 4]>, _max_w: u32, _max_h: u32) -> Result<Shot, String> {
         let t = self.t0.get_or_init(Instant::now).elapsed().as_millis() as u32 / 100;
         let r = region.unwrap_or([0.0, 0.0, 1.0, 1.0]);
         let (fw, fh) = (d.width.clamp(1, 1920), d.height.clamp(1, 1200));
@@ -321,95 +327,183 @@ impl Screen for Synthetic {
                 rgba[i + 3] = 255;
             }
         }
-        Ok(Shot { w, h, rgba })
+        Ok(Shot { w, h, px: rgba, bgra: false })
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 mod sys {
+    //! Windows：GDI 直接按目标大小截（StretchBlt + HALFTONE），不先拷全分辨率再缩，CPU 和内存都省很多。
     use super::*;
-    use xcap::Monitor;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    };
 
     #[derive(Default)]
-    pub struct Sys {
-        monitors: Mutex<Vec<Monitor>>,
+    pub struct Sys;
+
+    impl Screen for Sys {
+        fn permitted(&self, _prompt: bool) -> bool {
+            true
+        }
+
+        fn capture(&self, d: &Display, region: Option<[f32; 4]>, max_w: u32, max_h: u32) -> Result<Shot, String> {
+            let r = region.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let sx = d.x + (r[0] * d.width as f32) as i32;
+            let sy = d.y + (r[1] * d.height as f32) as i32;
+            let sw = ((r[2] * d.width as f32).round() as i32).max(1);
+            let sh = ((r[3] * d.height as f32).round() as i32).max(1);
+            let (w, h) = target(sw as u32, sh as u32, max_w, max_h);
+            unsafe {
+                let screen = GetDC(std::ptr::null_mut());
+                if screen.is_null() {
+                    return Err("GetDC".into());
+                }
+                let mem = CreateCompatibleDC(screen);
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // 自上而下
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                };
+                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if dib.is_null() || bits.is_null() {
+                    DeleteDC(mem);
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    return Err("CreateDIBSection".into());
+                }
+                let old = SelectObject(mem, dib);
+                let ok = if (w as i32, h as i32) == (sw, sh) {
+                    StretchBlt(mem, 0, 0, w as i32, h as i32, screen, sx, sy, sw, sh, SRCCOPY)
+                } else {
+                    SetStretchBltMode(mem, HALFTONE as _);
+                    SetBrushOrgEx(mem, 0, 0, std::ptr::null_mut());
+                    StretchBlt(mem, 0, 0, w as i32, h as i32, screen, sx, sy, sw, sh, SRCCOPY)
+                };
+                let n = (w * h * 4) as usize;
+                let mut px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
+                SelectObject(mem, old);
+                DeleteObject(dib);
+                DeleteDC(mem);
+                ReleaseDC(std::ptr::null_mut(), screen);
+                if ok == 0 {
+                    return Err("StretchBlt".into());
+                }
+                for a in px.iter_mut().skip(3).step_by(4) {
+                    *a = 255;
+                }
+                Ok(Shot { w, h, px, bgra: true })
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod sys {
+    //! Mac：CoreGraphics 截屏后直接画进目标大小的位图（GPU 缩放），缩略图不碰全分辨率像素。
+    use super::*;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
     }
 
-    // xcap 的 Monitor 只是系统屏幕的编号/句柄
-    unsafe impl Send for Sys {}
-    unsafe impl Sync for Sys {}
-
-    #[cfg(target_os = "macos")]
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGRequestScreenCaptureAccess() -> bool;
+        fn CGWindowListCreateImage(rect: CGRect, list: u32, window: u32, opts: u32) -> *mut c_void;
+        fn CGImageGetWidth(img: *mut c_void) -> usize;
+        fn CGImageGetHeight(img: *mut c_void) -> usize;
+        fn CGImageRelease(img: *mut c_void);
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(cs: *mut c_void);
+        fn CGBitmapContextCreate(data: *mut c_void, w: usize, h: usize, bpc: usize, bpr: usize, cs: *mut c_void, info: u32) -> *mut c_void;
+        fn CGContextSetInterpolationQuality(ctx: *mut c_void, q: i32);
+        fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, img: *mut c_void);
+        fn CGContextRelease(ctx: *mut c_void);
     }
 
-    fn matches(m: &Monitor, d: &Display) -> bool {
-        #[cfg(target_os = "macos")]
-        if let (Ok(id), Ok(want)) = (m.id(), d.id.parse::<u32>()) {
-            return id == want;
-        }
-        #[cfg(target_os = "windows")]
-        if let Ok(n) = m.name() {
-            if n.trim_start_matches(r"\\.\").eq_ignore_ascii_case(&d.id) {
-                return true;
-            }
-        }
-        m.x().ok() == Some(d.x) && m.y().ok() == Some(d.y)
-    }
+    const ON_SCREEN_ONLY: u32 = 1;
+    const IMAGE_BEST: u32 = 1 << 3;
+    const IMAGE_NOMINAL: u32 = 1 << 4;
+    /// kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little = BGRA
+    const BGRA: u32 = 2 | (2 << 12);
+    const INTERP_MEDIUM: i32 = 4;
 
-    impl Sys {
-        fn find(&self, d: &Display) -> Result<Monitor, String> {
-            let mut ms = self.monitors.lock().unwrap();
-            if let Some(m) = ms.iter().find(|m| matches(m, d)) {
-                return Ok(m.clone());
-            }
-            *ms = Monitor::all().map_err(|e| e.to_string())?;
-            ms.iter().find(|m| matches(m, d)).cloned().ok_or_else(|| "找不到这块屏".to_string())
-        }
-    }
+    #[derive(Default)]
+    pub struct Sys;
 
     impl Screen for Sys {
         fn permitted(&self, prompt: bool) -> bool {
-            #[cfg(target_os = "macos")]
             unsafe {
                 if CGPreflightScreenCaptureAccess() {
                     return true;
                 }
-                return prompt && CGRequestScreenCaptureAccess();
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let _ = prompt;
-                true
+                prompt && CGRequestScreenCaptureAccess()
             }
         }
 
-        fn capture(&self, d: &Display, region: Option<[f32; 4]>) -> Result<Shot, String> {
-            let m = self.find(d)?;
-            let img = match region {
-                None => m.capture_image(),
-                Some(r) => {
-                    // xcap 的区域单位和 Monitor 的宽高一致（Mac 点，Windows 像素），相对这块屏的左上角
-                    let (mw, mh) = (m.width().map_err(|e| e.to_string())?, m.height().map_err(|e| e.to_string())?);
-                    let x = ((r[0] * mw as f32) as u32).min(mw - 1);
-                    let y = ((r[1] * mh as f32) as u32).min(mh - 1);
-                    let w = ((r[2] * mw as f32).ceil() as u32).clamp(1, mw - x);
-                    let h = ((r[3] * mh as f32).ceil() as u32).clamp(1, mh - y);
-                    m.capture_region(x, y, w, h)
-                }
+        fn capture(&self, d: &Display, region: Option<[f32; 4]>, max_w: u32, max_h: u32) -> Result<Shot, String> {
+            let r = region.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let rect = CGRect {
+                origin: CGPoint { x: d.x as f64 + r[0] as f64 * d.width as f64, y: d.y as f64 + r[1] as f64 * d.height as f64 },
+                size: CGSize { width: (r[2] as f64 * d.width as f64).max(1.0), height: (r[3] as f64 * d.height as f64).max(1.0) },
             };
-            if img.is_err() {
-                // 屏幕可能换了（插拔），下次重新找
-                self.monitors.lock().unwrap().clear();
+            // 缩略图要的像素不超过「点」的大小时，让系统按点截（Retina 屏少截 3/4 的像素）
+            let pts = (rect.size.width as u32, rect.size.height as u32);
+            let small = max_w <= pts.0 && max_h <= pts.1;
+            unsafe {
+                let img = CGWindowListCreateImage(rect, ON_SCREEN_ONLY, 0, if small { IMAGE_NOMINAL } else { IMAGE_BEST });
+                if img.is_null() {
+                    return Err("截屏失败".into());
+                }
+                let (iw, ih) = (CGImageGetWidth(img) as u32, CGImageGetHeight(img) as u32);
+                let (w, h) = target(iw.max(1), ih.max(1), max_w, max_h);
+                let mut px = vec![0u8; (w * h * 4) as usize];
+                let cs = CGColorSpaceCreateDeviceRGB();
+                let ctx = CGBitmapContextCreate(px.as_mut_ptr() as *mut c_void, w as usize, h as usize, 8, (w * 4) as usize, cs, BGRA);
+                if ctx.is_null() {
+                    CGColorSpaceRelease(cs);
+                    CGImageRelease(img);
+                    return Err("位图创建失败".into());
+                }
+                CGContextSetInterpolationQuality(ctx, INTERP_MEDIUM);
+                CGContextDrawImage(ctx, CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w as f64, height: h as f64 } }, img);
+                CGContextRelease(ctx);
+                CGColorSpaceRelease(cs);
+                CGImageRelease(img);
+                Ok(Shot { w, h, px, bgra: true })
             }
-            let img = img.map_err(|e| e.to_string())?;
-            let (w, h) = img.dimensions();
-            Ok(Shot { w, h, rgba: img.into_raw() })
         }
     }
+}
+
+/// 按比例缩到 max 以内（不放大）
+pub fn target(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let k = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
+    (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1))
 }
 
 #[cfg(test)]
@@ -422,13 +516,13 @@ mod tests {
 
     #[test]
     fn fit_keeps_aspect_and_never_upscales() {
-        let s = Synthetic::default().capture(&disp(), None).unwrap();
+        let s = Synthetic::default().capture(&disp(), None, 9999, 9999).unwrap();
         let (w, h, px) = fit(&s, 400, 400);
         assert_eq!((w, h), (400, 250));
         assert_eq!(px.len(), 400 * 250 * 4);
         let (w, h, _) = fit(&s, 4000, 4000);
         assert_eq!((w, h), (1600, 1000));
-        let j = encode_jpeg(&px, w.min(400), 250, 75);
+        let j = encode_jpeg(&px, w.min(400), 250, 75, false);
         assert!(j.starts_with(&[0xFF, 0xD8]));
     }
 

@@ -367,6 +367,8 @@ fn show_panel(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
+        // 必须是第一个插件：第二份进程启动时直接退出，把面板交给已经在跑的那份（不然会抢走本机控制接口）
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_panel(app)))
         .manage(AppState {
             lang: Mutex::new(i18n::system_lang()),
             items: Mutex::new(None),

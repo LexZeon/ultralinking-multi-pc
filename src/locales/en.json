@@ -147,5 +147,6 @@
   "pairPlaced": "Connected to “{name}” and placed it on the {side} of this computer. If it sits elsewhere on your desk, just drag it there; it saves automatically.",
   "trayAutostart": "Open at Login",
   "autoTitle": "Open at login",
-  "autoWhy": "After a restart this computer reconnects on its own, no need to open the app"
+  "autoWhy": "After a restart this computer reconnects on its own, no need to open the app",
+  "liveErrOld": "“{name}” runs an older version; update it to see its screen"
 }

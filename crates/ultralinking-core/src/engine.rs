@@ -9,7 +9,7 @@ use crate::geometry::{DeviceInfo, Display, World};
 use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
 use crate::net::{self, Link};
-use crate::proto::{Msg, VERSION};
+use crate::proto::{Msg, VERSION, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -315,6 +315,8 @@ struct Conn {
     name: String,
     os: String,
     displays: Vec<Display>,
+    /// 对方的协议版本
+    version: u16,
 }
 
 impl Drop for Conn {
@@ -1114,6 +1116,7 @@ impl Engine {
             name: name.clone(),
             os: os.clone(),
             displays: displays.clone(),
+            version,
         };
         if up.pair {
             self.conns.insert(up.conn, conn);
@@ -1151,7 +1154,7 @@ impl Engine {
         }
         // 断线前在看它的屏：重新请求
         for ((d, display), want) in &self.watching {
-            if *d == peer {
+            if *d == peer && conn.version >= VERSION_WATCH {
                 let _ = conn.tx.send(Msg::Watch { display: display.clone(), want: want.clone() });
             }
         }
@@ -1374,8 +1377,13 @@ impl Engine {
             self.streams.insert(key, s);
             return;
         }
-        if !self.sessions.contains_key(&dev) {
+        let Some(ver) = self.sessions.get(&dev).and_then(|c| self.conns.get(c)).map(|c| c.version) else {
             self.notify(Notice::WatchError { dev, display, reason: "offline".into() });
+            return;
+        };
+        if ver < VERSION_WATCH {
+            // 对方还是不支持看屏的旧版：不发（旧版收到不认识的消息会断线），请用户更新那台
+            self.notify(Notice::WatchError { dev, display, reason: "oldVersion".into() });
             return;
         }
         let key = (dev.clone(), display.clone());
