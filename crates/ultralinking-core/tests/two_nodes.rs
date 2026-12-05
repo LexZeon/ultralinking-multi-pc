@@ -346,3 +346,34 @@ async fn control_pair_preset_and_push() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 旧原型留下的示例排列（里面没有任何真电脑）不能挡住配对后的自动摆放
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_sample_layout_is_replaced_on_pair() {
+    let da = tmpdir("sa");
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::write(
+        da.join("layout.json"),
+        r#"{"version":2,"devices":[{"id":"studio-pc","x":0,"y":0,"pose":null},{"id":"macbook","x":2560,"y":1440,"pose":null}],"groups":[{"id":"g","name":"测试组","members":["studio-pc","macbook"]}],"links":{"disabled":["imac/builtin|travel/builtin"]}}"#,
+    )
+    .unwrap();
+    let a = node("A", da, vec![disp("1", 3840, 2400, 0, 0, 2.5)]).await;
+    let b = node_os("B", tmpdir("sb"), vec![disp("2", 1280, 720, 0, 0, 1.0)], "macos").await;
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    until("排列里有两台真电脑", || {
+        let l = a.h.layout().unwrap_or_default();
+        let ids: Vec<String> = l["devices"].as_array().map(|v| v.iter().map(|d| d["id"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        ids.contains(&aid) && ids.contains(&bid) && ids.len() == 2
+    })
+    .await;
+    until("B 也收到", || b.h.layout().is_some_and(|l| l["devices"].as_array().is_some_and(|v| v.len() == 2))).await;
+    until("A 有通往 B 的边", || {
+        a.h.test_push(ultralinking_core::geometry::Side::Right);
+        std::thread::sleep(Duration::from_millis(20));
+        a.h.status().focus.as_deref() == Some(bid.as_str())
+    })
+    .await;
+    a.h.shutdown();
+    b.h.shutdown();
+}

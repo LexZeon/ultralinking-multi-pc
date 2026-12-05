@@ -1028,6 +1028,11 @@ impl Engine {
         self.sessions.insert(peer.clone(), up.conn);
         self.next_try.remove(&peer);
         log::info!("已连上 {}", self.name_of(&peer));
+        // 早就配对过但排列里没有的电脑（比如当时排列被旧数据挡住）：补放进去。
+        // 刚配对的由发起方负责放，这里不插手，免得两边同时放、位置来回跳
+        if self.trusted.get(&peer).is_some_and(|p| now_ms().saturating_sub(p.paired_at) > 30_000) {
+            self.place_new(&peer);
+        }
         self.refresh_zones();
         self.notify(Notice::Devices);
     }
@@ -1397,17 +1402,42 @@ impl Engine {
     }
 
     /// 新配对的电脑还不在排列里：贴着本机放一个不重叠的位置（右、左、下、上）
+    /// 排列里要有本机。没有排列、或者排列里一台认识的电脑都没有（比如旧版原型留下的示例数据）
+    /// 就从本机重新开始；已经有别的真电脑但缺本机，就把本机放在空的地方
+    fn ensure_me_in_layout(&mut self) {
+        let ids: Vec<String> = self
+            .layout
+            .get("devices")
+            .and_then(|d| d.as_array())
+            .map(|a| a.iter().filter_map(|p| p.get("id").and_then(|v| v.as_str()).map(String::from)).collect())
+            .unwrap_or_default();
+        if ids.contains(&self.me.id) {
+            return;
+        }
+        let known = ids.iter().any(|i| self.trusted.contains_key(i));
+        if !known {
+            self.layout = serde_json::json!({ "version": 2, "devices": [{ "id": self.me.id, "x": 0, "y": 0, "pose": null }], "links": { "disabled": [] } });
+            return;
+        }
+        let w = self.world();
+        let right = w.rects.iter().map(|r| r.x + r.w).max().unwrap_or(0);
+        if let Some(list) = self.layout.get_mut("devices").and_then(|d| d.as_array_mut()) {
+            list.push(serde_json::json!({ "id": self.me.id, "x": right, "y": 0, "pose": null }));
+        }
+    }
+
     fn place_new(&mut self, id: &str) {
         let in_layout = self.layout.get("devices").and_then(|d| d.as_array()).is_some_and(|a| a.iter().any(|p| p.get("id").and_then(|v| v.as_str()) == Some(id)));
         if in_layout {
             return;
         }
-        let Some(rec) = self.trusted.get(id) else { return };
-        if rec.displays.is_empty() {
+        if self.trusted.get(id).is_none_or(|r| r.displays.is_empty()) {
             return;
         }
-        if self.layout.is_null() || self.layout.get("devices").is_none() {
-            self.layout = serde_json::json!({ "version": 2, "devices": [{ "id": self.me.id, "x": 0, "y": 0, "pose": null }], "links": { "disabled": [] } });
+        self.ensure_me_in_layout();
+        let Some(rec) = self.trusted.get(id).cloned() else { return };
+        if rec.displays.is_empty() {
+            return;
         }
         let w = self.world();
         let mine: Vec<_> = w.rects.iter().filter(|r| r.dev == self.me.id).collect();
