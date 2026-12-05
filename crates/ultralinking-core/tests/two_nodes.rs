@@ -286,9 +286,12 @@ async fn three_in_a_row_hands_over() {
     // 断开 A|B 那条连接：A 推不过去了
     let k = if format!("{aid}/1") < format!("{bid}/1") { format!("{aid}/1|{bid}/1") } else { format!("{bid}/1|{aid}/1") };
     a.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":1920,"y":0},{"id":cid,"x":3840,"y":0}],"links":{"disabled":[k]}}));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!hub.on_motion(1919, 300, 5.0, 0.0));
-    assert!(!hub.grabbed());
+    // 等新排列生效（机器忙时可能要多几毫秒）
+    until("断开生效", || !hub.on_motion(1919, 300, 5.0, 0.0) && !hub.grabbed() || {
+        hub.release(None);
+        false
+    })
+    .await;
 
     // 地图总览：直接操控不挨着的 C
     a.h.take_control(&cid);

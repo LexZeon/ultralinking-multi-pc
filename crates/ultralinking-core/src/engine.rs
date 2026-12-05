@@ -1315,7 +1315,10 @@ impl Engine {
         };
         self.trusted.insert(ps.peer.clone(), rec);
         self.save_peers();
-        self.place_new(&ps.peer);
+        // 只由发起方（用户正坐在前面输码的那台）摆放新电脑，避免两边各摆一次、互相覆盖
+        if ps.initiator {
+            self.place_new(&ps.peer);
+        }
         self.next_try.insert(ps.peer.clone(), (Instant::now(), Duration::from_millis(250)));
         // 让连接把剩下的消息发完再关
         let task = std::mem::replace(&mut c.task, tokio::spawn(async {}).abort_handle());
