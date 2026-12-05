@@ -50,6 +50,9 @@ async function init() {
   setupWelcome();
   if (!api.inTauri) setupFakeTray();
   setupMap();
+  const pb = $("pref-border");
+  pb.checked = await api.getBorderPref();
+  pb.addEventListener("change", () => api.setBorderPref(pb.checked));
   live.init({
     stage,
     mode: () => mode,

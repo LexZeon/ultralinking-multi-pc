@@ -54,7 +54,9 @@ body.native .sidebar.glass { background: transparent; backdrop-filter: none; -we
 
 /* —— 窗口：侧栏 + 展厅 —— */
 .sidebar { display: flex; flex-direction: column; }
-.lang { margin: auto 8px 0; padding-top: 20px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--label-3); }
+.pref { margin: auto 8px 0; padding-top: 20px; justify-content: space-between; font-size: 11px; color: var(--label-3); }
+.pref .track { transform: scale(.8); transform-origin: right center; }
+.lang { margin: 10px 8px 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--label-3); }
 .lang select { font: inherit; font-size: 12px; color: var(--label); background: var(--fill); border: 0; border-radius: 6px; height: 24px; padding: 0 6px; }
 .lang select:focus-visible { outline: 2px solid var(--accent); }
 

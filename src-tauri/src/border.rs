@@ -36,7 +36,10 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
     let t = |k: &str| crate::i18n::t(&lang, k);
     let keys = if cfg!(target_os = "macos") { "Ctrl+Option+Esc" } else { "Ctrl+Alt+Esc" };
     // away：只亮顶上那枚说明，不亮整圈（本机没有被别人操作）
-    let (text, hint, away) = match (&st.controlled, &st.away, st.watched.is_empty()) {
+    // 蓝框是可选的（默认关）：关着时被看、被操控都不建窗口；键鼠去了别的电脑的那枚灰色说明始终显示
+    let ring = crate::border_on(app);
+    let (controlled, watched_any) = if ring { (st.controlled.clone(), !st.watched.is_empty()) } else { (None, false) };
+    let (text, hint, away) = match (&controlled, &st.away, !watched_any) {
         (Some(c), _, _) => (t("borderControlled").replace("{name}", c), t("borderHint"), false),
         (None, Some(a), _) => (t("borderAway").replace("{name}", a), t("borderAwayHint").replace("{keys}", keys), true),
         (None, None, false) => (t("borderWatched").replace("{names}", &st.watched.join("、")), t("borderHint"), false),
