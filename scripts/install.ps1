@@ -54,6 +54,9 @@ function Run-Installer($exe) {
   Say "运行安装程序（当前用户，静默）…"
   Say '装完 Windows 会请求一次管理员确认，用来让你的其他电脑能连进来（防火墙放行）。请点「是」。'
   Get-Process -Name 'ultralinking', $AppName -ErrorAction SilentlyContinue | Stop-Process -Force
+  # 以前在 AI 助手的容器里装过的话，那份副本会挡住真正的安装（命令行会先找到它），清掉
+  Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages\*\LocalCache\Local\UltraLinking Multi PC') -Directory -ErrorAction SilentlyContinue |
+    ForEach-Object { Say "清理容器里的旧副本：$($_.FullName)"; Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
   $procId = Start-Outside "`"$exe`" /S"
   if ($procId) { Wait-Pid $procId } else { Start-Process -FilePath $exe -ArgumentList '/S' -Wait }
 
