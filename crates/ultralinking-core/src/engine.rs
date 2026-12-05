@@ -10,6 +10,7 @@ use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
 use crate::net::{self, Link};
 use crate::proto::{Msg, VERSION};
+use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -41,11 +42,13 @@ pub struct Config {
     pub notify: Box<dyn Fn(Notice) + Send + Sync>,
     /// 本机控制接口（127.0.0.1，令牌在 dir/control.json），给命令行和 agent 用
     pub control: bool,
+    /// 截屏（看屏功能）
+    pub screen: Arc<dyn Screen>,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, screen: screen::native() }
     }
 }
 
@@ -70,7 +73,39 @@ pub enum Notice {
     Layout,
     /// Mac：辅助功能权限
     Permission { ok: bool },
+    /// 看屏失败：offline / collabOff / permission（那台 Mac 没给屏幕录制）/ noDisplay
+    WatchError { dev: String, display: String, reason: String },
+    /// 本机正被这些电脑看着（空 = 没人看）。界面据此在屏幕四周亮边框
+    Watched { names: Vec<String> },
+    /// 别的电脑想看本机屏幕，但本机（Mac）还没给屏幕录制权限：系统授权框已弹出
+    ScreenPermissionNeeded { by: String },
+    /// 在总览画面上直接操作那台电脑结束了（对方没开协同、断线、急停）
+    ViewEnded { dev: String, reason: String },
 }
+
+/// 总览画面上的操作（界面 → 核心）
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ViewInput {
+    /// 光标移到那块屏的相对位置（0..1）
+    Point { display: String, nx: f32, ny: f32 },
+    Button { b: u8, down: bool },
+    /// 1/120 格，正数 = 向上 / 向右
+    Wheel { dx: i32, dy: i32 },
+    /// USB HID 键码
+    Key { hid: u16, down: bool },
+    /// 结束操作：松开所有键，对方收回自己的光标
+    End,
+}
+
+/// 交给界面的一帧
+pub struct FrameOut<'a> {
+    pub dev: &'a str,
+    pub display: &'a str,
+    pub frame: &'a Frame,
+}
+
+pub type FrameSink = Arc<dyn Fn(FrameOut) + Send + Sync>;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +146,7 @@ struct Shared {
     found: Vec<FoundView>,
     layout: Option<serde_json::Value>,
     status: Status,
+    sink: Option<FrameSink>,
 }
 
 enum Cmd {
@@ -126,6 +162,10 @@ enum Cmd {
     TestPush(crate::geometry::Side),
     TestMove(f64, f64),
     Seen(Seen),
+    Watch(String, String, Want),
+    Unwatch(String, String),
+    FrameAck(String, String),
+    View(String, ViewInput),
     Shutdown,
 }
 
@@ -134,6 +174,7 @@ pub struct Handle {
     tx: UnboundedSender<Ev>,
     shared: Arc<Mutex<Shared>>,
     platform: Arc<dyn Platform>,
+    screen: Arc<dyn Screen>,
 }
 
 impl Handle {
@@ -197,6 +238,31 @@ impl Handle {
     pub fn cursor(&self) -> (i32, i32) {
         self.platform.cursor()
     }
+    // —— 看屏 ——
+    /// 界面收画面的地方（每帧调用一次，在核心的线程里，要快）
+    pub fn set_frame_sink(&self, sink: Option<FrameSink>) {
+        self.shared.lock().unwrap().sink = sink;
+    }
+    /// 开始（或更新）看某台电脑的某块屏。本机的屏也可以看。重复调用只更新清晰度/区域/帧率
+    pub fn watch(&self, dev: &str, display: &str, want: Want) {
+        self.cmd(Cmd::Watch(dev.into(), display.into(), want))
+    }
+    pub fn unwatch(&self, dev: &str, display: &str) {
+        self.cmd(Cmd::Unwatch(dev.into(), display.into()))
+    }
+    /// 界面画完了一帧，可以发下一帧了
+    pub fn frame_ack(&self, dev: &str, display: &str) {
+        self.cmd(Cmd::FrameAck(dev.into(), display.into()))
+    }
+    /// 在总览画面上直接操作那台电脑
+    pub fn view_input(&self, dev: &str, input: ViewInput) {
+        self.cmd(Cmd::View(dev.into(), input))
+    }
+    /// 本机能不能截屏（Mac：屏幕录制权限）。prompt=true 时请求（用户在总览里打开「实时画面」时）
+    pub fn screen_permission(&self, prompt: bool) -> bool {
+        self.screen.permitted(prompt)
+    }
+
     /// 测试用：假装光标从本机某条通往别的电脑的边推出去（走和真实钩子相同的路径）
     pub fn test_push(&self, side: crate::geometry::Side) {
         self.cmd(Cmd::TestPush(side))
@@ -320,6 +386,16 @@ struct Engine {
     clip_known: HashMap<String, u64>,
     epoch: Instant,
     discovery: Option<discovery::Discovery>,
+
+    /// 本机正在发出的画面：(观看方 id，本机 = "")，屏 id
+    streams: HashMap<(String, String), Stream>,
+    /// 本机在看别的电脑的哪些屏（断线重连后重新请求）
+    watching: HashMap<(String, String), Want>,
+    /// 正在总览画面上直接操作的电脑
+    view_ctl: Option<String>,
+    watched_names: Vec<String>,
+    /// 每次运行只替用户弹一次屏幕录制授权框
+    screen_asked: bool,
 }
 
 fn text_hash(s: &str) -> u64 {
@@ -405,7 +481,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let clip = cfg.clipboard.then(|| clipboard_thread(ev_tx.clone()));
     let injector = Injector::new(cfg.platform.clone());
-    let (platform, control, dir) = (cfg.platform.clone(), cfg.control, cfg.dir.clone());
+    let (platform, control, dir, scr) = (cfg.platform.clone(), cfg.control, cfg.dir.clone(), cfg.screen.clone());
     let mut e = Engine {
         me,
         private: Arc::new(private),
@@ -435,6 +511,11 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         clip_known: HashMap::new(),
         epoch: Instant::now(),
         discovery: None,
+        streams: HashMap::new(),
+        watching: HashMap::new(),
+        view_ctl: None,
+        watched_names: Vec::new(),
+        screen_asked: false,
         cfg,
     };
     if e.cfg.beacon_port != 0 || e.cfg.mdns {
@@ -453,7 +534,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     e.ensure_input(false);
     e.publish();
     tokio::spawn(e.run(ev_rx));
-    let h = Handle { tx: ev_tx, shared, platform };
+    let h = Handle { tx: ev_tx, shared, platform, screen: scr };
     if control {
         if let Err(e) = crate::control::serve(h.clone(), &dir).await {
             log::warn!("本机控制接口没起来：{e}");
@@ -527,6 +608,8 @@ impl Engine {
             self.injector.release_all();
             let _ = p;
         }
+        self.streams.clear();
+        self.end_view("quit");
         for (_, c) in self.conns.drain() {
             c.task.abort();
         }
@@ -726,6 +809,12 @@ impl Engine {
             self.controlled_by = None;
             self.notify(Notice::ControlledBy { dev: None, name: None });
         }
+        self.streams.retain(|(v, _), _| v != peer);
+        self.refresh_watched();
+        if self.view_ctl.as_deref() == Some(peer) {
+            self.view_ctl = None;
+            self.notify(Notice::ViewEnded { dev: peer.into(), reason: "offline".into() });
+        }
         self.next_try.insert(peer.into(), (Instant::now(), Duration::from_millis(250)));
         self.refresh_zones();
         self.notify(Notice::Devices);
@@ -911,7 +1000,28 @@ impl Engine {
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: self.permission });
             }
-            Cmd::Release => self.release_local(None),
+            Cmd::Release => {
+                self.release_local(None);
+                self.end_view("released");
+            }
+            Cmd::Watch(dev, display, want) => self.watch(dev, display, want),
+            Cmd::Unwatch(dev, display) => {
+                if dev == self.me.id {
+                    self.streams.remove(&(String::new(), display));
+                } else if self.watching.remove(&(dev.clone(), display.clone())).is_some() {
+                    self.send(&dev, Msg::Unwatch { display });
+                }
+            }
+            Cmd::FrameAck(dev, display) => {
+                if dev == self.me.id {
+                    if let Some(s) = self.streams.get(&(String::new(), display)) {
+                        s.ack();
+                    }
+                } else {
+                    self.send(&dev, Msg::FrameAck { display });
+                }
+            }
+            Cmd::View(dev, input) => self.view_input(dev, input),
             Cmd::TestPush(side) => {
                 if let Some(z) = self.hub.zones().into_iter().find(|z| z.side == side) {
                     let along = (z.from + z.to) / 2;
@@ -946,6 +1056,9 @@ impl Engine {
             self.notify(Notice::Permission { ok: self.permission });
         } else {
             self.release_local(None);
+            self.end_view("collabOff");
+            self.streams.retain(|(v, _), _| v.is_empty());
+            self.refresh_watched();
             if let Some(p) = self.controlled_by.take() {
                 self.injector.release_all();
                 self.send(&p, Msg::Reject);
@@ -1023,6 +1136,12 @@ impl Engine {
         self.save_peers();
         if !self.layout.is_null() {
             let _ = conn.tx.send(Msg::Layout { rev: self.rev, json: self.layout.to_string() });
+        }
+        // 断线前在看它的屏：重新请求
+        for ((d, display), want) in &self.watching {
+            if *d == peer {
+                let _ = conn.tx.send(Msg::Watch { display: display.clone(), want: want.clone() });
+            }
         }
         self.conns.insert(up.conn, conn);
         self.sessions.insert(peer.clone(), up.conn);
@@ -1161,6 +1280,10 @@ impl Engine {
                 }
             }
             Msg::Reject => {
+                if self.view_ctl.as_deref() == Some(&peer) {
+                    self.view_ctl = None;
+                    self.notify(Notice::ViewEnded { dev: peer.clone(), reason: "collabOff".into() });
+                }
                 if let Focus::Remote { peer: cur, exit } = &self.focus {
                     if *cur == peer {
                         let exit = *exit;
@@ -1170,7 +1293,192 @@ impl Engine {
                     }
                 }
             }
+            // —— 看屏：被看方 ——
+            Msg::Watch { display, want } => self.serve_watch(peer, display, want),
+            Msg::Unwatch { display } => {
+                self.streams.remove(&(peer, display));
+                self.refresh_watched();
+            }
+            Msg::FrameAck { display } => {
+                if let Some(s) = self.streams.get(&(peer, display)) {
+                    s.ack();
+                }
+            }
+            Msg::Point { x, y } => {
+                if self.controlled_by.as_deref() == Some(&peer) {
+                    self.injector.point(x, y);
+                }
+            }
+            // —— 看屏：观看方 ——
+            Msg::Frame { display, seq, w, h, region, cursor, jpeg } => {
+                if !self.watching.contains_key(&(peer.clone(), display.clone())) {
+                    return; // 已经不看了，迟到的帧
+                }
+                let sink = self.shared.lock().unwrap().sink.clone();
+                match sink {
+                    Some(f) => f(FrameOut { dev: &peer, display: &display, frame: &Frame { seq, w, h, region, cursor, jpeg } }),
+                    None => {
+                        self.send(&peer, Msg::FrameAck { display });
+                    }
+                }
+            }
+            Msg::WatchDenied { display, reason } => {
+                self.watching.remove(&(peer.clone(), display.clone()));
+                self.notify(Notice::WatchError { dev: peer, display, reason });
+            }
             Msg::Hello { .. } | Msg::PairShowing | Msg::PairSpake(_) | Msg::PairConfirm(_) | Msg::PairResult { .. } => {}
+        }
+    }
+
+    // —— 看屏 ——
+    fn watch(&mut self, dev: String, display: String, want: Want) {
+        if dev == self.me.id {
+            let key = (String::new(), display.clone());
+            if let Some(s) = self.streams.get(&key).filter(|s| s.alive()) {
+                s.update(want);
+                return;
+            }
+            if !self.cfg.screen.permitted(false) {
+                self.notify(Notice::WatchError { dev, display, reason: "permission".into() });
+                return;
+            }
+            let sink = self.shared.clone();
+            let me = self.me.id.clone();
+            let d2 = display.clone();
+            let send = Box::new(move |f: Frame| {
+                let s = sink.lock().unwrap().sink.clone();
+                if let Some(s) = s {
+                    s(FrameOut { dev: &me, display: &d2, frame: &f });
+                }
+                true
+            });
+            let s = self.start_stream(display, want, send);
+            self.streams.insert(key, s);
+            return;
+        }
+        if !self.sessions.contains_key(&dev) {
+            self.notify(Notice::WatchError { dev, display, reason: "offline".into() });
+            return;
+        }
+        let key = (dev.clone(), display.clone());
+        if self.watching.get(&key) == Some(&want) {
+            return;
+        }
+        self.watching.insert(key, want.clone());
+        self.send(&dev, Msg::Watch { display, want });
+    }
+
+    fn start_stream(&self, display: String, want: Want, send: Box<dyn Fn(Frame) -> bool + Send>) -> Stream {
+        let hub = self.hub.clone();
+        let p = self.cfg.platform.clone();
+        Stream::start(
+            self.cfg.screen.clone(),
+            want,
+            Box::new(move || hub.displays().into_iter().find(|d| d.id == display)),
+            Box::new(move || p.cursor()),
+            send,
+        )
+    }
+
+    /// 别的电脑要看本机的屏
+    fn serve_watch(&mut self, peer: String, display: String, want: Want) {
+        let deny = |e: &Self, reason: &str| {
+            e.send(&peer, Msg::WatchDenied { display: display.clone(), reason: reason.into() });
+        };
+        if !self.collab {
+            return deny(self, "collabOff");
+        }
+        if !self.me.displays.iter().any(|d| d.id == display) {
+            return deny(self, "noDisplay");
+        }
+        if !self.cfg.screen.permitted(false) {
+            // 有人要看 = 用户在那边打开了这个功能：在本机弹一次系统授权框，并告诉本机界面
+            if !self.screen_asked {
+                self.screen_asked = true;
+                let ok = self.cfg.screen.permitted(true);
+                let by = self.name_of(&peer);
+                self.notify(Notice::ScreenPermissionNeeded { by });
+                if !ok {
+                    return deny(self, "permission");
+                }
+            } else {
+                return deny(self, "permission");
+            }
+        }
+        let key = (peer.clone(), display.clone());
+        if let Some(s) = self.streams.get(&key).filter(|s| s.alive()) {
+            s.update(want);
+            return;
+        }
+        let Some(tx) = self.sessions.get(&peer).and_then(|c| self.conns.get(c)).map(|c| c.tx.clone()) else { return };
+        let d2 = display.clone();
+        let send = Box::new(move |f: Frame| {
+            tx.send(Msg::Frame { display: d2.clone(), seq: f.seq, w: f.w, h: f.h, region: f.region, cursor: f.cursor, jpeg: f.jpeg }).is_ok()
+        });
+        let s = self.start_stream(display, want, send);
+        self.streams.insert(key, s);
+        self.refresh_watched();
+    }
+
+    fn refresh_watched(&mut self) {
+        let mut names: Vec<String> = self.streams.keys().filter(|(v, _)| !v.is_empty()).map(|(v, _)| self.name_of(v)).collect();
+        names.sort();
+        names.dedup();
+        if names != self.watched_names {
+            self.watched_names = names.clone();
+            self.notify(Notice::Watched { names });
+        }
+    }
+
+    /// 总览画面上直接操作
+    fn view_input(&mut self, dev: String, input: ViewInput) {
+        if dev == self.me.id {
+            return; // 在画面上操作自己没有意义（会无限套娃），界面也不允许
+        }
+        match input {
+            ViewInput::Point { display, nx, ny } => {
+                let Some(d) = self.trusted.get(&dev).and_then(|p| p.displays.iter().find(|d| d.id == display).cloned()) else { return };
+                let x = d.x + (nx.clamp(0.0, 0.9999) * d.width as f32) as i32;
+                let y = d.y + (ny.clamp(0.0, 0.9999) * d.height as f32) as i32;
+                if self.view_ctl.as_deref() == Some(&dev) {
+                    self.send(&dev, Msg::Point { x, y });
+                    return;
+                }
+                // 接管：先收回别处的键鼠
+                if let Some(old) = self.view_ctl.take() {
+                    self.send(&old, Msg::Release);
+                }
+                self.release_local(None);
+                if self.send(&dev, Msg::Enter { display, x, y }) {
+                    self.view_ctl = Some(dev);
+                } else {
+                    self.notify(Notice::ViewEnded { dev, reason: "offline".into() });
+                }
+            }
+            ViewInput::End => {
+                if self.view_ctl.as_deref() == Some(&dev) {
+                    self.end_view("ended");
+                }
+            }
+            other => {
+                if self.view_ctl.as_deref() != Some(&dev) {
+                    return;
+                }
+                let m = match other {
+                    ViewInput::Button { b, down } => Msg::Button { b, down },
+                    ViewInput::Wheel { dx, dy } => Msg::Wheel { dx, dy },
+                    ViewInput::Key { hid, down } => Msg::Key { hid, down },
+                    _ => unreachable!(),
+                };
+                self.send(&dev, m);
+            }
+        }
+    }
+
+    fn end_view(&mut self, reason: &str) {
+        if let Some(dev) = self.view_ctl.take() {
+            self.send(&dev, Msg::Release);
+            self.notify(Notice::ViewEnded { dev, reason: reason.into() });
         }
     }
 
@@ -1202,7 +1510,10 @@ impl Engine {
                     None => self.hub.release(None),
                 }
             }
-            Captured::Escape => self.release_local(None),
+            Captured::Escape => {
+                self.release_local(None);
+                self.end_view("released");
+            }
             other => {
                 let Focus::Remote { peer, .. } = &self.focus else {
                     // 钩子以为交出去了，其实没有：收回

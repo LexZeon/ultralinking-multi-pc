@@ -1,6 +1,7 @@
 //! 两台电脑之间的消息。全部走同一条加密连接，按顺序到达。
 
 use crate::geometry::Display;
+use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 1;
@@ -47,6 +48,19 @@ pub enum Msg {
 
     /// 剪贴板文字，双向
     Clipboard { text: String },
+
+    // —— 看屏（总览里的实时画面）。新消息只加在末尾，老版本收到不认识的会断开重连，不会错乱 ——
+    /// 观看方 → 被看方：请开始（或更新）发这块屏的画面
+    Watch { display: String, want: Want },
+    Unwatch { display: String },
+    /// 被看方 → 观看方：一帧 JPEG
+    Frame { display: String, seq: u32, w: u32, h: u32, region: Option<[f32; 4]>, cursor: Option<[f32; 2]>, jpeg: Vec<u8> },
+    /// 观看方收下了一帧（流控：被看方据此决定什么时候发下一帧）
+    FrameAck { display: String },
+    /// 被看方拒绝：collabOff（没开协同模式）/ permission（Mac 没给屏幕录制权限）/ noDisplay
+    WatchDenied { display: String, reason: String },
+    /// 在总览画面上直接操作：光标移到绝对位置（被控方系统坐标）。先用 Enter 接管，之后用它
+    Point { x: i32, y: i32 },
 }
 
 impl Msg {

@@ -9,6 +9,7 @@ pub mod input;
 pub mod keymap;
 pub mod net;
 pub mod proto;
+pub mod screen;
 pub mod store;
 
 pub use engine::{start, Config, DeviceView, FoundView, Handle, Notice, Status};

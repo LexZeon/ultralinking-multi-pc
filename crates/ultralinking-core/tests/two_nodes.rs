@@ -346,3 +346,78 @@ async fn control_pair_preset_and_push() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 看屏 + 在画面上直接操作：A 看 B 的屏（B 是不挨着的电脑也可以），收到画面、按节奏确认；
+/// 在画面上点一下 → B 的光标跳到对应位置并按下；B 关掉协同 → 画面停、操作结束。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_and_operate_on_picture() {
+    use ultralinking_core::engine::ViewInput;
+    use ultralinking_core::screen::Want;
+    let a = node("A", tmpdir("wa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir("wb"), vec![disp("7", 1600, 1000, 0, 0, 1.0)], "macos").await;
+    let bid = b.h.status().id;
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+
+    // 界面收画面：记下来，收到就确认（模拟界面画完）
+    let frames = Arc::new(Mutex::new(Vec::<(String, String, u32, u32, usize, Option<[f32; 2]>)>::new()));
+    let f2 = frames.clone();
+    let h2 = a.h.clone();
+    a.h.set_frame_sink(Some(Arc::new(move |f: ultralinking_core::engine::FrameOut| {
+        f2.lock().unwrap().push((f.dev.to_string(), f.display.to_string(), f.frame.w, f.frame.h, f.frame.jpeg.len(), f.frame.cursor));
+        h2.frame_ack(f.dev, f.display);
+    })));
+    let t = Instant::now();
+    a.h.watch(&bid, "7", Want { max_w: 400, max_h: 400, fps: 30, region: None });
+    until("收到 B 的画面", || frames.lock().unwrap().len() >= 5).await;
+    println!("首帧到 5 帧：{:?}", t.elapsed());
+    {
+        let f = frames.lock().unwrap();
+        assert!(f.iter().all(|x| x.0 == bid && x.1 == "7" && (x.2, x.3) == (400, 250) && x.4 > 100));
+    }
+    until("B 知道自己被看着", || b.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::Watched { names } if names == &["A".to_string()]))).await;
+
+    // 放大：只要左上角四分之一，清晰度更高
+    a.h.watch(&bid, "7", Want { max_w: 800, max_h: 800, fps: 30, region: Some([0.0, 0.0, 0.5, 0.5]) });
+    until("区域画面", || frames.lock().unwrap().last().is_some_and(|x| (x.2, x.3) == (800, 500))).await;
+
+    // 在画面上点 (0.25, 0.5) → B 的 (400, 500)
+    b.v.clear_log();
+    a.h.view_input(&bid, ViewInput::Point { display: "7".into(), nx: 0.25, ny: 0.5 });
+    a.h.view_input(&bid, ViewInput::Point { display: "7".into(), nx: 0.5, ny: 0.5 });
+    a.h.view_input(&bid, ViewInput::Button { b: 0, down: true });
+    a.h.view_input(&bid, ViewInput::Button { b: 0, down: false });
+    a.h.view_input(&bid, ViewInput::Key { hid: 0x04, down: true });
+    until("B 收到操作", || b.v.log().iter().any(|e| matches!(e, Injected::Key { hid: 0x04, down: true }))).await;
+    let log = b.v.log();
+    assert!(log.contains(&Injected::Move { x: 400, y: 500 }), "{log:?}");
+    assert!(log.contains(&Injected::Move { x: 800, y: 500 }), "{log:?}");
+    assert!(log.contains(&Injected::Button { b: 0, down: true }));
+    until("B 显示被操控", || b.h.status().controlled_by.is_some()).await;
+
+    // 结束操作：按着的键松开，B 收回
+    a.h.view_input(&bid, ViewInput::End);
+    until("B 松开按键", || b.v.log().iter().any(|e| matches!(e, Injected::Key { hid: 0x04, down: false }))).await;
+    until("B 不再被操控", || b.h.status().controlled_by.is_none()).await;
+
+    // B 关协同：不再发画面，A 被告知
+    a.h.view_input(&bid, ViewInput::Point { display: "7".into(), nx: 0.1, ny: 0.1 });
+    until("又接管", || b.h.status().controlled_by.is_some()).await;
+    b.h.set_collab(false);
+    until("A 的操作结束", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ViewEnded { .. }))).await;
+    until("B 不再被看", || b.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::Watched { names } if names.is_empty()))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let n = frames.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(frames.lock().unwrap().len(), n, "关了协同还在发画面");
+
+    // 再看：被拒绝，原因是没开协同
+    a.h.watch(&bid, "7", Want { max_w: 400, max_h: 400, fps: 5, region: None });
+    until("被拒绝", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::WatchError { reason, .. } if reason == "collabOff"))).await;
+
+    // 看本机自己的屏也行（总览里本机那块）
+    let aid = a.h.status().id;
+    a.h.watch(&aid, "1", Want { max_w: 192, max_h: 192, fps: 10, region: None });
+    until("本机画面", || frames.lock().unwrap().iter().any(|x| x.0 == aid && x.2 == 192)).await;
+    a.h.unwatch(&aid, "1");
+}
