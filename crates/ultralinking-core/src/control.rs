@@ -78,11 +78,18 @@ fn handle(h: &Handle, cmd: &str, a: Value) -> Value {
     match cmd {
         "status" => {
             let (x, y) = h.cursor();
-            json!({ "ok": true, "status": h.status(), "cursor": [x, y] })
+            json!({ "ok": true, "status": h.status(), "cursor": [x, y], "edges": h.edges() })
         }
         "devices" => json!({ "ok": true, "devices": h.devices() }),
         "found" => json!({ "ok": true, "found": h.found() }),
         "layout" => json!({ "ok": true, "layout": h.layout() }),
+        "setLayout" => match a.get("layout") {
+            Some(l) if l.get("devices").is_some_and(|d| d.is_array()) => {
+                h.set_layout(l.clone());
+                ok
+            }
+            _ => json!({ "ok": false, "error": "layout.devices" }),
+        },
         "collab" => {
             h.set_collab(a.get("on").and_then(Value::as_bool).unwrap_or(true));
             ok

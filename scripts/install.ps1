@@ -41,25 +41,75 @@ function Run-Installer($exe) {
   Start-Process -FilePath $exe -ArgumentList '/S' -Wait
 }
 
+# GitHub Desktop 自带 git，但不放进 PATH：先用它，免得再装一份
+function Find-Git {
+  if (Have 'git') { return $true }
+  $gd = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'GitHubDesktop\app-*\resources\app\git\cmd\git.exe') -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+  if ($gd) { $env:Path = "$($gd.DirectoryName);$env:Path"; return $true }
+  return $false
+}
+
+# 仓库私有期间：用本机已登录的 GitHub 凭据（git 凭据管理器 / 环境变量）读 Release。公开后不需要
+function Get-GitHubToken {
+  foreach ($v in 'ULTRALINKING_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN') {
+    $t = [Environment]::GetEnvironmentVariable($v); if ($t) { return $t }
+  }
+  if (-not (Find-Git)) { return $null }
+  try {
+    $out = "protocol=https`nhost=github.com`n`n" | git -c credential.interactive=never credential fill 2>$null
+    $line = $out | Where-Object { $_ -like 'password=*' } | Select-Object -First 1
+    if ($line) { return $line.Substring(9) }
+  } catch {}
+  return $null
+}
+
 function Try-Release {
   if ($env:ULTRALINKING_FROM_SOURCE -eq '1') { return $false }
   try {
     Say "查找 $Repo 的安装包…"
-    $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'ultralinking-installer' }
+    $h = @{ 'User-Agent' = 'ultralinking-installer'; 'Accept' = 'application/vnd.github+json' }
     $pattern = if ($IsArm) { '_arm64-setup\.exe$' } else { '_x64-setup\.exe$' }
-    $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+    $asset = $null
+    try {
+      $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers $h
+      $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+    } catch {}
+    if (-not $asset) {
+      # 私有仓库，或者只有内测（草稿 / 预发布）版本：带上凭据再找最新的一个
+      $tok = Get-GitHubToken
+      if ($tok) {
+        $h['Authorization'] = "Bearer $tok"
+        $rels = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=20" -Headers $h
+        foreach ($r in $rels) {
+          $asset = $r.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+          if ($asset) { Say "使用 $($r.name)"; break }
+        }
+      }
+    }
     if (-not $asset) { Say '还没有可用的安装包，改为从源码编译。'; return $false }
     $tmp = Join-Path $env:TEMP $asset.name
-    Say "下载 $($asset.browser_download_url)"
-    Invoke-WebRequest $asset.browser_download_url -OutFile $tmp
+    Say "下载 $($asset.name)（$([math]::Round($asset.size / 1MB, 1)) MB）"
+    $dh = $h.Clone(); $dh['Accept'] = 'application/octet-stream'
+    # GitHub 把下载转到存储服务器；PowerShell 5.1 跳转时会带上凭据导致被拒，所以先拿到跳转地址再不带凭据下载
+    $loc = $null
+    try {
+      $r = Invoke-WebRequest $asset.url -Headers $dh -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+      if ($r.StatusCode -ge 300) { $loc = $r.Headers.Location }
+    } catch {
+      $resp = $_.Exception.Response
+      if ($resp -and [int]$resp.StatusCode -ge 300 -and [int]$resp.StatusCode -lt 400) { $loc = $resp.Headers['Location'] } else { throw }
+    }
+    if ($loc) { Invoke-WebRequest $loc -OutFile $tmp -UseBasicParsing }
+    else { Invoke-WebRequest $asset.url -Headers $dh -OutFile $tmp -UseBasicParsing }
     Run-Installer $tmp
     return $true
-  } catch { Say '没取到安装包，改为从源码编译。'; return $false }
+  } catch { Say "没取到安装包（$($_.Exception.Message)），改为从源码编译。"; return $false }
 }
 
 function Ensure-Toolchain {
   Refresh-Path
-  if (-not (Have 'git'))   { Winget-Install 'Git.Git' }
+  if (-not (Find-Git))     { Winget-Install 'Git.Git' }
   $nodeOk = (Have 'node') -and ([int](node -p "process.versions.node.split('.')[0]") -ge 18)
   if (-not $nodeOk)        { Winget-Install 'OpenJS.NodeJS.LTS' }
   if (-not (Have 'cargo')) { Winget-Install 'Rustlang.Rustup'; rustup default stable | Out-Host }

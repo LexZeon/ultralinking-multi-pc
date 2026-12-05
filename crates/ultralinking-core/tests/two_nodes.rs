@@ -425,3 +425,110 @@ async fn watch_and_operate_on_picture() {
     until("本机画面", || frames.lock().unwrap().iter().any(|x| x.0 == aid && x.2 == 192)).await;
     a.h.unwatch(&aid, "1");
 }
+
+/// 旧原型留下的示例排列（里面没有任何真电脑）不能挡住配对后的自动摆放
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_sample_layout_is_replaced_on_pair() {
+    let da = tmpdir("sa");
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::write(
+        da.join("layout.json"),
+        r#"{"version":2,"devices":[{"id":"studio-pc","x":0,"y":0,"pose":null},{"id":"macbook","x":2560,"y":1440,"pose":null}],"groups":[{"id":"g","name":"测试组","members":["studio-pc","macbook"]}],"links":{"disabled":["imac/builtin|travel/builtin"]}}"#,
+    )
+    .unwrap();
+    let a = node("A", da, vec![disp("1", 3840, 2400, 0, 0, 2.5)]).await;
+    let b = node_os("B", tmpdir("sb"), vec![disp("2", 1280, 720, 0, 0, 1.0)], "macos").await;
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    until("排列里有两台真电脑", || {
+        let l = a.h.layout().unwrap_or_default();
+        let ids: Vec<String> = l["devices"].as_array().map(|v| v.iter().map(|d| d["id"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        ids.contains(&aid) && ids.contains(&bid) && ids.len() == 2
+    })
+    .await;
+    until("B 也收到", || b.h.layout().is_some_and(|l| l["devices"].as_array().is_some_and(|v| v.len() == 2))).await;
+    until("A 有通往 B 的边", || {
+        a.h.test_push(ultralinking_core::geometry::Side::Right);
+        std::thread::sleep(Duration::from_millis(20));
+        a.h.status().focus.as_deref() == Some(bid.as_str())
+    })
+    .await;
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+/// 第三台只和中间那台配对：它发来的排列里没有第一台，中间那台要把第一台留住
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn third_computer_keeps_existing_neighbours() {
+    use ultralinking_core::geometry::Side;
+    let a = node("A", tmpdir("ka"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir("kb"), vec![disp("1", 1280, 720, 0, 0, 1.0)], "macos").await;
+    let c = node("C", tmpdir("kc"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await; // B 放在 A 右边
+    let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
+    pair(&c, &a).await; // C 发起：它的排列里只有 C 和 A
+    let ids = |n: &Node| -> Vec<String> {
+        n.h.layout().unwrap_or_default()["devices"].as_array().map(|v| v.iter().map(|d| d["id"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default()
+    };
+    until("A 的排列有三台", || { let v = ids(&a); v.contains(&aid) && v.contains(&bid) && v.contains(&cid) }).await;
+    until("B、C 也同步到三台", || ids(&b).len() == 3 && ids(&c).len() == 3).await;
+    // A 右边仍通 B，左边通 C
+    for (side, want) in [(Side::Right, bid.clone()), (Side::Left, cid.clone())] {
+        until("A 推边交接", || {
+            a.h.test_push(side);
+            std::thread::sleep(Duration::from_millis(20));
+            a.h.status().focus.as_deref() == Some(want.as_str())
+        })
+        .await;
+        a.h.release();
+        until("回本机", || a.h.status().focus.is_none()).await;
+    }
+    for n in [&a, &b, &c] {
+        n.h.shutdown();
+    }
+}
+
+/// 一台保存排列，另一台收到通知的那一刻读到的就得是新排列（面板收到通知马上去读）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_layout_visible_on_other_computer_at_notice() {
+    let a = node("A", tmpdir("la"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    // B 自己搭：通知回调里立刻读 layout()，和面板一样
+    let v = Arc::new(Virtual::with_os(vec![disp("1", 1280, 720, 0, 0, 1.0)], "macos"));
+    let cell: Arc<std::sync::OnceLock<Handle>> = Arc::new(std::sync::OnceLock::new());
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    let (c2, s2, n2) = (cell.clone(), seen.clone(), notes.clone());
+    let dir = tmpdir("lb");
+    let mut cfg = Config::new(dir.clone(), "B".into(), v.clone(), Box::new(move |n| {
+        if n == Notice::Layout {
+            if let Some(h) = c2.get() {
+                s2.lock().unwrap().push(h.layout().unwrap_or_default());
+            }
+        }
+        n2.lock().unwrap().push(n);
+    }));
+    cfg.port = 0;
+    cfg.beacon_port = 0;
+    cfg.mdns = false;
+    cfg.clipboard = false;
+    let h = ultralinking_core::start(cfg).await.unwrap();
+    cell.set(h.clone()).ok();
+    let b = Node { h, v, notes, dir };
+    pair(&a, &b).await;
+    let bid = b.h.status().id;
+    until("B 有排列", || b.h.layout().is_some_and(|l| l["devices"].as_array().is_some_and(|d| d.len() == 2))).await;
+    let mut l = a.h.layout().unwrap();
+    for d in l["devices"].as_array_mut().unwrap() {
+        if d["id"] == bid.as_str() {
+            d["y"] = 777.into();
+        }
+    }
+    seen.lock().unwrap().clear();
+    a.h.set_layout(l);
+    until("B 收到通知时读到的就是新的", || {
+        seen.lock().unwrap().iter().any(|l| l["devices"].as_array().unwrap().iter().any(|d| d["id"] == bid.as_str() && d["y"] == 777))
+    })
+    .await;
+    a.h.shutdown();
+    b.h.shutdown();
+}

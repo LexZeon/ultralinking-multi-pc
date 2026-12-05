@@ -41,7 +41,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy>");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup]");
     2
 }
 
@@ -149,6 +149,13 @@ pub fn main(args: &[String]) -> i32 {
                 eprintln!("布局需要 {{\"version\":2,\"devices\":[{{\"id\",\"x\",\"y\"}}]}}");
                 return 1;
             }
+            // 程序在运行：交给它，马上生效并同步给其他电脑
+            if let Some(dir) = config_dir() {
+                if let Ok(r) = ultralinking_core::control::request(&dir, "setLayout", serde_json::json!({ "layout": v.clone() })) {
+                    println!("{r}");
+                    return if r["ok"] == true { 0 } else { 1 };
+                }
+            }
             // 版本号用当前时间：运行中的程序下次启动或同步时以新的为准
             if let Some(o) = v.as_object_mut() {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -166,6 +173,20 @@ pub fn main(args: &[String]) -> i32 {
                     1
                 }
             }
+        }
+        ["firewall"] | ["firewall", "status"] => {
+            println!("{}", serde_json::json!({ "firewall": crate::firewall::state() }));
+            0
+        }
+        // 安装程序装完后调用：请求一次管理员确认
+        ["firewall", "setup"] => {
+            let ok = crate::firewall::setup();
+            println!("{}", serde_json::json!({ "ok": ok, "firewall": crate::firewall::state() }));
+            if ok { 0 } else { 1 }
+        }
+        // 由 setup 以管理员身份调用
+        ["firewall", "apply"] => {
+            if crate::firewall::apply() { 0 } else { 1 }
         }
         ["status"] => live("status", serde_json::json!({})),
         ["found"] => live("found", serde_json::json!({})),

@@ -2,6 +2,7 @@
 //! 发现、配对、加密连接、按排列交接键鼠、剪贴板都在核心库里；这里只负责转发命令和通知。
 
 pub mod cli;
+pub mod firewall;
 mod i18n;
 
 use std::sync::Mutex;
@@ -31,6 +32,8 @@ struct AppState {
     lang: Mutex<String>,
     items: Mutex<Option<TrayItems>>,
     engine: Mutex<Option<Handle>>,
+    /// Windows 防火墙状态（后台查一次，查的时候要起 PowerShell，约 1 秒）
+    firewall: Mutex<Option<firewall::State>>,
 }
 
 fn engine(app: &AppHandle) -> Option<Handle> {
@@ -128,7 +131,23 @@ fn onboarded_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
 fn needs_onboarding(app: AppHandle) -> bool {
     let first = onboarded_marker(&app).is_some_and(|p| !p.exists());
     let missing = engine(&app).is_some_and(|e| !e.status().permission);
-    first || missing
+    let fw = matches!(*app.state::<AppState>().firewall.lock().unwrap(), Some(firewall::State::Missing | firewall::State::Blocked));
+    first || missing || fw
+}
+
+/// Windows：防火墙是否放行了本程序
+#[tauri::command]
+async fn firewall_status(app: AppHandle) -> firewall::State {
+    let s = tauri::async_runtime::spawn_blocking(firewall::state).await.unwrap_or(firewall::State::Missing);
+    *app.state::<AppState>().firewall.lock().unwrap() = Some(s);
+    s
+}
+
+/// Windows：请求一次管理员确认，放行本程序（同时清掉以前点「取消」留下的阻止规则）
+#[tauri::command]
+async fn fix_firewall(app: AppHandle) -> firewall::State {
+    let _ = tauri::async_runtime::spawn_blocking(firewall::setup).await;
+    firewall_status(app).await
 }
 
 #[tauri::command]
@@ -333,6 +352,7 @@ pub fn run() {
             lang: Mutex::new(i18n::system_lang()),
             items: Mutex::new(None),
             engine: Mutex::new(None),
+            firewall: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             list_devices,
@@ -359,7 +379,9 @@ pub fn run() {
             frame_ack,
             view_input,
             screen_permission,
-            open_screen_settings
+            open_screen_settings,
+            firewall_status,
+            fix_firewall
         ])
         .setup(|app| {
             // Mac 上做成纯菜单栏应用，不占 Dock
@@ -440,6 +462,19 @@ pub fn run() {
                 .build(app)?;
 
             // 第一次打开（或基础权限还没给）：立刻请求权限，并打开面板显示引导
+            // Windows：后台查防火墙；没放行就把面板叫出来，引导里一键放行
+            #[cfg(windows)]
+            {
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    let s = firewall::state();
+                    *h.state::<AppState>().firewall.lock().unwrap() = Some(s);
+                    if s != firewall::State::Ok {
+                        let h2 = h.clone();
+                        let _ = h.run_on_main_thread(move || show_panel(&h2));
+                    }
+                });
+            }
             if needs_onboarding(app.handle().clone()) {
                 if let Some(e) = engine(app.handle()) {
                     e.request_permissions();

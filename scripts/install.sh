@@ -94,20 +94,45 @@ install_app() {  # $1 = 一个 .app 的路径
   local_sign "$DEST/$APP_NAME.app"
 }
 
+# 仓库私有期间：用本机已登录的 GitHub 凭据（git 凭据管理器 / 环境变量）读 Release。公开后不需要
+github_token() {
+  for v in ULTRALINKING_TOKEN GH_TOKEN GITHUB_TOKEN; do
+    eval "t=\${$v:-}"; [ -n "$t" ] && { printf '%s' "$t"; return; }
+  done
+  have git || return 0
+  printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 git -c credential.interactive=never credential fill 2>/dev/null \
+    | sed -n 's/^password=//p' | head -1
+}
+
+# 在 Release 列表的 JSON 里找第一个名字符合的 .app.tar.gz，打印它的 API 地址（私有仓库要用这个地址下载）
+pick_asset() {  # $1 = 名字里要有的架构词
+  awk -v want="$1" '
+    /"url": *"https:\/\/api\.github\.com\/repos\/.*\/releases\/assets\// { u=$0; sub(/.*"url": *"/,"",u); sub(/".*/,"",u) }
+    /"name": *".*\.app\.tar\.gz"/ { n=tolower($0); if ((index(n,want) || index(n,"universal")) && u!="") { print u; exit } }'
+}
+
 try_release() {
   [ "${ULTRALINKING_FROM_SOURCE:-0}" = "1" ] && return 1
   have curl || return 1
   say "查找 $REPO 的安装包…"
-  local json url
-  json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null)" || return 1
   local want="aarch64"; [ "$ARCH" = "x86_64" ] && want="x64"
-  url="$(printf '%s' "$json" | grep -o '"browser_download_url": *"[^"]*\.app\.tar\.gz"' \
-        | sed 's/.*"\(http[^"]*\)"/\1/' | grep -i "$want" | head -1 || true)"
+  local json url auth=()
+  json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
+  url="$(printf '%s\n' "$json" | pick_asset "$want")"
+  if [ -z "$url" ]; then
+    # 私有仓库，或者只有内测（草稿 / 预发布）版本：带上凭据再找最新的一个
+    local tok; tok="$(github_token)"
+    if [ -n "$tok" ]; then
+      auth=(-H "Authorization: Bearer $tok")
+      json="$(curl -fsSL "${auth[@]}" "https://api.github.com/repos/$REPO/releases?per_page=20" 2>/dev/null || true)"
+      url="$(printf '%s\n' "$json" | pick_asset "$want")"
+    fi
+  fi
   [ -n "$url" ] || { say "还没有可用的安装包，改为从源码编译。"; return 1; }
   local tmp; tmp="$(mktemp -d)"
-  say "下载 $url"
-  curl -fsSL "$url" -o "$tmp/app.tar.gz"
-  tar -xzf "$tmp/app.tar.gz" -C "$tmp"
+  say "下载安装包…"
+  curl -fsSL ${auth[@]+"${auth[@]}"} -H "Accept: application/octet-stream" "$url" -o "$tmp/app.tar.gz" || return 1
+  tar -xzf "$tmp/app.tar.gz" -C "$tmp" || return 1
   local app; app="$(find "$tmp" -maxdepth 2 -name '*.app' | head -1)"
   [ -n "$app" ] || return 1
   install_app "$app"

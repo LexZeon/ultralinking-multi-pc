@@ -56,6 +56,8 @@ extern "C" {
     fn CFRunLoopRun();
     static kCFRunLoopCommonModes: CFStringRef;
     fn CFRelease(p: *const c_void);
+    fn CFBundleGetMainBundle() -> *const c_void;
+    fn CFBundleGetIdentifier(b: *const c_void) -> CFStringRef;
 
     fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
     fn CGEventGetIntegerValueField(e: CGEventRef, field: u32) -> i64;
@@ -263,6 +265,26 @@ fn show() {
     }
 }
 
+/// 清掉系统「辅助功能」列表里本应用的条目（不需要管理员权限，只动自己）
+fn reset_own_accessibility() {
+    let id = unsafe {
+        let b = CFBundleGetMainBundle();
+        if b.is_null() {
+            return;
+        }
+        let s = CFBundleGetIdentifier(b);
+        if s.is_null() {
+            return;
+        }
+        CFString::wrap_under_get_rule(s).to_string()
+    };
+    // 不在 .app 里运行（命令行测试）时没有正式的标识，不动
+    if !id.contains('.') {
+        return;
+    }
+    let _ = std::process::Command::new("/usr/bin/tccutil").args(["reset", "Accessibility", &id]).status();
+}
+
 impl Platform for Mac {
     fn os(&self) -> &'static str {
         "macos"
@@ -305,9 +327,13 @@ impl Platform for Mac {
 
     fn trusted(&self, prompt: bool) -> bool {
         unsafe {
-            if !prompt {
+            if !prompt || AXIsProcessTrusted() != 0 {
                 return AXIsProcessTrusted() != 0;
             }
+            // 列表里可能留着旧版本（签名不同）的条目：开关看着是开的，其实对新版本无效，
+            // 用户只能手动删了再加。这里先把本应用的旧条目清掉，系统再弹一次授权框，
+            // 新条目出现在列表里，用户只需打开开关。只影响本应用自己的条目。
+            reset_own_accessibility();
             let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
             let dict = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
             AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef() as *const c_void) != 0
