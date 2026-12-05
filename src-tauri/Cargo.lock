@@ -4610,6 +4610,7 @@ dependencies = [
  "socket2 0.5.10",
  "spake2",
  "tokio",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

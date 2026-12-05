@@ -65,7 +65,7 @@ async function setEnabled(on, ask) {
   if (on && ask && !(await api.screenPermission(true))) {
     ctx.toast(t("screenPermLocal"), 7000, { label: t("permissionOpen"), run: api.openScreenSettings });
   }
-  if (!on) for (const tl of tiles.values()) stop(tl);
+  if (!on) for (const tl of tiles.values()) stop(tl), (tl.base = tl.region = null), paintTile(tl);
   sync();
 }
 

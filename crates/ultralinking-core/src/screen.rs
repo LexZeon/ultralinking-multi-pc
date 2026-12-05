@@ -461,21 +461,38 @@ impl Screen for Synthetic {
 
 #[cfg(target_os = "windows")]
 mod sys {
-    //! Windows：GDI 直接按目标大小截（StretchBlt + HALFTONE），不先拷全分辨率再缩，CPU 和内存都省很多。
+    //! Windows：优先用 DXGI 桌面复制（GPU 给出整块屏；画面没变时不用再拷），裁出要的部分、缩到目标大小。
+    //! 实测 GDI StretchBlt 在 LexZeon（ARM64）上抓一张要 66–86 ms，只能到十几帧；桌面复制一般几毫秒。
+    //! 桌面复制用不了时（远程桌面、UAC 安全桌面、显卡驱动不支持、屏幕旋转）退回 GDI。
     use super::*;
-    use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
-    };
 
     #[derive(Default)]
-    pub struct Sys;
+    pub struct Sys {
+        dup: Mutex<super::dxgi::Dups>,
+    }
 
     impl Screen for Sys {
         fn permitted(&self, _prompt: bool) -> bool {
             true
         }
 
+        fn capture(&self, d: &Display, region: Option<[f32; 4]>, max_w: u32, max_h: u32) -> Result<Shot, String> {
+            if let Some(shot) = self.dup.lock().unwrap().capture(d, region, max_w, max_h) {
+                return Ok(shot);
+            }
+            Gdi.capture(d, region, max_w, max_h)
+        }
+    }
+
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    };
+
+    /// GDI：直接按目标大小截（StretchBlt + HALFTONE）
+    struct Gdi;
+
+    impl Gdi {
         fn capture(&self, d: &Display, region: Option<[f32; 4]>, max_w: u32, max_h: u32) -> Result<Shot, String> {
             let r = region.unwrap_or([0.0, 0.0, 1.0, 1.0]);
             let sx = d.x + (r[0] * d.width as f32) as i32;
@@ -628,6 +645,241 @@ mod sys {
     }
 }
 
+/// 从一大张 BGRA 里裁出 (x, y, w, h) 像素这一块并缩到 tw × th：每个目标像素取它覆盖范围内 2×2 个点平均，
+/// 缩得很小时也不太闪，比逐点取样清楚，比整块平均便宜得多。
+pub fn crop_scale(src: &[u8], stride: usize, rect: (u32, u32, u32, u32), tw: u32, th: u32) -> Vec<u8> {
+    let (rx, ry, rw, rh) = rect;
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    if tw == rw && th == rh {
+        for y in 0..th as usize {
+            let s = (ry as usize + y) * stride + rx as usize * 4;
+            out[y * tw as usize * 4..(y + 1) * tw as usize * 4].copy_from_slice(&src[s..s + tw as usize * 4]);
+        }
+        return out;
+    }
+    // 定点数：16 位小数。每个目标像素在源里覆盖 step 宽，取 1/4 和 3/4 处两个点
+    let step_x = ((rw as u64) << 16) / tw as u64;
+    let step_y = ((rh as u64) << 16) / th as u64;
+    let xs: Vec<(usize, usize)> = (0..tw as u64)
+        .map(|t| {
+            let a = ((t * step_x + step_x / 4) >> 16).min(rw as u64 - 1) as usize;
+            let b = ((t * step_x + step_x * 3 / 4) >> 16).min(rw as u64 - 1) as usize;
+            ((rx as usize + a) * 4, (rx as usize + b) * 4)
+        })
+        .collect();
+    for ty in 0..th as u64 {
+        let a = ((ty * step_y + step_y / 4) >> 16).min(rh as u64 - 1) as usize + ry as usize;
+        let b = ((ty * step_y + step_y * 3 / 4) >> 16).min(rh as u64 - 1) as usize + ry as usize;
+        let r0 = &src[a * stride..];
+        let r1 = &src[b * stride..];
+        let o = &mut out[ty as usize * tw as usize * 4..(ty as usize + 1) * tw as usize * 4];
+        for (tx, &(x0, x1)) in xs.iter().enumerate() {
+            for c in 0..3 {
+                let v = r0[x0 + c] as u16 + r0[x1 + c] as u16 + r1[x0 + c] as u16 + r1[x1 + c] as u16;
+                o[tx * 4 + c] = ((v + 2) >> 2) as u8;
+            }
+            o[tx * 4 + 3] = 255;
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+mod dxgi {
+    //! DXGI 桌面复制：每块屏一个 IDXGIOutputDuplication。画面有变化时 GPU 把整块屏拷到一张可读的纹理，
+    //! 我们再拷到内存里留着；没变化时直接用上次那张，不碰 GPU。
+    use super::{crop_scale, target, Display, Shot};
+    use windows::core::Interface;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    struct Dup {
+        /// 这块屏在系统桌面上的位置（物理像素）
+        rect: (i32, i32, i32, i32),
+        ctx: ID3D11DeviceContext,
+        dev: ID3D11Device,
+        dup: IDXGIOutputDuplication,
+        staging: Option<ID3D11Texture2D>,
+        /// 最近一张整屏 BGRA
+        px: Vec<u8>,
+        w: u32,
+        h: u32,
+        have: bool,
+    }
+
+    #[derive(Default)]
+    pub struct Dups {
+        list: Vec<Dup>,
+        /// 建立失败后过一会儿再试（远程桌面、安全桌面时会一直失败，别每帧都试）
+        retry_at: Option<std::time::Instant>,
+    }
+
+    // D3D 对象只在拿着 Mutex 时使用
+    unsafe impl Send for Dups {}
+
+    impl Dups {
+        pub fn capture(&mut self, d: &Display, region: Option<[f32; 4]>, max_w: u32, max_h: u32) -> Option<Shot> {
+            if self.retry_at.is_some_and(|t| t > std::time::Instant::now()) {
+                return None;
+            }
+            let i = match self.find(d) {
+                Some(i) => i,
+                None => {
+                    self.list.clear();
+                    if let Err(e) = self.open_all() {
+                        log::debug!("桌面复制不可用，改用 GDI：{e}");
+                        self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                        return None;
+                    }
+                    self.find(d)?
+                }
+            };
+            match self.list[i].grab() {
+                Ok(()) => {}
+                Err(e) => {
+                    // 访问丢失（切换分辨率、全屏游戏、锁屏）：下次重建
+                    log::debug!("桌面复制出错：{e}");
+                    self.list.remove(i);
+                    self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+                    return None;
+                }
+            }
+            let u = &self.list[i];
+            if !u.have {
+                return None;
+            }
+            let r = region.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let rx = ((r[0] * u.w as f32) as u32).min(u.w - 1);
+            let ry = ((r[1] * u.h as f32) as u32).min(u.h - 1);
+            let rw = ((r[2] * u.w as f32).round() as u32).clamp(1, u.w - rx);
+            let rh = ((r[3] * u.h as f32).round() as u32).clamp(1, u.h - ry);
+            let (tw, th) = target(rw, rh, max_w, max_h);
+            let px = crop_scale(&u.px, u.w as usize * 4, (rx, ry, rw, rh), tw, th);
+            Some(Shot { w: tw, h: th, px, bgra: true })
+        }
+
+        fn find(&self, d: &Display) -> Option<usize> {
+            let (cx, cy) = (d.x + d.width as i32 / 2, d.y + d.height as i32 / 2);
+            self.list.iter().position(|u| cx >= u.rect.0 && cy >= u.rect.1 && cx < u.rect.2 && cy < u.rect.3)
+        }
+
+        fn open_all(&mut self) -> windows::core::Result<()> {
+            unsafe {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+                let mut ai = 0;
+                while let Ok(adapter) = factory.EnumAdapters1(ai) {
+                    ai += 1;
+                    let mut oi = 0;
+                    let mut dev_ctx: Option<(ID3D11Device, ID3D11DeviceContext)> = None;
+                    while let Ok(output) = adapter.EnumOutputs(oi) {
+                        oi += 1;
+                        let desc = output.GetDesc()?;
+                        if !desc.AttachedToDesktop.as_bool() || desc.Rotation.0 > 1 {
+                            continue; // 旋转过的屏交给 GDI
+                        }
+                        if dev_ctx.is_none() {
+                            let mut dev = None;
+                            let mut ctx = None;
+                            D3D11CreateDevice(
+                                &adapter,
+                                D3D_DRIVER_TYPE_UNKNOWN,
+                                HMODULE::default(),
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                None,
+                                D3D11_SDK_VERSION,
+                                Some(&mut dev),
+                                None,
+                                Some(&mut ctx),
+                            )?;
+                            dev_ctx = Some((dev.unwrap(), ctx.unwrap()));
+                        }
+                        let (dev, ctx) = dev_ctx.clone().unwrap();
+                        let o1: IDXGIOutput1 = output.cast()?;
+                        let dup = match o1.DuplicateOutput(&dev) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                log::debug!("这块屏不能桌面复制：{e}");
+                                continue;
+                            }
+                        };
+                        let c = desc.DesktopCoordinates;
+                        self.list.push(Dup { rect: (c.left, c.top, c.right, c.bottom), ctx, dev, dup, staging: None, px: Vec::new(), w: 0, h: 0, have: false });
+                    }
+                }
+            }
+            if self.list.is_empty() {
+                return Err(windows::core::Error::from_hresult(DXGI_ERROR_NOT_FOUND));
+            }
+            Ok(())
+        }
+    }
+
+    impl Dup {
+        /// 有新画面就更新 px；没有就保留上一张
+        fn grab(&mut self) -> windows::core::Result<()> {
+            unsafe {
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut res: Option<IDXGIResource> = None;
+                // 第一次多等一会儿拿到首帧；之后不等，没变化就用旧的
+                let wait = if self.have { 0 } else { 100 };
+                match self.dup.AcquireNextFrame(wait, &mut info, &mut res) {
+                    Ok(()) => {}
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+                let out = (|| -> windows::core::Result<()> {
+                    if info.LastPresentTime == 0 && self.have {
+                        return Ok(()); // 只有光标动了
+                    }
+                    let tex: ID3D11Texture2D = res.as_ref().unwrap().cast()?;
+                    let mut td = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut td);
+                    if self.staging.is_none() || self.w != td.Width || self.h != td.Height {
+                        let sd = D3D11_TEXTURE2D_DESC {
+                            Width: td.Width,
+                            Height: td.Height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: td.Format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Usage: D3D11_USAGE_STAGING,
+                            BindFlags: 0,
+                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                            MiscFlags: 0,
+                        };
+                        let mut st = None;
+                        self.dev.CreateTexture2D(&sd, None, Some(&mut st))?;
+                        self.staging = st;
+                        self.w = td.Width;
+                        self.h = td.Height;
+                        self.px = vec![0u8; (td.Width * td.Height * 4) as usize];
+                    }
+                    if td.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                        return Err(windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED));
+                    }
+                    let st = self.staging.as_ref().unwrap();
+                    self.ctx.CopyResource(st, &tex);
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                    let row = self.w as usize * 4;
+                    for y in 0..self.h as usize {
+                        let s = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
+                        self.px[y * row..(y + 1) * row].copy_from_slice(s);
+                    }
+                    self.ctx.Unmap(st, 0);
+                    self.have = true;
+                    Ok(())
+                })();
+                let _ = self.dup.ReleaseFrame();
+                out
+            }
+        }
+    }
+}
+
 /// 按比例缩到 max 以内（不放大）
 pub fn target(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let k = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
@@ -652,6 +904,19 @@ mod tests {
         assert_eq!((w, h), (1600, 1000));
         let j = encode_jpeg(&px, w.min(400), 250, 75, false);
         assert!(j.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn crop_scale_takes_the_right_part() {
+        // 4×2：左半黑、右半白
+        let mut src = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 { for x in 2..4 { for c in 0..3 { src[(y * 4 + x) * 4 + c] = 200; } } }
+        let right = crop_scale(&src, 16, (2, 0, 2, 2), 2, 2);
+        assert!(right.chunks(4).all(|p| p[0] == 200));
+        let all = crop_scale(&src, 16, (0, 0, 4, 2), 2, 1);
+        assert_eq!((all[0], all[4]), (0, 200));
+        let big = crop_scale(&vec![7u8; 3000 * 2000 * 4], 3000 * 4, (500, 400, 2000, 1200), 640, 384);
+        assert_eq!(big.len(), 640 * 384 * 4);
     }
 
     #[test]
