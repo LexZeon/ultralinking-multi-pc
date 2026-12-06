@@ -3,6 +3,16 @@ import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.
 import { adjacency, isolated, normalize, defaultRects, displayRects, deviceRects, positionsOf, baseSize, inches, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
 import * as live from "./live.js";
 
+// 「3 小时前」：离线电脑上次在线的时间
+function ago(ms) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: "auto", style: "short" });
+  if (s < 60) return rtf.format(0, "second");
+  if (s < 3600) return rtf.format(-Math.round(s / 60), "minute");
+  if (s < 86400) return rtf.format(-Math.round(s / 3600), "hour");
+  return rtf.format(-Math.round(s / 86400), "day");
+}
+
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
 
@@ -309,13 +319,20 @@ function build() {
     el.dataset.id = r.id;
     el.innerHTML = `<span class="art a${(n - 1) % 5}"></span><span class="num"></span>
       <span class="label"><span class="name"></span><span class="meta"></span></span>`;
+    // 离线（关机、软件没开、断网）：屏幕中间写明，键鼠不会穿过去；上线后自动恢复
+    if (!d.online) {
+      const pill = document.createElement("span");
+      pill.className = "off-pill";
+      pill.textContent = d.lastSeen ? `${t("offline")} · ${ago(d.lastSeen)}` : t("offline");
+      el.append(pill);
+    }
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
     const inch = inches(s);
     const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${d.online ? "" : " · " + t("offline")}${away.has(r.id) ? " · " + t("awayTag") : ""}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) ? " · " + t("awayTag") : ""}`;
     // 左上角：「这块屏现在给别的电脑用」开关（显示器切到了另一台电脑的输入）
     const ab = document.createElement("button");
     ab.className = "away-btn";
@@ -357,11 +374,13 @@ function buildOverlays() {
   for (const e of adjacency(inUse())) {
     if (devOf[e.from] === devOf[e.to]) continue; // 电脑内部的屏之间由系统处理
     const off = disabled.has(linkKey(e.from, e.to));
+    // 一头的电脑离线：这条边现在走不通，画成灰色虚线；上线后自动接上
+    const down = [devOf[e.from], devOf[e.to]].map((id) => devices.find((d) => d.id === id)).find((d) => d && !d.online);
     const line = document.createElement("div");
-    line.className = `link-line ${e.side === "right" ? "v" : "h"}${off ? " off" : ""}`;
+    line.className = `link-line ${e.side === "right" ? "v" : "h"}${off ? " off" : ""}${down && !off ? " idle" : ""}`;
     const el = document.createElement("button");
-    el.className = `link${off ? " off" : ""}`;
-    el.title = t(off ? "linkOff" : "linkOn", { a: screenName(e.from), b: screenName(e.to) });
+    el.className = `link${off ? " off" : ""}${down && !off ? " idle" : ""}`;
+    el.title = t(off ? "linkOff" : "linkOn", { a: screenName(e.from), b: screenName(e.to) }) + (down && !off ? " " + t("linkIdle", { name: down.name }) : "");
     el.setAttribute("aria-label", el.title);
     el.setAttribute("aria-pressed", String(!off));
     el.innerHTML = off
@@ -747,6 +766,11 @@ function deviceRow(d) {
   ctl.title = t(d.online ? "controlTip" : "controlOffline", { name: d.name });
   ctl.disabled = !d.online;
   ctl.hidden = d.local; // 本机不用「操控」
+  // 离线：不放一个点不了的灰按钮，直接写上次在线是什么时候
+  if (!d.online && !d.local) {
+    ctl.textContent = d.lastSeen ? ago(d.lastSeen) : t("offline");
+    ctl.classList.add("seen");
+  }
   ctl.addEventListener("click", (e) => {
     e.stopPropagation();
     controlFromMap(d.id);
@@ -1301,8 +1325,12 @@ async function refreshDevices() {
     if (!selected.size) selected = new Set([focus]);
     if (autoFit) fitView();
   } else {
-    // 只是在线状态 / 延迟变了
+    // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
+    // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.local, d.os]));
+    const same = look(next) === look(devices);
     devices = next;
+    if (same) return renderSide();
   }
   render();
 }

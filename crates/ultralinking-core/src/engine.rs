@@ -871,8 +871,11 @@ impl Engine {
     fn refresh_zones(&self) {
         let away = crate::geometry::away_displays(&self.layout, &self.me.id);
         let claimed = self.claimed_displays(&away);
-        self.parked.sync(&self.cfg.platform, &self.cfg.dir, &away, &claimed, &self.ev_tx);
-        self.hub.set_away(away);
+        // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号也算「给别的电脑用」
+        let mut away_now = away.clone();
+        away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| away.contains(old)).map(|(new, _)| new));
+        self.parked.sync(&self.cfg.platform, &self.cfg.dir, &away_now, &claimed, &self.ev_tx);
+        self.hub.set_away(away_now);
         if !self.collab || !self.input_ok || !self.permission {
             self.shared.lock().unwrap().edges.clear();
             self.hub.set_zones(vec![]);
@@ -912,6 +915,10 @@ impl Engine {
             }
             self.refresh_zones();
             self.notify(Notice::Devices);
+        } else if !real.is_empty() && !self.parked.aliases().is_empty() {
+            // 摘掉的屏换了编号又接回来：排列里看不出变化，但要再摘一次
+            self.hub.set_displays(real);
+            self.refresh_zones();
         }
     }
 
@@ -1081,7 +1088,7 @@ impl Engine {
     fn tick(&mut self, n: u64) {
         let now = Instant::now();
         // 断线检测和测延迟
-        if n % 4 == 0 {
+        if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
             let dead: Vec<u64> = self.conns.iter().filter(|(_, c)| now - c.last_rx > DEAD_AFTER).map(|(&id, _)| id).collect();
             for id in dead {
@@ -2382,6 +2389,9 @@ struct Parked {
     inputs: Arc<Mutex<HashMap<String, Inputs>>>,
     /// 上次处理过的「别的电脑上同一块显示器被标走了」的本机屏，变了才再处理
     claimed: Mutex<Vec<String>>,
+    /// Windows 把摘掉的屏重新编了号又接回来（显示器唤醒、输入切回来）：新编号 → 摘掉时的编号。
+    /// 排列里照旧叫原来的编号，新编号不当成一块新屏
+    alias: Mutex<HashMap<String, String>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, Debug, PartialEq)]
@@ -2395,7 +2405,7 @@ impl Parked {
         let read = |f: &str| std::fs::read(dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let inputs = read("monitor-inputs.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()) }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default() }
     }
 
     fn save(dir: &std::path::Path, list: &[Display]) {
@@ -2407,14 +2417,23 @@ impl Parked {
         }
     }
 
-    /// 系统现在的屏 + 摘掉的屏（排列和别的电脑照常看到它们）
-    fn merge(&self, mut real: Vec<Display>) -> Vec<Display> {
-        for d in self.list.lock().unwrap().iter() {
-            if !real.iter().any(|r| r.id == d.id) {
-                real.push(d.clone());
+    /// 系统现在的屏 + 摘掉的屏（排列和别的电脑照常看到它们）。
+    /// 摘掉的屏换了编号又出现时，只显示原来的编号（见 alias）
+    fn merge(&self, real: Vec<Display>) -> Vec<Display> {
+        let list = self.list.lock().unwrap();
+        let alias = find_aliases(&list, &real);
+        let mut out: Vec<Display> = real.into_iter().filter(|r| !alias.contains_key(&r.id)).collect();
+        for d in list.iter() {
+            if !out.iter().any(|r| r.id == d.id) {
+                out.push(d.clone());
             }
         }
-        real
+        *self.alias.lock().unwrap() = alias;
+        out
+    }
+
+    fn aliases(&self) -> HashMap<String, String> {
+        self.alias.lock().unwrap().clone()
     }
 
     /// 让「摘掉的屏」和排列里标的一致：新标的摘掉，取消标记的恢复。
@@ -2445,6 +2464,7 @@ impl Parked {
         *self.failed.lock().unwrap() = None;
         self.busy.store(true, Ordering::Release);
         let (list, busy, p, dir, ev, inputs) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone(), self.inputs.clone());
+        let alias = self.aliases();
         std::thread::spawn(move || {
             let mut inp = inputs.lock().unwrap().clone();
             let before = inp.clone();
@@ -2467,7 +2487,9 @@ impl Parked {
             }
             // 新标走的屏：显示器还在本机这一路就切到别的电脑那一路；已经切过去了就记住那一路的编码
             for d in &detach {
-                let e = inp.entry(d.id.clone()).or_default();
+                // 换了编号的屏：输入源编码记在原来的编号下，列表里也只留原来那一项
+                let key = alias.get(&d.id).cloned().unwrap_or_else(|| d.id.clone());
+                let e = inp.entry(key).or_default();
                 match p.ddc_input(&d.id) {
                     Some(c) if Some(c) == e.here => {
                         if let Some(a) = e.away {
@@ -2477,12 +2499,13 @@ impl Parked {
                     Some(c) => e.away = Some(c),
                     None => {}
                 }
-                if !keep.iter().any(|k| k.id == d.id) {
+                if !alias.contains_key(&d.id) && !keep.iter().any(|k| k.id == d.id) {
                     keep.push(d.clone());
                 }
             }
             if !keep.is_empty() && !(restored.is_empty() && detach.is_empty()) {
-                let ids: Vec<String> = keep.iter().map(|d| d.id.clone()).collect();
+                let mut ids: Vec<String> = keep.iter().map(|d| d.id.clone()).collect();
+                ids.extend(detach.iter().filter(|d| alias.contains_key(&d.id)).map(|d| d.id.clone()));
                 if let Err(e) = p.detach_displays(&ids) {
                     log::warn!("摘掉显示器失败：{e}");
                     keep.clear();
@@ -2524,6 +2547,22 @@ impl Parked {
             }
         });
     }
+}
+
+/// 摘掉的屏（parked）不在系统列表里了，系统里却多出一块同型号的屏：多半是 Windows 给它换了编号。
+/// 只在毫无歧义时认：这个型号在系统里只有一块，摘掉的里也只有一块。两块一模一样的显示器不猜
+fn find_aliases(parked: &[Display], real: &[Display]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for p in parked.iter().filter(|p| !real.iter().any(|r| r.id == p.id)) {
+        let same: Vec<&Display> = real.iter().filter(|r| crate::geometry::same_monitor(&p.name, &r.name)).collect();
+        let twins = parked.iter().filter(|q| crate::geometry::same_monitor(&p.name, &q.name)).count();
+        if let [r] = same.as_slice() {
+            if twins == 1 && !parked.iter().any(|q| q.id == r.id) {
+                out.insert(r.id.clone(), p.id.clone());
+            }
+        }
+    }
+    out
 }
 
 fn save_inputs(dir: &std::path::Path, inp: &HashMap<String, Inputs>) {

@@ -63,6 +63,9 @@ pub trait Platform: Send + Sync + 'static {
     /// 重新装一遍钩子，排到钩子链最前面。Windows 会悄悄摘掉回调慢过的钩子，别的程序后装的钩子也排在前面；
     /// 进「操作」（要靠钩子认急停）时调一次
     fn refresh_hooks(&self) {}
+    /// 系统级热键 Ctrl+Alt+Esc（Windows RegisterHotKey）：不经过钩子链，别的程序的钩子吞不掉，
+    /// 也能挡住系统把它当 Alt+Esc 切窗口。在大图「操作」期间开着
+    fn set_esc_hotkey(&self, _on: bool) {}
     /// (x, y) 所在的屏上，最前面的窗口是不是全屏（游戏、全屏视频、演示）。全屏时不从屏边交出键鼠，
     /// 不然游戏里把光标推到屏边（比如拖视角）就会把键鼠交给别的电脑，游戏里什么都点不了
     fn fullscreen_at(&self, _x: i32, _y: i32) -> bool {
@@ -146,6 +149,8 @@ pub struct Hub {
     esc_watch: AtomicBool,
     /// 上次查全屏的时间和结果：光标顶在边上时每次移动都会问，查一次管 0.5 秒
     fs_cache: Mutex<Option<(std::time::Instant, bool)>>,
+    /// 屏幕刚变过（插拔、显示器唤醒、改分辨率）：系统会把光标挪到别处，可能正好压在屏边上，这一小会儿不从屏边交出键鼠
+    displays_at: Mutex<Option<std::time::Instant>>,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
@@ -161,6 +166,7 @@ impl Hub {
             held: Mutex::new(Held::default()),
             esc_watch: AtomicBool::new(false),
             fs_cache: Mutex::new(None),
+            displays_at: Mutex::new(None),
             tx,
             platform,
         })
@@ -171,11 +177,24 @@ impl Hub {
     }
 
     pub fn set_esc_watch(&self, on: bool) {
-        if on && !self.esc_watch.load(Ordering::Acquire) {
+        let was = self.esc_watch.load(Ordering::Acquire);
+        if on && !was {
             self.platform.refresh_hooks();
+        }
+        if on != was {
+            self.platform.set_esc_hotkey(on);
         }
         self.esc_watch.store(on, Ordering::Release);
         ESC_WATCH.store(on, Ordering::Relaxed);
+    }
+
+    /// 系统热键触发的急停（Windows RegisterHotKey）
+    pub fn hotkey_escape(&self) {
+        if self.esc_watch.load(Ordering::Acquire) || self.grabbed() {
+            ESC_SEEN.fetch_add(1, Ordering::Relaxed);
+            ESC_MODS.store(0x13, Ordering::Relaxed); // 0x10 = 由系统热键触发
+            let _ = self.tx.send(Captured::Escape);
+        }
     }
 
     pub fn grabbed(&self) -> bool {
@@ -195,7 +214,15 @@ impl Hub {
     }
 
     pub fn set_displays(&self, d: Vec<Display>) {
-        *self.displays.write().unwrap() = d;
+        let mut cur = self.displays.write().unwrap();
+        if !cur.is_empty() && *cur != d {
+            *self.displays_at.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        *cur = d;
+    }
+
+    fn displays_settling(&self) -> bool {
+        self.displays_at.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
     }
 
     pub fn set_away(&self, a: HashSet<String>) {
@@ -224,7 +251,8 @@ impl Hub {
             ex * ex + ey * ey
         };
         let home = ds.iter().filter(|d| !away.contains(&d.id)).min_by_key(|d| dist(d, px, py))?;
-        Some((x.clamp(home.x, home.x + home.width as i32 - 1), y.clamp(home.y, home.y + home.height as i32 - 1)))
+        // 屏在变（转屏、拔插）的那一瞬间宽高可能是 0：别让 clamp 的上限小于下限
+        Some((x.clamp(home.x, home.x + (home.width as i32 - 1).max(0)), y.clamp(home.y, home.y + (home.height as i32 - 1).max(0))))
     }
 
     fn begin_grab(&self, x: i32, y: i32, display: Option<&str>) -> bool {
@@ -292,7 +320,7 @@ impl Hub {
             push && along >= z.from && along < z.to
         });
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
-        let hit = hit.cloned().filter(|_| !self.platform.edge_blocked() && !self.fullscreen(x, y));
+        let hit = hit.cloned().filter(|_| !self.displays_settling() && !self.platform.edge_blocked() && !self.fullscreen(x, y));
         let Some(z) = hit else {
             drop(zones);
             if let Some((cx, cy)) = confined {
@@ -450,7 +478,7 @@ impl Injector {
             self.leaving = false;
         } else {
             let (x0, y0) = (d.x as f64, d.y as f64);
-            let (x1, y1) = ((d.x + d.width as i32 - 1) as f64, (d.y + d.height as i32 - 1) as f64);
+            let (x1, y1) = (((d.x + d.width as i32 - 1) as f64).max(x0), ((d.y + d.height as i32 - 1) as f64).max(y0));
             let over = [(Side::Right, nx - x1), (Side::Left, x0 - nx), (Side::Bottom, ny - y1), (Side::Top, y0 - ny)];
             let side = over.iter().filter(|o| o.1 > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|o| o.0);
             self.pos = (nx.clamp(x0, x1), ny.clamp(y0, y1));
@@ -587,6 +615,21 @@ mod tests {
         v.cursor_locked.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(hub.on_motion(1919, 500, 8.0, 0.0));
         assert!(hub.grabbed());
+    }
+
+    #[test]
+    fn no_handoff_right_after_the_screens_change() {
+        // 显示器插拔 / 唤醒时系统把光标挪到屏边：不能顺势把键鼠交出去
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_displays(vec![disp("main", 1920, 1080, 0, 0, 1.0)]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        hub.set_displays(vec![disp("main", 1920, 1080, 0, 0, 1.0), disp("pa279", 3840, 2160, 1920, 0, 1.5)]);
+        assert!(!hub.on_motion(1919, 500, 8.0, 0.0));
+        assert!(!hub.grabbed());
+        *hub.displays_at.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        assert!(hub.on_motion(1919, 500, 8.0, 0.0));
     }
 
     #[test]

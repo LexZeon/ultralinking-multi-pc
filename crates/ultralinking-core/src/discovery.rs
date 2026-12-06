@@ -172,8 +172,9 @@ fn start_mdns(me: &Beacon, tx: UnboundedSender<Seen>) -> Option<mdns_sd::Service
                     let mut addrs: Vec<SocketAddr> = info
                         .get_addresses()
                         .iter()
+                        .map(|ip| ip.to_ip_addr())
                         .filter(|ip| !ip.is_loopback() && !matches!(ip, IpAddr::V6(v6) if v6.segments()[0] == 0xfe80))
-                        .map(|ip| SocketAddr::new(*ip, port))
+                        .map(|ip| SocketAddr::new(ip, port))
                         .collect();
                     addrs.sort_by_key(|a| a.is_ipv6()); // IPv4 优先
                     let b = Beacon { id: id.into(), name: name.into(), os: os.into(), port };

@@ -8,11 +8,11 @@ If a person gave you this repository's URL and asked you to install it (or just 
 | Windows 10 1809+ / 11, x64 or ARM64 (PowerShell) | `irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 \| iex` |
 | You already have a clone | macOS: `bash scripts/install.sh` · Windows: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` |
 
-If the one-line command fails with 404, the repository is still private: clone it with the git credentials already on the computer (`git clone https://github.com/LexZeon/ultralinking-multi-pc.git`; on Windows, git may only exist inside GitHub Desktop at `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`), then run the "already have a clone" command. The script reuses those credentials to fetch the prebuilt installer, so nothing has to be compiled.
+If the one-line command fails with 404 (a private fork), clone it with the git credentials already on the computer (`git clone https://github.com/LexZeon/ultralinking-multi-pc.git`; on Windows, git may only exist inside GitHub Desktop at `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`), then run the "already have a clone" command. The script reuses those credentials to fetch the prebuilt installer, so nothing has to be compiled.
 
 What the script does, so you can explain it or recover from a failure:
 
-1. Downloads the prebuilt installer for this OS and CPU (Windows x64 or ARM64, macOS universal) from GitHub Releases. While the repository is private it signs in with the computer's git credentials and also accepts test builds.
+1. Downloads the prebuilt installer for this OS and CPU (Windows x64 or ARM64, macOS universal) from GitHub Releases (the newest one, preview builds included). For a private fork it signs in with the computer's git credentials.
 2. Only with `ULTRALINKING_FROM_SOURCE=1` (Windows stops with a message when no installer exists; macOS still builds from source as a last resort), builds from source: installs what is missing (macOS: Rust via rustup in the user's home, Node via Homebrew; Windows: Git, Node LTS, Rustup and the MSVC C++ Build Tools via winget), runs `npm install` and `npx tauri build`.
 3. Installs the app (macOS: `/Applications` or `~/Applications`, no sudo; Windows: per-user NSIS install, no admin except for the one-time Build Tools install) and starts it.
 

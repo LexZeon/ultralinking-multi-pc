@@ -516,6 +516,24 @@ pub fn run() {
             refresh_perms
         ])
         .setup(|app| {
+            // 出错时把原因和调用栈写进 panic.log（崩溃后能查出是哪一行），保留最近 64 KB
+            if let Ok(dir) = app.path().app_config_dir() {
+                let file = dir.join("panic.log");
+                let prev = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    let bt = std::backtrace::Backtrace::force_capture();
+                    let thread = std::thread::current().name().unwrap_or("?").to_string();
+                    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let entry = format!("--- {secs} v{} thread {thread}\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"));
+                    let mut old = std::fs::read_to_string(&file).unwrap_or_default();
+                    if old.len() > 64 * 1024 {
+                        old = old[old.len() - 32 * 1024..].to_string();
+                    }
+                    let _ = std::fs::create_dir_all(file.parent().unwrap_or(std::path::Path::new(".")));
+                    let _ = std::fs::write(&file, old + &entry);
+                    prev(info);
+                }));
+            }
             if border_marker(app.handle()).is_some_and(|m| m.exists()) {
                 app.state::<AppState>().border.store(true, std::sync::atomic::Ordering::Relaxed);
             }

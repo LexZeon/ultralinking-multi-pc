@@ -158,5 +158,6 @@
   "sharedUseOn": "给 {name} 用",
   "parkFailed": "没能把这块屏从桌面上摘掉。光标照样不会进去；也可以在那台电脑上按 Win+P 选择只用其他屏。",
   "inputLearn": "按一下 {screen} 上的输入按钮，切到这台电脑。记住以后，下次一键就能切过来。",
-  "inputLearned": "记住了 {screen} 的输入，以后一键切换。"
+  "inputLearned": "记住了 {screen} 的输入，以后一键切换。",
+  "linkIdle": "{name} 离线了，这条边暂时不通；它上线后会自动接上。"
 }
