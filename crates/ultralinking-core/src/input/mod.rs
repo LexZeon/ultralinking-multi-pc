@@ -62,6 +62,11 @@ pub trait Platform: Send + Sync + 'static {
     fn set_active(&self, _on: bool) {}
     /// 把本机光标移到 (x, y)（不交出控制）。用来把光标挡在「给别的电脑用」的屏外
     fn warp(&self, _x: i32, _y: i32) {}
+    /// 现在不该从屏边交出键鼠：前台程序把光标藏起来了或者锁在窗口里（全屏游戏、绘图软件拖动时）。
+    /// 只在光标顶到通往别的电脑的边时才问，不影响平时的开销
+    fn edge_blocked(&self) -> bool {
+        false
+    }
     /// 能不能把屏从桌面上暂时摘掉（Windows 可以；Mac 没有公开的接口，只挡光标）
     fn can_detach(&self) -> bool {
         false
@@ -242,6 +247,8 @@ impl Hub {
             };
             push && along >= z.from && along < z.to
         });
+        // 游戏这类程序藏起光标、锁住鼠标时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
+        let hit = hit.filter(|_| !self.platform.edge_blocked());
         let Some(z) = hit.cloned() else {
             drop(zones);
             if let Some((cx, cy)) = confined {
@@ -494,6 +501,20 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    #[test]
+    fn no_handoff_while_a_game_hides_or_locks_the_cursor() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        v.cursor_locked.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!hub.on_motion(1919, 500, 8.0, 0.0), "游戏里不该交出去，事件照常给游戏");
+        assert!(!hub.grabbed());
+        v.cursor_locked.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(hub.on_motion(1919, 500, 8.0, 0.0));
+        assert!(hub.grabbed());
     }
 
     #[test]

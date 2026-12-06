@@ -75,6 +75,7 @@ extern "C" {
     fn CGEventSourceSetLocalEventsSuppressionInterval(src: CGEventSourceRef, secs: f64);
 
     fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
+    fn CGCursorIsVisible() -> u8;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGDisplayHideCursor(d: CGDirectDisplayID) -> i32;
     fn CGDisplayShowCursor(d: CGDirectDisplayID) -> i32;
@@ -445,6 +446,11 @@ impl Platform for Mac {
     fn grab(&self, _x: i32, _y: i32) {
         unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
         hide();
+    }
+
+    fn edge_blocked(&self) -> bool {
+        // 全屏游戏会藏起系统光标；我们自己交出控制时也会藏，但那时已经不走到这里
+        unsafe { CGCursorIsVisible() == 0 }
     }
 
     fn warp(&self, x: i32, y: i32) {
