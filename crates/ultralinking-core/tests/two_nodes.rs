@@ -664,6 +664,27 @@ async fn away_display_is_detached_and_restored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn away_display_renumbered_by_windows_stays_away() {
+    // 摘掉的外接屏被 Windows 换了编号又接回来（显示器唤醒）：认出是同一块，再摘掉，排列里不多出一块屏
+    let pa = |id: &str| Display { name: "ASUS PA279".into(), ..disp(id, 3840, 2160, 1920, 0, 1.5) };
+    let a = node("A", tmpdir("renum"), vec![disp("1", 1920, 1200, 0, 0, 1.0), pa("DISPLAY5")]).await;
+    let id = a.h.status().id;
+    a.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":id,"x":0,"y":0}],"away":[format!("{id}/DISPLAY5")]}));
+    until("摘掉", || a.v.displays().len() == 1).await;
+    // 系统里又出现了同型号的屏，编号变成 DISPLAY7
+    let mut now = a.v.displays();
+    now.push(pa("DISPLAY7"));
+    a.v.set_displays(now);
+    until("新编号也被摘掉", || a.v.displays().len() == 1).await;
+    let ids = |a: &Node| a.h.devices()[0].displays.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_eq!(ids(&a), vec!["1".to_string(), "DISPLAY5".to_string()]);
+    let parked = std::fs::read_to_string(a.dir.join("parked.json")).unwrap();
+    assert!(parked.contains("DISPLAY5") && !parked.contains("DISPLAY7"), "{parked}");
+    a.h.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn away_display_switches_monitor_input() {
     // 外接屏（DDC/CI）：本机是 HDMI1（0x11），另一台是 DP1（0x0F）
     let a = node("A", tmpdir("ddc"), vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 2560, 1440, 1920, 0, 1.0)]).await;
