@@ -121,7 +121,7 @@ export function onPrefsChanged(cb) {
 // —— 真实连接（核心库）——
 // 浏览器预览里用一台假的「附近的电脑」演示配对流程
 
-const PREVIEW_FOUND = [{ id: "nearby", name: "True_Dragon", os: "windows" }];
+const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }];
 const engineListeners = [];
 const emitPreview = (n) => setTimeout(() => engineListeners.forEach((cb) => cb(n)), 500);
 
