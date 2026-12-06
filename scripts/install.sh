@@ -11,6 +11,7 @@
 #   ULTRALINKING_REF       分支或标签，默认 main
 #   ULTRALINKING_FROM_SOURCE=1   跳过安装包，强制从源码编译
 #   ULTRALINKING_NO_LAUNCH=1     装完不自动打开
+#   ULTRALINKING_RELEASE   指定某一版安装包（名字或标签里的一段，比如 build.25），测试用
 set -euo pipefail
 
 REPO="${ULTRALINKING_REPO:-LexZeon/ultralinking-multi-pc}"
@@ -104,11 +105,28 @@ github_token() {
     | sed -n 's/^password=//p' | head -1
 }
 
-# 在 Release 列表的 JSON 里找第一个名字符合的 .app.tar.gz，打印它的 API 地址（私有仓库要用这个地址下载）
-pick_asset() {  # $1 = 名字里要有的架构词
-  awk -v want="$1" '
-    /"url": *"https:\/\/api\.github\.com\/repos\/.*\/releases\/assets\// { u=$0; sub(/.*"url": *"/,"",u); sub(/".*/,"",u) }
-    /"name": *".*\.app\.tar\.gz"/ { n=tolower($0); if ((index(n,want) || index(n,"universal")) && u!="") { print u; exit } }'
+# 在 Release 的 JSON（单个或列表）里按发布时间从新到旧，找第一个本机能用的 .app.tar.gz。
+# 打印「API 地址 版本名」（私有仓库要用 API 地址下载）。$3 不为空时只看名字或标签里含这段的版本。
+# 用系统自带的 JavaScript（osascript）解析，不依赖 jq / python。
+pick_asset() {  # $1 = JSON 文件，$2 = 架构词，$3 = 版本筛选
+  osascript -l JavaScript - "$1" "$2" "${3:-}" <<'JS' 2>/dev/null || true
+function run(argv) {
+  const s = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+  if (!s) return "";
+  let d; try { d = JSON.parse(s.js); } catch (e) { return ""; }
+  if (!Array.isArray(d)) d = [d];
+  const want = argv[1], only = argv[2] || "";
+  d.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+  for (const r of d) {
+    if (only && !(String(r.name || "").includes(only) || String(r.tag_name || "").includes(only))) continue;
+    for (const a of (r.assets || [])) {
+      const n = String(a.name || "").toLowerCase();
+      if (n.endsWith(".app.tar.gz") && (n.includes(want) || n.includes("universal"))) return a.url + " " + (r.name || r.tag_name || "");
+    }
+  }
+  return "";
+}
+JS
 }
 
 try_release() {
@@ -116,18 +134,23 @@ try_release() {
   have curl || return 1
   say "查找 $REPO 的安装包…"
   local want="aarch64"; [ "$ARCH" = "x86_64" ] && want="x64"
-  local json url auth=()
-  json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
-  url="$(printf '%s\n' "$json" | pick_asset "$want")"
-  if [ -z "$url" ]; then
-    # 私有仓库，或者只有内测（草稿 / 预发布）版本：带上凭据再找最新的一个
-    local tok; tok="$(github_token)"
-    if [ -n "$tok" ]; then
-      auth=(-H "Authorization: Bearer $tok")
-      json="$(curl -fsSL "${auth[@]}" "https://api.github.com/repos/$REPO/releases?per_page=20" 2>/dev/null || true)"
-      url="$(printf '%s\n' "$json" | pick_asset "$want")"
-    fi
+  local only="${ULTRALINKING_RELEASE:-}" json found="" url auth=()
+  json="$(mktemp)"
+  # 正式版：公开的 latest。指定了某一版（测试用）就跳过，直接去列表里找
+  if [ -z "$only" ]; then
+    curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" -o "$json" 2>/dev/null && found="$(pick_asset "$json" "$want")"
   fi
+  if [ -z "$found" ]; then
+    # 私有仓库，或者只有内测（草稿 / 预发布）版本：带上凭据，在列表里找最新的（或指定的）一个
+    local tok; tok="$(github_token)"
+    [ -n "$tok" ] && auth=(-H "Authorization: Bearer $tok")
+    curl -fsSL ${auth[@]+"${auth[@]}"} "https://api.github.com/repos/$REPO/releases?per_page=50" -o "$json" 2>/dev/null \
+      && found="$(pick_asset "$json" "$want" "$only")"
+  fi
+  rm -f "$json"
+  if [ -z "$found" ] && [ -n "$only" ]; then fail "没找到名字里含 $only 的安装包。"; fi
+  url="${found%% *}"
+  [ -n "$found" ] && say "使用 ${found#* }"
   [ -n "$url" ] || { say "还没有可用的安装包，改为从源码编译。"; return 1; }
   local tmp; tmp="$(mktemp -d)"
   say "下载安装包…"
