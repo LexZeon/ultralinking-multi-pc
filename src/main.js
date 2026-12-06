@@ -1142,6 +1142,11 @@ async function onEngine(n) {
     }
     case "parkFailed":
       return showToast(t("parkFailed"), 8000);
+    case "inputLearn": {
+      const local = devices.find((d) => d.local);
+      const screen = local?.displays.find((s) => s.id === n.display)?.name ?? n.display;
+      return showToast(t(n.done ? "inputLearned" : "inputLearn", { screen }), n.done ? 4000 : 12000);
+    }
     case "found":
       if (!$("add-sheet").hidden && !$("add-pick").hidden) renderFound();
       return;

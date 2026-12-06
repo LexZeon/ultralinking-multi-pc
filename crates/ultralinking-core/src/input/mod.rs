@@ -74,6 +74,14 @@ pub trait Platform: Send + Sync + 'static {
     fn restore_displays(&self) -> Result<(), String> {
         Err("unsupported".into())
     }
+    /// DDC/CI：显示器现在的输入源（VCP 0x60）。慢（几十毫秒），不要在钩子或引擎线程里调
+    fn ddc_input(&self, _id: &str) -> Option<u16> {
+        None
+    }
+    /// DDC/CI：让显示器切到这个输入源
+    fn ddc_set_input(&self, _id: &str, _code: u16) -> bool {
+        false
+    }
 }
 
 /// 当前平台的实现；不支持的平台（Linux 等）用虚拟实现，只能当被测对象

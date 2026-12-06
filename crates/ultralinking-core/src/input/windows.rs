@@ -322,6 +322,14 @@ impl Platform for Win {
         super::win_display::restore()
     }
 
+    fn ddc_input(&self, id: &str) -> Option<u16> {
+        super::win_display::get_input(id)
+    }
+
+    fn ddc_set_input(&self, id: &str, code: u16) -> bool {
+        super::win_display::set_input(id, code)
+    }
+
     fn ungrab(&self, warp: Option<(i32, i32)>) {
         if let Some((x, y)) = warp {
             unsafe { SetCursorPos(x, y) };

@@ -100,3 +100,56 @@ pub fn restore() -> Result<(), String> {
         Err(format!("SetDisplayConfig {r}"))
     }
 }
+
+// —— DDC/CI：让显示器自己切输入源（VCP 0x60）。显示器菜单里 DDC/CI 要开着（大多数默认开）——
+
+use windows_sys::Win32::Devices::Display::{DestroyPhysicalMonitors, GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, SetVCPFeature, PHYSICAL_MONITOR};
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
+
+const VCP_INPUT: u8 = 0x60;
+
+unsafe extern "system" fn find_monitor(h: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+    let (want, out) = &mut *(l as *mut (String, HMONITOR));
+    let mut mi: MONITORINFOEXW = std::mem::zeroed();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(h, &mut mi as *mut _ as *mut _) != 0 && wide(&mi.szDevice).trim_start_matches(r"\\.\") == want.as_str() {
+        *out = h;
+        return 0;
+    }
+    1
+}
+
+/// 对这块屏（GDI 名字）的物理显示器做点事。摘掉的屏没有 HMONITOR，找不到
+fn with_physical<T>(id: &str, f: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> Option<T>) -> Option<T> {
+    unsafe {
+        let mut st: (String, HMONITOR) = (id.to_string(), std::ptr::null_mut());
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(find_monitor), &mut st as *mut _ as LPARAM);
+        if st.1.is_null() {
+            return None;
+        }
+        let mut n = 0u32;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(st.1, &mut n) == 0 || n == 0 {
+            return None;
+        }
+        let mut pm: Vec<PHYSICAL_MONITOR> = vec![std::mem::zeroed(); n as usize];
+        if GetPhysicalMonitorsFromHMONITOR(st.1, n, pm.as_mut_ptr()) == 0 {
+            return None;
+        }
+        let r = f(pm[0].hPhysicalMonitor);
+        DestroyPhysicalMonitors(n, pm.as_ptr());
+        r
+    }
+}
+
+/// 显示器现在用的输入源（MCCS 编码，比如 0x0F DP1、0x11 HDMI1；有的型号用自己的编码）
+pub fn get_input(id: &str) -> Option<u16> {
+    with_physical(id, |h| unsafe {
+        let (mut cur, mut max) = (0u32, 0u32);
+        (GetVCPFeatureAndVCPFeatureReply(h, VCP_INPUT, std::ptr::null_mut(), &mut cur, &mut max) != 0).then_some(cur as u16)
+    })
+}
+
+pub fn set_input(id: &str, code: u16) -> bool {
+    with_physical(id, |h| unsafe { (SetVCPFeature(h, VCP_INPUT, code as u32) != 0).then_some(()) }).is_some()
+}

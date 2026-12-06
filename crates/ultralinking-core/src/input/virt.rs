@@ -26,6 +26,8 @@ pub struct Virtual {
     pub hooks_active: std::sync::atomic::AtomicBool,
     /// 模拟「从桌面上摘掉」的屏
     detached: Mutex<Vec<Display>>,
+    /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
+    pub inputs: Mutex<std::collections::HashMap<String, u16>>,
     os: &'static str,
 }
 
@@ -53,6 +55,7 @@ impl Virtual {
             hooks_active: std::sync::atomic::AtomicBool::new(false),
             grabbed: Mutex::new(false),
             detached: Mutex::new(Vec::new()),
+            inputs: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -131,6 +134,20 @@ impl Platform for Virtual {
         *ds = keep;
         self.detached.lock().unwrap().extend(gone);
         Ok(())
+    }
+    fn ddc_input(&self, id: &str) -> Option<u16> {
+        // 和真的一样：摘掉的屏够不着
+        if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
+            return None;
+        }
+        self.inputs.lock().unwrap().get(id).copied()
+    }
+    fn ddc_set_input(&self, id: &str, code: u16) -> bool {
+        if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
+            return false;
+        }
+        self.inputs.lock().unwrap().insert(id.to_string(), code);
+        true
     }
     fn restore_displays(&self) -> Result<(), String> {
         let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();

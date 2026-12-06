@@ -205,6 +205,18 @@ pub fn away_displays(layout: &serde_json::Value, dev: &str) -> HashSet<String> {
     away_list(layout).into_iter().filter_map(|k| k.strip_prefix(&prefix).map(String::from)).collect()
 }
 
+/// 两块屏是不是同一型号的显示器（按型号名，和面板 main.js 的 sameMonitor 一致）。
+/// 内建屏、「Display 1」这类通用名不算
+pub fn same_monitor(a: &str, b: &str) -> bool {
+    let key = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let (x, y) = (key(a), key(b));
+    let generic = |k: &str| k.len() < 4 || ["display", "built", "color", "retina", "lcd"].iter().any(|g| k.starts_with(g));
+    if generic(&x) || generic(&y) {
+        return false;
+    }
+    x == y || x.ends_with(&y) || y.ends_with(&x)
+}
+
 pub struct World {
     pub rects: Vec<Rect>,
     disabled: HashSet<String>,
@@ -458,6 +470,16 @@ mod tests {
         let w = World::new(&json!({"version":3,"devices":[{"id":"pc","x":100,"y":0}]}), &devs);
         assert_eq!(w.rects.len(), 2);
         assert_eq!(w.rects[0].x, 100);
+    }
+
+    #[test]
+    fn same_monitor_by_model_name() {
+        assert!(same_monitor("ASUS PA279", "PA279"));
+        assert!(same_monitor("AW2726DL", "aw2726dl"));
+        assert!(!same_monitor("Display 1", "Display 1"));
+        assert!(!same_monitor("Built-in Retina Display", "Built-in Retina Display"));
+        assert!(!same_monitor("内建显示器", "内建显示器"));
+        assert!(!same_monitor("PA279", "PA278"));
     }
 
     #[test]

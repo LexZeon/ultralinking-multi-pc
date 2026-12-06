@@ -65,6 +65,8 @@ pub enum Notice {
     Devices,
     /// 没能把「给别的电脑用」的屏从桌面上摘掉（比如只剩这一块屏）
     ParkFailed,
+    /// 显示器还不知道本机是哪一路输入：请用户按一下显示器的输入按钮切过来（done=false）；记住了（done=true）
+    InputLearn { display: String, done: bool },
     /// 附近未配对的电脑变了
     Found,
     /// 别的电脑请求配对：把这个码显示在本机屏幕上
@@ -168,6 +170,8 @@ struct Shared {
 enum Cmd {
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
+    /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
+    InputLearn { display: String, done: bool },
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -815,7 +819,8 @@ impl Engine {
     /// 重新计算本机通往别的电脑的边，交给钩子
     fn refresh_zones(&self) {
         let away = crate::geometry::away_displays(&self.layout, &self.me.id);
-        self.parked.sync(&self.cfg.platform, &self.cfg.dir, &away, &self.ev_tx);
+        let claimed = self.claimed_displays(&away);
+        self.parked.sync(&self.cfg.platform, &self.cfg.dir, &away, &claimed, &self.ev_tx);
         self.hub.set_away(away);
         if !self.collab || !self.input_ok || !self.permission {
             self.shared.lock().unwrap().edges.clear();
@@ -829,6 +834,17 @@ impl Engine {
             .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev }))
             .collect();
         self.hub.set_zones(z);
+    }
+
+    /// 本机没标、但别的电脑上同一块显示器（型号名一样）被标成「给别的电脑用」的屏：它该给本机用了
+    fn claimed_displays(&self, away: &HashSet<String>) -> HashSet<String> {
+        let all = crate::geometry::away_list(&self.layout);
+        let theirs: Vec<&str> = self
+            .trusted
+            .values()
+            .flat_map(|p| p.displays.iter().filter(|d| all.contains(&format!("{}/{}", p.id, d.id))).map(|d| d.name.as_str()))
+            .collect();
+        self.me.displays.iter().filter(|d| !away.contains(&d.id) && theirs.iter().any(|n| crate::geometry::same_monitor(n, &d.name))).map(|d| d.id.clone()).collect()
     }
 
     /// 显示器变化（插拔、改分辨率、改缩放、摘掉 / 恢复）
@@ -1159,6 +1175,7 @@ impl Engine {
                 self.refresh_perms();
             }
             Cmd::RefreshPerms => self.refresh_perms(),
+            Cmd::InputLearn { display, done } => self.notify(Notice::InputLearn { display, done }),
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
                 *self.parked.failed.lock().unwrap() = failed;
@@ -2115,18 +2132,33 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: 
 }
 
 /// 从本机桌面上摘掉的屏。摘 / 恢复要调系统的显示配置，会卡一两秒，放到单独的线程里做；
-/// 做完后屏幕列表的变化由 tick 照常发现。记在 parked.json 里，软件重开后排列里还看得到它们
+/// 做完后屏幕列表的变化由 tick 照常发现。记在 parked.json 里，软件重开后排列里还看得到它们。
+///
+/// 显示器支持 DDC/CI 时还顺便切它的输入源：每块屏记住「给本机用」和「给别的电脑用」时的输入源编码
+/// （monitor-inputs.json），标成「给别的电脑用」就切到别的电脑那一路，给回本机就切回来。
+/// 编码是从用户自己切换时读到的，第一次要用户按一下显示器的输入按钮。
 struct Parked {
     list: Arc<Mutex<Vec<Display>>>,
     busy: Arc<std::sync::atomic::AtomicBool>,
     /// 失败过（比如只剩这一块屏）：这一组「给别的电脑用」的屏没变之前不再重试
     failed: Mutex<Option<Vec<String>>>,
+    inputs: Arc<Mutex<HashMap<String, Inputs>>>,
+    /// 上次处理过的「别的电脑上同一块显示器被标走了」的本机屏，变了才再处理
+    claimed: Mutex<Vec<String>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, Debug, PartialEq)]
+struct Inputs {
+    here: Option<u16>,
+    away: Option<u16>,
 }
 
 impl Parked {
     fn load(dir: &std::path::Path) -> Parked {
-        let list = std::fs::read(dir.join("parked.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None) }
+        let read = |f: &str| std::fs::read(dir.join(f)).ok();
+        let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let inputs = read("monitor-inputs.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()) }
     }
 
     fn save(dir: &std::path::Path, list: &[Display]) {
@@ -2148,48 +2180,71 @@ impl Parked {
         real
     }
 
-    /// 让「摘掉的屏」和排列里标的一致：新标的摘掉，取消标记的恢复
-    fn sync(&self, platform: &Arc<dyn Platform>, dir: &std::path::Path, away: &HashSet<String>, ev: &UnboundedSender<Ev>) {
+    /// 让「摘掉的屏」和排列里标的一致：新标的摘掉，取消标记的恢复。
+    /// claimed：本机没标、但别的电脑上同一块显示器被标成「给别的电脑用」的屏 —— 意思是它该给本机用了
+    fn sync(&self, platform: &Arc<dyn Platform>, dir: &std::path::Path, away: &HashSet<String>, claimed: &HashSet<String>, ev: &UnboundedSender<Ev>) {
         use std::sync::atomic::Ordering;
         if !platform.can_detach() || self.busy.load(Ordering::Acquire) {
             return;
         }
         let mut want: Vec<String> = away.iter().cloned().collect();
         want.sort();
-        {
-            let mut f = self.failed.lock().unwrap();
-            if f.as_ref() == Some(&want) {
-                return;
-            }
-            *f = None;
-        }
+        let mut claim: Vec<String> = claimed.iter().cloned().collect();
+        claim.sort();
+        let new_claims: Vec<String> = {
+            let mut last = self.claimed.lock().unwrap();
+            let n = claim.iter().filter(|c| !last.contains(c)).cloned().collect();
+            *last = claim;
+            n
+        };
+        let failed_before = self.failed.lock().unwrap().as_ref() == Some(&want);
         let real = platform.displays();
         let parked = self.list.lock().unwrap().clone();
-        let detach: Vec<Display> = real.iter().filter(|d| away.contains(&d.id)).cloned().collect();
-        let restore = parked.iter().any(|d| !away.contains(&d.id));
-        if detach.is_empty() && !restore {
+        let detach: Vec<Display> = if failed_before { vec![] } else { real.iter().filter(|d| away.contains(&d.id)).cloned().collect() };
+        let restored: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id)).map(|d| d.id.clone()).collect();
+        if detach.is_empty() && restored.is_empty() && new_claims.is_empty() {
             return;
         }
+        *self.failed.lock().unwrap() = None;
         self.busy.store(true, Ordering::Release);
-        let (list, busy, p, dir, ev) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone());
-        let failed_want = want.clone();
+        let (list, busy, p, dir, ev, inputs) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone(), self.inputs.clone());
         std::thread::spawn(move || {
+            let mut inp = inputs.lock().unwrap().clone();
+            let before = inp.clone();
+            let mut learn = Vec::new();
             let mut keep: Vec<Display> = parked.into_iter().filter(|d| want.contains(&d.id)).collect();
             let mut ok = true;
-            if restore {
+            if !restored.is_empty() {
                 // 恢复会把摘掉的屏一起放回来，还要摘的再摘一次
                 if let Err(e) = p.restore_displays() {
                     log::warn!("恢复显示器失败：{e}");
                     ok = false;
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(800));
             }
-            for d in detach {
-                if !keep.iter().any(|k| k.id == d.id) {
-                    keep.push(d);
+            // 给回本机的屏：切回本机那一路输入
+            for id in restored.iter().chain(new_claims.iter()) {
+                if !switch_here(&*p, id, inp.entry(id.clone()).or_default()) {
+                    learn.push(id.clone());
                 }
             }
-            if !keep.is_empty() {
+            // 新标走的屏：显示器还在本机这一路就切到别的电脑那一路；已经切过去了就记住那一路的编码
+            for d in &detach {
+                let e = inp.entry(d.id.clone()).or_default();
+                match p.ddc_input(&d.id) {
+                    Some(c) if Some(c) == e.here => {
+                        if let Some(a) = e.away {
+                            p.ddc_set_input(&d.id, a);
+                        }
+                    }
+                    Some(c) => e.away = Some(c),
+                    None => {}
+                }
+                if !keep.iter().any(|k| k.id == d.id) {
+                    keep.push(d.clone());
+                }
+            }
+            if !keep.is_empty() && !(restored.is_empty() && detach.is_empty()) {
                 let ids: Vec<String> = keep.iter().map(|d| d.id.clone()).collect();
                 if let Err(e) = p.detach_displays(&ids) {
                     log::warn!("摘掉显示器失败：{e}");
@@ -2199,8 +2254,61 @@ impl Parked {
             }
             Parked::save(&dir, &keep);
             *list.lock().unwrap() = keep;
+            if inp != before {
+                save_inputs(&dir, &inp);
+            }
+            *inputs.lock().unwrap() = inp;
             busy.store(false, Ordering::Release);
-            let _ = ev.send(Ev::Cmd(Cmd::ParkDone { failed: (!ok).then_some(failed_want) }));
+            let _ = ev.send(Ev::Cmd(Cmd::ParkDone { failed: (!ok).then_some(want) }));
+            // 还不知道本机那一路的编码：请用户按一下显示器的输入按钮，看着它变（最多一分钟，只在这时读）
+            for id in learn {
+                let start = p.ddc_input(&id);
+                if start.is_none() {
+                    continue; // 这块显示器不支持 DDC/CI
+                }
+                // 现在显示的是别的电脑那一路（记过就用记的）；变成别的值就是用户切到本机了
+                let other = inputs.lock().unwrap().get(&id).and_then(|e| e.away).or(start);
+                let _ = ev.send(Ev::Cmd(Cmd::InputLearn { display: id.clone(), done: false }));
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(700));
+                    match p.ddc_input(&id) {
+                        Some(c) if Some(c) != other => {
+                            let mut all = inputs.lock().unwrap();
+                            all.entry(id.clone()).or_default().here = Some(c);
+                            save_inputs(&dir, &all);
+                            drop(all);
+                            let _ = ev.send(Ev::Cmd(Cmd::InputLearn { display: id.clone(), done: true }));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         });
+    }
+}
+
+fn save_inputs(dir: &std::path::Path, inp: &HashMap<String, Inputs>) {
+    if let Ok(b) = serde_json::to_vec(inp) {
+        let _ = std::fs::write(dir.join("monitor-inputs.json"), b);
+    }
+}
+
+/// 让显示器切到本机这一路。返回 false：还不知道本机这一路的编码（读到的就是别的电脑那一路，或者读不到）
+fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs) -> bool {
+    let cur = p.ddc_input(id);
+    match (e.here, cur) {
+        (Some(h), Some(c)) if c != h => {
+            p.ddc_set_input(id, h);
+            true
+        }
+        (Some(_), _) => true,
+        // 只有知道别的电脑那一路时，才能断定读到的不是它
+        (None, Some(c)) if e.away.is_some_and(|a| a != c) => {
+            e.here = Some(c);
+            true
+        }
+        _ => false,
     }
 }

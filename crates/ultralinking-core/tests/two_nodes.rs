@@ -662,3 +662,32 @@ async fn away_display_is_detached_and_restored() {
     assert_eq!(a.v.displays().len(), 2);
     a.h.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn away_display_switches_monitor_input() {
+    // 外接屏（DDC/CI）：本机是 HDMI1（0x11），另一台是 DP1（0x0F）
+    let a = node("A", tmpdir("ddc"), vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 2560, 1440, 1920, 0, 1.0)]).await;
+    let id = a.h.status().id;
+    let input = |v: u16| a.v.inputs.lock().unwrap().insert("2".into(), v);
+    let now = || a.v.inputs.lock().unwrap().get("2").copied();
+    let layout = |away: Vec<String>| serde_json::json!({"version":3,"devices":[{"id":id,"x":0,"y":0}],"away":away});
+    // 1. 用户先在显示器上按按钮切到另一台，再在排列里标「给别的电脑用」：记住那一路
+    input(0x0F);
+    a.h.set_layout(layout(vec![format!("{id}/2")]));
+    until("摘掉", || a.v.displays().len() == 1).await;
+    // 2. 给回本机：还不知道本机这一路，提示用户按按钮；用户按了以后记住
+    a.h.set_layout(layout(vec![]));
+    until("提示按按钮", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::InputLearn { done: false, .. }))).await;
+    input(0x11);
+    until("记住本机这一路", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::InputLearn { done: true, .. }))).await;
+    // 3. 以后一键：标走就切到另一台，给回来就切回本机
+    a.h.set_layout(layout(vec![format!("{id}/2")]));
+    until("切到另一台并摘掉", || a.v.displays().len() == 1).await;
+    assert_eq!(now(), Some(0x0F));
+    a.h.set_layout(layout(vec![]));
+    until("恢复", || a.v.displays().len() == 2).await;
+    until("切回本机", || now() == Some(0x11)).await;
+    let saved = std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap();
+    assert!(saved.contains("\"here\":17") && saved.contains("\"away\":15"), "{saved}");
+    a.h.shutdown();
+}
