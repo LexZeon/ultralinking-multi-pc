@@ -1,6 +1,6 @@
 import * as api from "./api.js";
 import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.js";
-import { adjacency, isolated, normalize, defaultRects, displayRects, deviceRects, positionsOf, baseSize, inches, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
+import { adjacency, isolated, reconnect, normalize, defaultRects, displayRects, deviceRects, positionsOf, baseSize, inches, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
 import * as live from "./live.js";
 
 // 「3 小时前」：离线电脑上次在线的时间
@@ -49,6 +49,7 @@ async function init() {
   away = new Set(stored?.away ?? []);
   rects = mergeLayout(stored, devices);
   saved = key();
+  resetHistory();
   focus = devices.find((d) => d.local)?.id ?? devices[0]?.id;
   selected = new Set([focus]);
   setCollab(await api.getCollabMode(), false);
@@ -59,6 +60,7 @@ async function init() {
   maybeTrayHint();
   setupPairing();
   api.onEngine(onEngine);
+  renderNearby();
   refreshPermission();
   setupWelcome();
   if (!api.inTauri) setupFakeTray();
@@ -88,7 +90,7 @@ async function init() {
 
 // 面板没有未保存的改动时，重新读一遍布局（命令行或别的地方可能改过）
 async function reloadIfClean() {
-  if (key() !== saved || stage.querySelector(".dragging")) return;
+  if (key() !== saved || saveTimer || stage.querySelector(".dragging")) return;
   const stored = await api.loadLayout();
   const next = mergeLayout(stored, devices);
   const nextGroups = loadGroups(stored);
@@ -101,6 +103,7 @@ async function reloadIfClean() {
   disabled = nextDisabled;
   away = nextAway;
   saved = key();
+  resetHistory();
   render();
 }
 
@@ -323,7 +326,7 @@ function build() {
     if (!d.online) {
       const pill = document.createElement("span");
       pill.className = "off-pill";
-      pill.textContent = d.lastSeen ? `${t("offline")} · ${ago(d.lastSeen)}` : t("offline");
+      pill.textContent = offlineText(d);
       el.append(pill);
     }
     const num = multi ? `${n}·${r.di + 1}` : String(n);
@@ -445,7 +448,11 @@ function place() {
       line.style.transform = `translate3d(${X(left)}px, ${Y(y) - 1}px, 0)`;
       line.style.width = `${len}px`;
     }
-    el.style.transform = `translate3d(${X(x) - 13}px, ${Y(y) - 13}px, 0)`;
+    // 缩得很小时连接点也缩小，别把屏盖住
+    const mini = len < 70;
+    if (el.classList.contains("mini") !== mini) el.classList.toggle("mini", mini);
+    const half = mini ? 9 : 13;
+    el.style.transform = `translate3d(${X(x) - half}px, ${Y(y) - half}px, 0)`;
   }
   for (const { el, dev, label } of frameEls) {
     const rs = rects.filter((r) => r.dev === dev);
@@ -514,17 +521,29 @@ function showToast(text, ms = 2600, action = null) {
   toastTimer = setTimeout(() => (toast.hidden = true), ms);
 }
 
-function controlFromMap(dev) {
+async function controlFromMap(dev) {
   const d = devices[devIndex(dev)];
   if (!selected.has(dev) || selected.size > 1) {
     select(dev, false);
     render();
   }
   if (d.local || !d.online) return showToast(t(d.local ? "controlLocal" : "controlOffline", { name: d.name }));
-  if (!collab) return showToast(t("controlNeedsCollab"));
+  // 用户已经明确说了要操控这台：协同模式没开就顺手打开，不让人再去找开关
+  const wasOff = !collab;
+  if (wasOff) await setCollab(true);
+  // Mac 没给辅助功能权限时键鼠交不过去：直接给去系统设置的按钮
+  const s = await api.engineStatus();
+  if (s && !s.permission && isMac()) {
+    return showToast(t("controlNeedsPermission"), 8000, { label: t("permissionOpen"), run: () => api.openPermissionSettings() });
+  }
   // 不受「挨着才互联」的限制：键鼠直接跳过去，急停键回来
   api.takeControl(dev);
-  showToast(t("controlSent", { name: d.name, key: escKey() }), 5000);
+  showToast((wasOff ? t("collabAutoOn") : "") + t("controlSent", { name: d.name, key: escKey() }), 5000);
+}
+
+// 「离线 · 12 分钟前」：核心库知道上次在线时间（lastSeen，毫秒）时带上
+function offlineText(d) {
+  return d.lastSeen ? `${t("offline")} · ${ago(d.lastSeen)}` : t("offline");
 }
 
 function isMac() {
@@ -739,15 +758,18 @@ function deviceRow(d) {
   li.classList.toggle("selected", selected.has(d.id));
   li.tabIndex = 0;
   li.setAttribute("aria-selected", String(selected.has(d.id)));
-  li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${t(d.online ? "online" : "offline")}"></span>`;
-  li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
+  li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${d.online ? t("online") : offlineText(d)}"></span>`;
+  li.querySelector(".dn").textContent = d.name;
+  li.title = d.name;
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
-  if (d.displays.length > 1) {
-    const c = document.createElement("span");
-    c.className = "count";
-    c.textContent = t("displays", { n: d.displays.length });
-    li.querySelector(".dn").after(c);
-  }
+  // 名字后面的小字：本机 / 几块屏 / 离线多久。空间不够时先缩这段，名字尽量完整
+  const extra = [d.local ? t("localTag") : null, d.displays.length > 1 && mode === "arrange" ? t("displays", { n: d.displays.length }) : null]
+    .filter(Boolean)
+    .join(" · ");
+  const c = document.createElement("span");
+  c.className = "count";
+  c.textContent = extra;
+  li.querySelector(".dn").after(c);
   const pick = (e) => {
     if (mode === "overview") {
       // 总览里点侧栏的电脑 = 把地图飞到它那里
@@ -915,17 +937,26 @@ function renderSide() {
     edges.appendChild(li);
   }
 
-  const dirty = key() !== saved;
+  autosave();
   const lonely = isolated(inUse(), localDev(), blocked);
   const status = $("status");
-  status.textContent = t(dirty ? "dirty" : "saved");
-  status.classList.toggle("ok", !dirty);
-  $("save").disabled = !dirty;
+  status.textContent = t("autoSaved");
+  status.classList.add("ok");
+  $("undo").hidden = !undoStack.length;
+  $("undo").title = t("undoTip", { key: isMac() ? "⌘Z" : "Ctrl+Z" });
   $("summary").textContent = t("summary", { n: devices.length, on: devices.filter((d) => d.online).length });
   // 没和本机连上的电脑：只是说明，不算错误
   const note = $("lonely-note");
   note.hidden = !lonely.length;
   note.textContent = lonely.length ? t("isolatedNote", { name: lonely.map(nameOf).join(t("listSep")) }) : "";
+  // 隔开放是允许的（不互联、只在总览里操控），所以不自动吸过去；给一个一键「靠过去」
+  if (isolated(inUse(), localDev(), () => false).length) {
+    const b = document.createElement("button");
+    b.className = "btn small attach-btn";
+    b.textContent = t("attachAll");
+    b.addEventListener("click", attachLonely);
+    note.append(b);
+  }
   renderShared();
 }
 
@@ -986,37 +1017,113 @@ function toggleAway(id, on = !away.has(id)) {
     away.add(id);
   } else away.delete(id);
   render();
-  $("save").click();
   const d = devices[devIndex(rects.find((x) => x.id === id)?.dev)];
   if (on && d?.os === "windows") showToast(t("awayWin", { name: d.name }), 5000);
 }
 
-function setCollab(on, push = true) {
+// 把没挨着的电脑就近贴到本机这一群的边上（和第一次排列用的同一套规则）
+function attachLonely() {
+  const before = rects.find((x) => x.dev === localDev() && x.di === 0);
+  const [bx, by] = [before.x, before.y];
+  const anchor = unit(before);
+  rects = normalize(reconnect(rects, anchor, unit), localDev());
+  view.ox += bx * view.scale;
+  view.oy += by * view.scale;
+  render();
+  showToast(t("attached", { key: isMac() ? "⌘Z" : "Ctrl+Z" }), 3000);
+}
+
+async function setCollab(on, push = true) {
   collab = on;
   $("collab").checked = on;
   $("mode-note").textContent = t(on ? "noteOn" : "noteOff", { esc: escKey() });
   document.body.classList.toggle("collab-on", on);
-  if (push) api.setCollabMode(on);
   updateFakeTray();
+  if (push) await api.setCollabMode(on);
 }
 
 $("collab").addEventListener("change", (e) => setCollab(e.target.checked));
 $("group-btn").addEventListener("click", makeGroup);
 
-$("save").addEventListener("click", async () => {
+// —— 自动保存 + 撤销：摆完就生效，不用再点「保存」；放错了按 ⌘Z / Ctrl+Z 退回去 ——
+// 每次改动（拖完、调完大小、断开连接点、编组、恢复默认）都会走到 renderSide()，在那里发现改动就存。
+const undoStack = []; // 每一步之前的样子
+let lastSnap = null; // 上次存下的样子
+let saveTimer = 0;
+const MAX_UNDO = 50;
+
+function snapshot() {
+  return { pos: positionsOf(rects), groups: structuredClone(groups), disabled: [...disabled], away: [...away] };
+}
+
+function layoutJson() {
   // v3：每块屏一条（位置 + 大小，单位 0.25 毫米）；devices 里是每台电脑第一块屏的位置，给只认电脑的地方用。
   // pose 留给以后的 VR/AR 版（三维位置和朝向）。
   const first = (id) => rects.find((r) => r.dev === id && r.di === 0);
-  await api.saveLayout({
+  return {
     version: 3,
     devices: devices.map((d) => ({ id: d.id, x: first(d.id)?.x ?? 0, y: first(d.id)?.y ?? 0, pose: null })),
     displays: rects.map((r) => ({ id: r.id, x: r.x, y: r.y, w: r.w, h: r.h })),
     groups,
     links: { disabled: [...disabled].sort() },
     away: [...away].sort(),
-  });
+  };
+}
+
+// 有改动就记一步撤销，稍等一下再写盘（连续几下改动合成一次同步给别的电脑）
+function autosave() {
+  if (key() === saved) return;
+  if (lastSnap) undoStack.push(lastSnap);
+  if (undoStack.length > MAX_UNDO) undoStack.shift();
+  lastSnap = snapshot();
   saved = key();
-  renderSide();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    await api.saveLayout(layoutJson());
+    saveTimer = 0;
+  }, 250);
+}
+
+// 还没写盘的改动先写掉，免得马上读回来的是旧排列
+async function flushSave() {
+  if (!saveTimer) return;
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  await api.saveLayout(layoutJson());
+}
+
+function undo() {
+  const prev = undoStack.pop();
+  if (!prev) return;
+  for (const r of rects) {
+    const p = prev.pos[r.id];
+    if (p) Object.assign(r, p);
+  }
+  groups = prev.groups;
+  disabled = new Set(prev.disabled);
+  away = new Set(prev.away ?? []);
+  lastSnap = snapshot();
+  saved = key();
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  api.saveLayout(layoutJson());
+  render();
+  showToast(t("undone"), 1600);
+}
+
+// 外面（别的电脑、命令行）改了排列：以那个为准，重新开始记撤销
+function resetHistory() {
+  undoStack.length = 0;
+  lastSnap = snapshot();
+}
+
+$("undo").addEventListener("click", undo);
+document.addEventListener("keydown", (e) => {
+  if (mode !== "arrange" || e.target.closest("input, select, textarea") || live.isOpen()) return;
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    undo();
+  }
 });
 
 $("reset").addEventListener("click", () => {
@@ -1070,6 +1177,7 @@ async function setupLang() {
     sel.value = lang;
     api.setLanguage(lang); // 托盘菜单跟着换
     render();
+    renderNearby();
     setCollab(collab, false);
   };
   sel.addEventListener("change", () => {
@@ -1097,11 +1205,14 @@ function setupPairing() {
     input.value = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
     $("code-submit").disabled = digits.length !== 6;
     $("code-error").hidden = true;
+    // 输满 6 位（或粘贴进来）就直接提交，不用再点按钮
+    if (digits.length === 6) $("add-code").requestSubmit();
   });
   $("add-code").addEventListener("submit", (e) => {
     e.preventDefault();
     const digits = input.value.replace(/\D/g, "");
-    if (digits.length !== 6) return;
+    if (digits.length !== 6 || input.readOnly) return;
+    input.readOnly = true; // 码只能试一次，交出去就锁住
     $("code-submit").disabled = true;
     api.pairCode(digits);
   });
@@ -1111,6 +1222,50 @@ function setupPairing() {
     if (e.key !== "Escape") return;
     if (!$("add-sheet").hidden) (api.pairCancel(), closeAdd());
   });
+}
+
+// 附近还没配对的电脑，常驻在侧栏电脑列表下面
+async function renderNearby() {
+  const list = await api.foundDevices();
+  const ul = $("nearby");
+  ul.replaceChildren(
+    ...list.map((f) => {
+      const li = document.createElement("li");
+      li.innerHTML = `<span class="swatch"></span><span class="dn"></span><span class="near"></span><button class="ctl"></button>`;
+      li.querySelector(".dn").textContent = f.name;
+      li.querySelector(".near").textContent = t("nearbyTag");
+      li.title = `${f.name} · ${OS_LABEL[f.os] ?? f.os}`;
+      const b = li.querySelector("button");
+      b.textContent = t("connect");
+      b.title = t("nearbyTip", { name: f.name });
+      b.addEventListener("click", () => {
+        b.disabled = true;
+        pairPeer = f.name;
+        api.pairStart(f.id);
+      });
+      return li;
+    }),
+  );
+  ul.hidden = !list.length;
+}
+
+// 刚配对上：切到排列页、选中新电脑并把它指给用户看，告诉他放在了哪边、不对就拖
+function showPlaced(name) {
+  const d = devices.find((x) => !x.local && x.name === name);
+  if (!d) return showToast(t("pairOk", { name }), 4000);
+  setView("arrange");
+  select(d.id, false);
+  render();
+  const box = (rs) => ({
+    x0: Math.min(...rs.map((r) => r.x)), y0: Math.min(...rs.map((r) => r.y)),
+    x1: Math.max(...rs.map((r) => r.x + r.w)), y1: Math.max(...rs.map((r) => r.y + r.h)),
+  });
+  const a = box(rects.filter((r) => r.dev === localDev()));
+  const b = box(rects.filter((r) => r.dev === d.id));
+  const side = b.x0 >= a.x1 ? "sideRight" : b.x1 <= a.x0 ? "sideLeft" : b.y0 >= a.y1 ? "sideBottom" : "sideTop";
+  showToast(t("pairPlaced", { name, side: t(side) }), 7000);
+  for (const r of rects) if (r.dev === d.id) els.get(r.id)?.classList.add("just-added");
+  setTimeout(() => stage.querySelectorAll(".just-added").forEach((el) => el.classList.remove("just-added")), 2400);
 }
 
 let foundTimer = 0;
@@ -1164,6 +1319,7 @@ function showCodeEntry(peer) {
   $("code-sub").textContent = t("pairEnter", { name: peer });
   const input = $("code-input");
   input.value = "";
+  input.readOnly = false;
   $("code-submit").disabled = true;
   $("code-error").hidden = true;
   setTimeout(() => input.focus(), 50);
@@ -1190,6 +1346,7 @@ async function onEngine(n) {
       return showToast(t(n.done ? "inputLearned" : "inputLearn", { screen }), n.done ? 4000 : 12000);
     }
     case "found":
+      renderNearby();
       if (!$("add-sheet").hidden && !$("add-pick").hidden) renderFound();
       return;
     case "pairCode":
@@ -1203,9 +1360,10 @@ async function onEngine(n) {
       $("code-sheet").hidden = true;
       if (n.ok) {
         closeAdd();
-        showToast(t("pairOk", { name: n.peer }), 4000);
         setCollab(true, false);
-        return refreshDevices();
+        await refreshDevices();
+        renderNearby();
+        return showPlaced(n.peer);
       }
       if (n.reason === "cancelled" && $("add-sheet").hidden) return;
       if (!$("add-code").hidden && n.reason === "wrongCode") {
@@ -1280,6 +1438,10 @@ async function setupWelcome() {
       $("perm-fw-btn").disabled = false;
     }
   });
+  $("perm-auto-on").addEventListener("change", async (e) => {
+    const now = await api.setAutostart(e.target.checked);
+    if (now != null) e.target.checked = now;
+  });
   $("welcome-done").addEventListener("click", async () => {
     await api.finishOnboarding();
     clearInterval(welcomeTimer);
@@ -1291,8 +1453,15 @@ async function setupWelcome() {
   });
 }
 
+async function refreshAutostart() {
+  const on = await api.getAutostart();
+  $("perm-auto").hidden = on == null;
+  $("perm-auto-on").checked = !!on;
+}
+
 function openWelcome() {
   $("welcome-sheet").hidden = false;
+  refreshAutostart();
   refreshPermission();
   refreshFirewall();
   clearInterval(welcomeTimer);
@@ -1302,6 +1471,7 @@ function openWelcome() {
 
 // 电脑列表或排列变了（新配对、上下线、别的电脑改了排列）
 async function refreshDevices() {
+  await flushSave();
   const next = await api.listDevices();
   const changedSet = next.map((d) => d.id).join() !== devices.map((d) => d.id).join();
   const sameGeo = JSON.stringify(next.map((d) => d.displays)) === JSON.stringify(devices.map((d) => d.displays));
@@ -1317,6 +1487,7 @@ async function refreshDevices() {
       away = new Set(stored?.away ?? []);
       rects = mergeLayout(stored, devices);
       saved = key();
+      resetHistory();
     } else {
       rects = mergeLayout({ version: 3, displays: Object.entries(keep).map(([id, p]) => ({ id, ...p })) }, devices);
     }

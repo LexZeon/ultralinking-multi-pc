@@ -13,6 +13,8 @@
       <div class="titlebar-space" data-tauri-drag-region></div>
       <h2 data-i18n="computers"></h2>
       <ul id="device-list" class="devices"></ul>
+      <!-- 附近还没配对的电脑：不用打开「添加」就能看到，点「连接」直接开始配对 -->
+      <ul id="nearby" class="devices nearby" data-i18n-aria="nearby" hidden></ul>
       <button id="add-btn" class="add-btn"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5v10M5 10h10"/></svg><span data-i18n="addComputer"></span></button>
       <div id="perm" class="perm" hidden>
         <p data-i18n="permissionNeeded"></p>
@@ -80,7 +82,7 @@
         <span id="summary" class="status only-overview"></span>
         <span class="spacer"></span>
         <span id="status" class="status only-arrange" role="status"></span>
-        <button id="save" class="btn prominent only-arrange" data-i18n="save"></button>
+        <button id="undo" class="btn only-arrange" data-i18n="undo" hidden></button>
       </footer>
     </section>
   </div>
@@ -136,6 +138,11 @@
           <span class="perm-icon"><svg viewBox="0 0 20 20"><rect x="3" y="5" width="14" height="10" rx="2.5"/><path d="M7 15v2M13 15v2"/></svg></span>
           <span class="perm-text"><b data-i18n="permInput"></b><small data-i18n="permInputWinWhy"></small></span>
           <span class="perm-state ok" data-i18n="permNotNeeded"></span>
+        </li>
+        <li id="perm-auto" hidden>
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><path d="M10 3.5v6"/><path d="M6 5.8a6 6 0 1 0 8 0"/></svg></span>
+          <span class="perm-text"><b data-i18n="autoTitle"></b><small data-i18n="autoWhy"></small></span>
+          <label class="switch small-switch"><input type="checkbox" id="perm-auto-on" role="switch" /><span class="track" aria-hidden="true"><span class="thumb"></span></span></label>
         </li>
       </ul>
       <p class="sheet-foot left" data-i18n="welcomeOptional"></p>
