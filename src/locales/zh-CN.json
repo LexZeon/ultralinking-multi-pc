@@ -13,7 +13,7 @@
   "stage": "电脑排列区域",
   "language": "语言",
   "prefBorder": "被看或被操控时显示边框",
-  "prefBorderTip": "别的电脑在看或操作这台电脑时，在屏幕四周亮一圈蓝色边框",
+  "prefBorderTip": "别的电脑在看或操作这台电脑时，在屏幕四周亮一圈蓝色边框（只对这台电脑，默认关）",
   "local": "（本机）",
   "offline": "离线",
   "online": "在线",
@@ -195,6 +195,6 @@
   "aiCopyPath": "复制路径",
   "aiCopied": "已复制",
   "aiFoot": "助手只能在这台电脑上和本软件说话。协同随时可关，Ctrl+Alt+Esc 总能把键鼠收回来。",
-  "aiPrompt": "请把 UltraLinking Multi PC 作为 MCP 服务（stdio）接到你这里。\n\n程序：{path}\n参数：mcp\n\n最省事：运行  \"{path}\" mcp install <客户端>  ，<客户端> 是你自己所在的助手（claude-desktop、claude-code、cursor、windsurf、codex、gemini 或 vscode；不确定就先运行 mcp clients 看看装了哪些，或者问我）。它只加一项 \"ultralinking\"，其他设置原样保留。\n\n也可以自己把下面这段加进 MCP 配置：\n{json}\n\n接好后提醒我重启你或开个新对话。配对电脑时，6 位配对码只显示在另一台电脑屏幕上，要问我，不要猜。",
+  "aiPrompt": "请把 UltraLinking Multi PC 作为 MCP 服务（stdio）接到你这里。\n\n程序：{path}\n参数：mcp\n\n最省事：运行  {run} mcp install <客户端>  ，<客户端> 是你自己所在的助手（claude-desktop、claude-code、cursor、windsurf、codex、gemini 或 vscode；不确定就先运行 mcp clients 看看装了哪些，或者问我）。它只加一项 \"ultralinking\"，其他设置原样保留。\n\n也可以自己把下面这段加进 MCP 配置：\n{json}\n\n接好后提醒我重启你或开个新对话。配对电脑时，6 位配对码只显示在另一台电脑屏幕上，要问我，不要猜。",
   "aiAlso": "装了 {names} 也能在这里一键接入。"
 }

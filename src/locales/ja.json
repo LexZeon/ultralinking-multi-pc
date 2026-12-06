@@ -13,7 +13,7 @@
   "stage": "コンピュータの配置エリア",
   "language": "言語",
   "prefBorder": "見られている・操作されているときに枠を表示",
-  "prefBorderTip": "他のパソコンがこのパソコンを見ている・操作しているあいだ、画面の周りを青い枠で光らせます",
+  "prefBorderTip": "他のパソコンがこのパソコンを見ている・操作しているあいだ、画面の周りを青い枠で光らせます（このパソコンだけの設定、既定はオフ）",
   "local": "（このコンピュータ）",
   "offline": "オフライン",
   "online": "オンライン",
@@ -195,6 +195,6 @@
   "aiCopyPath": "パスをコピー",
   "aiCopied": "コピーしました",
   "aiFoot": "アシスタントはこのコンピュータ上でのみ本アプリと通信します。協調モードはいつでもオフにでき、Ctrl+Alt+Esc で必ずキーボードとマウスが戻ります。",
-  "aiPrompt": "UltraLinking Multi PC を MCP サーバー（stdio）としてあなたに接続してください。\n\nアプリ：{path}\n引数：mcp\n\n最も簡単な方法：「\"{path}\" mcp install <client>」を実行してください。<client> はあなたが動いているアシスタントです（claude-desktop、claude-code、cursor、windsurf、codex、gemini、vscode。わからなければ mcp clients で確認するか私に尋ねてください）。\"ultralinking\" の項目だけを追加し、ほかの設定はそのまま残します。\n\nまたは次を MCP 設定に追加してください：\n{json}\n\n設定後、再起動か新しいチャットを開くよう私に伝えてください。ペアリング時の 6 桁コードは相手の画面にだけ表示されます。推測せず私に尋ねてください。",
+  "aiPrompt": "UltraLinking Multi PC を MCP サーバー（stdio）としてあなたに接続してください。\n\nアプリ：{path}\n引数：mcp\n\n最も簡単な方法：「{run} mcp install <client>」を実行してください。<client> はあなたが動いているアシスタントです（claude-desktop、claude-code、cursor、windsurf、codex、gemini、vscode。わからなければ mcp clients で確認するか私に尋ねてください）。\"ultralinking\" の項目だけを追加し、ほかの設定はそのまま残します。\n\nまたは次を MCP 設定に追加してください：\n{json}\n\n設定後、再起動か新しいチャットを開くよう私に伝えてください。ペアリング時の 6 桁コードは相手の画面にだけ表示されます。推測せず私に尋ねてください。",
   "aiAlso": "{names} もインストールすればここから接続できます。"
 }

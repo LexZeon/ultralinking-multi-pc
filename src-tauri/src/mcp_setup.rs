@@ -283,7 +283,9 @@ pub fn connect(ids: &[&str], on: bool) -> Result<Value, String> {
 pub fn prompt(lang: &str) -> String {
     let path = exe();
     let snippet = serde_json::to_string_pretty(&json!({ "mcpServers": { NAME: { "command": path, "args": ["mcp"] } } })).unwrap();
-    crate::i18n::t(lang, "aiPrompt").replace("{path}", &path).replace("{json}", &snippet)
+    // Windows 上助手多半用 PowerShell：带引号的路径前面要加 & 才能运行
+    let run = if cfg!(windows) { format!("& \"{path}\"") } else { format!("\"{path}\"") };
+    crate::i18n::t(lang, "aiPrompt").replace("{run}", &run).replace("{path}", &path).replace("{json}", &snippet)
 }
 
 pub fn main(args: &[&str]) -> i32 {

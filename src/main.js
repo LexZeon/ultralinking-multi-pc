@@ -1627,7 +1627,9 @@ async function renderAi() {
 function aiPrompt() {
   const path = aiInfo?.command ?? "ultralinking";
   const json = JSON.stringify({ mcpServers: { ultralinking: { command: path, args: ["mcp"] } } }, null, 2);
-  return t("aiPrompt", { path, json });
+  // Windows 上助手多半用 PowerShell：带引号的路径前面要加 & 才能运行
+  const run = /\.exe$/i.test(path) ? `& "${path}"` : `"${path}"`;
+  return t("aiPrompt", { path, json, run });
 }
 
 async function copyText(text, btn) {

@@ -65,8 +65,10 @@ pub enum Notice {
     Devices,
     /// 别的电脑开 / 关了协同，本机跟着变了（托盘和界面要更新）
     Collab { on: bool },
-    /// 别的电脑改了共用偏好（语言、边框）：本机跟着变
+    /// 别的电脑改了共用偏好（语言）：本机跟着变
     Prefs,
+    /// 命令行改了只属于本机的设置（比如蓝框开关）：界面照着改、存在本机
+    LocalPref { key: String, value: serde_json::Value },
     /// 没能把「给别的电脑用」的屏从桌面上摘掉（比如只剩这一块屏）
     ParkFailed,
     /// 显示器还不知道本机是哪一路输入：请用户按一下显示器的输入按钮切过来（done=false）；记住了（done=true）
@@ -178,6 +180,7 @@ struct Shared {
 
 enum Cmd {
     SetPref(String, serde_json::Value),
+    LocalPref(String, serde_json::Value),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
     /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
@@ -239,9 +242,13 @@ impl Handle {
     pub fn set_collab(&self, on: bool) {
         self.cmd(Cmd::SetCollab(on))
     }
-    /// 所有电脑共用的偏好（界面语言 "lang"、蓝框 "ring"…）
+    /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
         self.shared.lock().unwrap().prefs.clone()
+    }
+    /// 改一项只属于本机的设置（不同步）：转给界面去存、去生效
+    pub fn local_pref(&self, key: &str, value: serde_json::Value) {
+        self.cmd(Cmd::LocalPref(key.into(), value))
     }
     /// 改一项共用偏好，同步给所有电脑
     pub fn set_pref(&self, key: &str, value: serde_json::Value) {
@@ -447,7 +454,7 @@ struct Engine {
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
-    /// 所有电脑共用的偏好（prefs.json：{"rev":…, "lang":…, "ring":…}）
+    /// 所有电脑共用的偏好（prefs.json：{"rev":…, "lang":…}）
     prefs: serde_json::Value,
     /// 「忘掉」的电脑和时间：传给其他电脑，免得被别的电脑又介绍回来
     forgotten: HashMap<String, u64>,
@@ -1168,6 +1175,7 @@ impl Engine {
     fn on_cmd(&mut self, c: Cmd) {
         match c {
             Cmd::SetCollab(on) => self.set_collab_everywhere(on),
+            Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
             Cmd::SetPref(k, v) => {
                 let rev = now_ms().max(self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0) + 1);
                 if let Some(o) = self.prefs.as_object_mut() {
