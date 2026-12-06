@@ -27,7 +27,13 @@ irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts
 
 ## 让 AI 助手帮你连电脑
 
-程序本身就是命令行（`ultralinking status`、`ultralinking pair …`，输出 JSON），也是 MCP 服务：在 Claude、Cursor 等助手里加上 `ultralinking mcp`，就能让它列出电脑、配对、调排列、开关协同。配对码只显示在被连的那台电脑屏幕上，需要你念给它。配置方法见 [AGENTS.md](AGENTS.md#mcp-server)。
+接上以后，可以直接跟 Claude、Cursor、Codex 这类助手说「把那台电脑连上」「把 Mac 挪到左边」「打开协同」。配对码只显示在被连的那台电脑屏幕上，助手会问你要。三种接法，任选一种：
+
+1. **装的时候**：让 agent 照 [AGENTS.md](AGENTS.md) 安装，装完它会问你要不要把软件接到它自己身上，说「要」就行。
+2. **在软件里**：侧栏底部（或托盘菜单）点「连接 AI 助手」，本机装了的助手一键接入；别的助手点「复制提示词」粘给它，或者「复制路径」把程序路径发给它，它会自己接好。
+3. **命令行**：`ultralinking mcp install <助手>`，助手可以是 `claude-desktop`、`claude-code`、`cursor`、`windsurf`、`codex`、`gemini`、`vscode`（`auto` = 本机装了的全部）；`ultralinking mcp clients` 看装了哪些、接没接上。
+
+手动配置也可以：在助手的 MCP 设置里加一个 stdio 服务，命令是程序路径（Windows `%LOCALAPPDATA%\UltraLinking Multi PC\ultralinking.exe`，Mac `/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking`），参数 `mcp`。只改 `ultralinking` 这一项，原来的设置都保留，第一次改之前会留一份 `.ultralinking-backup`。
 
 ## 排列和总览
 

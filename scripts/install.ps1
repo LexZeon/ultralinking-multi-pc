@@ -239,3 +239,9 @@ if ($env:ULTRALINKING_NO_LAUNCH -ne '1' -and $exe) {
 } else {
   Say '已安装。在开始菜单里搜索 UltraLinking Multi PC 打开。'
 }
+
+# 给 AI 助手（以及照 AGENTS.md 安装的 agent）的一行：怎么把本软件接到助手上
+if ($exe) {
+  Say "想让 AI 助手（Claude、Cursor、Codex…）帮你连电脑：在面板侧栏点「连接 AI 助手」，或运行  & `"$exe`" mcp install auto"
+  Write-Host "ULTRALINKING_BINARY=$exe"
+}

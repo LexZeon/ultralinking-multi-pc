@@ -191,6 +191,29 @@ export async function requestPerm(dev, kind) {
 export async function refreshPerms() {
   if (inTauri) return tauri.core.invoke("refresh_perms");
 }
+// AI 助手：本机装了哪些、接没接；接入 / 断开（写它们的 MCP 配置）
+const MOCK_AI = {
+  command: "C:\\Users\\you\\AppData\\Local\\UltraLinking Multi PC\\ultralinking.exe",
+  args: ["mcp"],
+  clients: [
+    { id: "claude-desktop", name: "Claude Desktop", installed: true, connected: false },
+    { id: "claude-code", name: "Claude Code", installed: true, connected: true },
+    { id: "cursor", name: "Cursor", installed: true, connected: false },
+    { id: "windsurf", name: "Windsurf", installed: false, connected: false },
+    { id: "codex", name: "Codex", installed: false, connected: false },
+    { id: "gemini", name: "Gemini CLI", installed: false, connected: false },
+    { id: "vscode", name: "VS Code (Copilot)", installed: false, connected: false },
+  ],
+};
+export async function aiClients() {
+  if (inTauri) return tauri.core.invoke("ai_clients");
+  return structuredClone(MOCK_AI);
+}
+export async function aiConnect(ids, on) {
+  if (inTauri) return tauri.core.invoke("ai_connect", { ids, on });
+  for (const c of MOCK_AI.clients) if (ids.includes(c.id)) c.connected = on;
+  return { ok: true, results: ids.map((id) => ({ id, ok: true, changed: true })) };
+}
 // 开机自动运行：null = 不支持（浏览器预览、开发版）
 export async function getAutostart() {
   if (inTauri) return tauri.core.invoke("get_autostart");

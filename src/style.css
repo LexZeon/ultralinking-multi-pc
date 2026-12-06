@@ -523,3 +523,18 @@ body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px
 
 /* 侧栏里离线电脑：上次在线时间代替点不了的「操控」 */
 .ctl.seen:disabled { background: transparent; border-color: transparent; color: var(--label-3); font-size: 11px; cursor: default; }
+
+/* —— 连接 AI 助手 —— */
+.ai-btn { margin: auto 0 0; }
+.ai-btn + .pref { margin-top: 6px; padding-top: 6px; }
+.ai-sheet { width: min(480px, calc(100% - 48px)); max-height: calc(100vh - 48px); overflow-y: auto; }
+.ai-sheet h4 { font: 600 13px/1.3 var(--display); margin: 20px 0 0; }
+.ai-sheet .perms li { padding: 8px 10px 8px 12px; }
+.ai-sheet .perm-text small { color: var(--label-3); }
+.ai-sheet .perms li.missing { background: transparent; box-shadow: inset 0 0 0 1px var(--fill); }
+.ai-sheet .perms li.missing b { color: var(--label-3); }
+.ai-mono { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; background: var(--wall); flex: none; font: 600 12px/1 var(--display); color: var(--label-2); letter-spacing: -.02em; }
+.ai-copy { display: flex; gap: 6px; margin-top: 10px; }
+.ai-path { display: block; margin-top: 8px; padding: 7px 10px; border-radius: 8px; background: var(--fill); font: 11px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--label-2); word-break: break-all; user-select: all; }
+.ai-more { margin-top: 8px; }
+.ai-more[hidden] { display: none; }

@@ -199,7 +199,7 @@ function setupViews() {
     $(`tab-${next}`).focus();
   });
   window.addEventListener("hashchange", () => viewFromHash() && setView(viewFromHash(), false));
-  api.onOpenView((v) => VIEWS.includes(v) && setView(v));
+  api.onOpenView((v) => (v === "ai" ? openAi() : VIEWS.includes(v) && setView(v)));
   setView(viewFromHash() ?? "arrange", false, true);
 }
 
@@ -1261,6 +1261,7 @@ function setupPairing() {
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     if (!$("add-sheet").hidden) (api.pairCancel(), closeAdd());
+    if (!$("ai-sheet").hidden) closeAi();
   });
 }
 
@@ -1548,3 +1549,106 @@ async function refreshDevices() {
 }
 
 init();
+
+// —— 连接 AI 助手 ——
+// 一键写进本机装了的助手的 MCP 配置；别的助手复制提示词或程序路径发过去，它自己接
+let aiInfo = null;
+const AI_MONO = { "claude-desktop": "C", "claude-code": "C>", cursor: "Cu", windsurf: "W", codex: "Cx", gemini: "G", vscode: "VS" };
+
+async function openAi() {
+  $("ai-sheet").hidden = false;
+  await renderAi();
+  $("ai-close").focus();
+}
+function closeAi() {
+  $("ai-sheet").hidden = true;
+}
+
+async function renderAi() {
+  aiInfo = await api.aiClients();
+  const list = $("ai-list");
+  list.replaceChildren();
+  // 装了的在前；没装的只列名字，免得用户以为点了就能用
+  const all = aiInfo?.clients ?? [];
+  const cs = all.filter((c) => c.installed || c.connected);
+  // 没装的不占一行，只在底下写一句「也支持」
+  const missing = all.filter((c) => !c.installed && !c.connected);
+  $("ai-more").textContent = missing.length ? t("aiAlso", { names: missing.map((c) => c.name).join(t("listSep")) }) : "";
+  $("ai-more").hidden = !missing.length;
+  for (const c of cs) {
+    const li = document.createElement("li");
+    li.classList.toggle("missing", !c.installed);
+    const mono = document.createElement("span");
+    mono.className = "ai-mono";
+    mono.textContent = AI_MONO[c.id] ?? c.name[0];
+    const text = document.createElement("span");
+    text.className = "perm-text";
+    const b = document.createElement("b");
+    b.textContent = c.name;
+    text.append(b);
+    if (!c.installed) {
+      const sm = document.createElement("small");
+      sm.textContent = t("aiNotInstalled");
+      text.append(sm);
+    }
+    li.append(mono, text);
+    if (c.connected) {
+      const st = document.createElement("span");
+      st.className = "perm-state ok";
+      st.textContent = t("aiConnected");
+      li.append(st);
+    }
+    if (c.installed || c.connected) {
+      const btn = document.createElement("button");
+      btn.className = c.connected ? "btn small" : "btn small prominent";
+      btn.textContent = t(c.connected ? "aiDisconnect" : "aiConnectBtn");
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        const on = !c.connected;
+        let r;
+        try {
+          r = await api.aiConnect([c.id], on);
+        } catch (e) {
+          r = { ok: false, results: [{ ok: false, error: String(e) }] };
+        }
+        const res = r?.results?.[0];
+        if (r?.ok) showToast(t(on ? "aiDone" : "aiRemoved", { name: c.name }), on ? 5000 : 2600);
+        else showToast(t("aiFailed", { name: c.name, error: res?.error ?? "?" }), 8000);
+        renderAi();
+      });
+      li.append(btn);
+    }
+    list.append(li);
+  }
+  $("ai-none").hidden = cs.length > 0;
+  $("ai-path").textContent = aiInfo?.command ?? "";
+}
+
+function aiPrompt() {
+  const path = aiInfo?.command ?? "ultralinking";
+  const json = JSON.stringify({ mcpServers: { ultralinking: { command: path, args: ["mcp"] } } }, null, 2);
+  return t("aiPrompt", { path, json });
+}
+
+async function copyText(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // 没有剪贴板权限时退回老办法
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  const old = btn.textContent;
+  btn.textContent = t("aiCopied");
+  setTimeout(() => (btn.textContent = old), 1400);
+}
+
+$("ai-btn").addEventListener("click", openAi);
+$("ai-close").addEventListener("click", closeAi);
+$("ai-sheet").addEventListener("pointerdown", (e) => e.target === $("ai-sheet") && closeAi());
+$("ai-copy-prompt").addEventListener("click", (e) => copyText(aiPrompt(), e.currentTarget));
+$("ai-copy-path").addEventListener("click", (e) => copyText(aiInfo?.command ?? "", e.currentTarget));

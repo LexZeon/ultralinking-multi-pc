@@ -23,6 +23,7 @@
 //!
 //!   ultralinking version                 版本和发布编号（比如 v0.1.0-build.68）
 //!   ultralinking mcp                     MCP 服务（stdio）：给 Claude、Cursor 等 AI 助手用，能力同上
+//!   ultralinking mcp install [auto|all|<助手>]   把上面这个服务写进 AI 助手的配置（mcp clients 看有哪些、接没接）
 
 use std::{fs, io::Read, path::PathBuf};
 
@@ -51,7 +52,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
     2
 }
 
@@ -213,6 +214,7 @@ pub fn main(args: &[String]) -> i32 {
             0
         }
         ["mcp"] => crate::mcp::serve(),
+        ["mcp", rest @ ..] => crate::mcp_setup::main(rest),
         ["status"] => live("status", serde_json::json!({})),
         ["perms"] => live("perms", serde_json::json!({})),
         ["perm", "request", id, kind] => live("permRequest", serde_json::json!({ "id": id, "kind": kind })),

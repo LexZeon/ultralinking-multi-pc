@@ -5,6 +5,7 @@ mod autostart;
 pub mod cli;
 pub mod firewall;
 mod mcp;
+pub mod mcp_setup;
 mod i18n;
 
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,7 @@ struct TrayItems {
     autostart: CheckMenuItem<Wry>,
     open: MenuItem<Wry>,
     overview: MenuItem<Wry>,
+    ai: MenuItem<Wry>,
     quit: MenuItem<Wry>,
 }
 
@@ -253,6 +255,23 @@ async fn fix_firewall(app: AppHandle) -> firewall::State {
     firewall_status(app).await
 }
 
+/// 本机的 AI 助手和接入状态（面板「连接 AI 助手」）
+#[tauri::command]
+async fn ai_clients() -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(mcp_setup::list).await.unwrap_or_default()
+}
+
+/// 把 UltraLinking 写进（或移出）这些助手的 MCP 配置
+#[tauri::command]
+async fn ai_connect(ids: Vec<String>, on: bool) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        mcp_setup::connect(&ids, on)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 开机自动运行：None = 这个版本不支持（开发版），否则是否已打开
 #[tauri::command]
 fn get_autostart() -> Option<bool> {
@@ -466,6 +485,7 @@ fn set_language(app: AppHandle, lang: String) {
         let _ = items.toggle.set_text(i18n::t(&l, "trayCollab"));
         let _ = items.open.set_text(i18n::t(&l, "trayOpen"));
         let _ = items.overview.set_text(i18n::t(&l, "trayOverview"));
+        let _ = items.ai.set_text(i18n::t(&l, "trayAi"));
         let _ = items.autostart.set_text(i18n::t(&l, "trayAutostart"));
         let _ = items.quit.set_text(i18n::t(&l, "trayQuit"));
     }
@@ -535,6 +555,8 @@ pub fn run() {
             request_perm,
             refresh_perms,
             get_autostart,
+            ai_clients,
+            ai_connect,
             set_autostart
         ])
         .setup(|app| {
@@ -600,6 +622,7 @@ pub fn run() {
             let toggle = CheckMenuItem::with_id(app, "toggle", i18n::t(&l, "trayCollab"), true, collab, None::<&str>)?;
             let open = MenuItem::with_id(app, "open", i18n::t(&l, "trayOpen"), true, None::<&str>)?;
             let overview = MenuItem::with_id(app, "overview", i18n::t(&l, "trayOverview"), true, None::<&str>)?;
+            let ai = MenuItem::with_id(app, "ai", i18n::t(&l, "trayAi"), true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             // 开机自动运行：装好的版本第一次运行时默认打开，这里可以关
             if let Ok(dir) = app.path().app_config_dir() {
@@ -608,12 +631,13 @@ pub fn run() {
             let auto = CheckMenuItem::with_id(app, "autostart", i18n::t(&l, "trayAutostart"), autostart::installed(), autostart::enabled(), None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", i18n::t(&l, "trayQuit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &sep, &auto, &sep2, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &ai, &sep, &auto, &sep2, &quit])?;
             *app.state::<AppState>().items.lock().unwrap() = Some(TrayItems {
                 autostart: auto.clone(),
                 toggle: toggle.clone(),
                 open: open.clone(),
                 overview: overview.clone(),
+                ai: ai.clone(),
                 quit: quit.clone(),
             });
 
@@ -627,9 +651,10 @@ pub fn run() {
                         let on = !engine(app).map(|e| e.status().collab).unwrap_or(false);
                         apply_collab(app, on);
                     }
-                    "open" | "overview" => {
+                    "open" | "overview" | "ai" => {
                         show_panel(app);
-                        let view = if event.id.as_ref() == "open" { "arrange" } else { "overview" };
+                        // ai：面板打开「连接 AI 助手」
+                        let view = match event.id.as_ref() { "open" => "arrange", v => v };
                         let _ = app.emit("open-view", view);
                     }
                     "autostart" => {

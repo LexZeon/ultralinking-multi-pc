@@ -26,6 +26,22 @@ Rules:
 - Linux is not supported yet. Say so instead of improvising.
 - Success check: macOS has `UltraLinking Multi PC.app` in `/Applications` or `~/Applications` and an icon in the menu bar; Windows has `UltraLinking Multi PC` in the Start menu and an icon in the notification area.
 
+## After installing: offer to connect this assistant
+
+When the install succeeds, ask the person one question: **"Do you want me to connect UltraLinking to me (this assistant), so you can ask me to pair computers, move screens or turn shared control on?"** If they say yes, run the app's own setup with the id of the assistant you are running in:
+
+```
+"<binary>" mcp install <client>
+```
+
+On Windows the app is a windowed program, so in PowerShell pipe it to make the shell wait and show the JSON: `& "<binary>" mcp install <client> | Out-String`.
+
+`<binary>` is printed by the install script on its last line (`ULTRALINKING_BINARY=…`; see "Binary location" below). `<client>` is one of `claude-desktop`, `claude-code`, `cursor`, `windsurf`, `codex`, `gemini`, `vscode`. It adds only an `ultralinking` entry to that client's MCP config, keeps everything else, and backs the file up first. `"<binary>" mcp clients` shows which assistants are installed and already connected. Then tell the person to restart you or start a new chat so the tools load. If they say no, don't ask again; they can do it later from the panel (sidebar › Connect an AI assistant) or the tray menu.
+
+## If the person sends you the app's path or the in-app prompt
+
+The panel has **Connect an AI assistant › Copy Prompt / Copy Path**. If a person pastes that prompt, or just a path ending in `ultralinking.exe` or `…/Contents/MacOS/ultralinking`, connect yourself the same way: `"<that path>" mcp install <your client id>`. If your client is not in the list, add an MCP server (stdio) named `ultralinking` with that path as the command and `mcp` as the only argument.
+
 Environment variables the scripts accept: `ULTRALINKING_REPO` (owner/name of a fork), `ULTRALINKING_REF` (branch or tag), `ULTRALINKING_FROM_SOURCE=1`, `ULTRALINKING_NO_LAUNCH=1`.
 
 ## 给中文用户的一句话
@@ -66,4 +82,4 @@ Binary location: macOS `/Applications/UltraLinking Multi PC.app/Contents/MacOS/u
 { "mcpServers": { "ultralinking": { "command": "/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking", "args": ["mcp"] } } }
 ```
 
-On Windows use `%LOCALAPPDATA%\\UltraLinking Multi PC\\ultralinking.exe` (spelled out, with doubled backslashes in JSON). Claude Code: `claude mcp add ultralinking -- "<binary path>" mcp`. The same pairing rule applies: the code appears on the other computer, so ask the person to read it to you.
+On Windows use `%LOCALAPPDATA%\\UltraLinking Multi PC\\ultralinking.exe` (spelled out, with doubled backslashes in JSON). Claude Code: `claude mcp add ultralinking -- "<binary path>" mcp`. Easier: `"<binary path>" mcp install <client>` writes the right config for Claude Desktop, Claude Code, Cursor, Windsurf, Codex, Gemini CLI or VS Code (`mcp uninstall <client>` takes it out again). The same pairing rule applies: the code appears on the other computer, so ask the person to read it to you.
