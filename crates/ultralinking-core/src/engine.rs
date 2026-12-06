@@ -1894,7 +1894,13 @@ impl Engine {
             }
             ViewInput::End => {
                 if self.view_ctl.as_deref() == Some(&dev) {
+                    // 窗口失焦等：收回键鼠，但大图还在「操作」，急停照样要认
+                    let armed = self.view_armed.clone();
                     self.end_view("ended");
+                    if armed.is_some() {
+                        self.view_armed = armed;
+                        self.hub.set_esc_watch(true);
+                    }
                 }
             }
             other => {
