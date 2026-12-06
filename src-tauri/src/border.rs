@@ -17,6 +17,8 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// 每次重画加一：后台线程建好窗口时若已经有更新的状态（比如提示已经该消失了），就不再显示旧的
+static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 新窗口的网页还没加载好时 eval 会丢：第一次的文字放在地址的 # 里，网页自己读
 fn pct(s: &str) -> String {
@@ -29,6 +31,7 @@ fn js_str(s: &str) -> String {
 
 /// 在主线程调用。n = 新通知；None = 只按当前状态重画（换语言、显示器变了）
 pub fn update(app: &AppHandle, n: Option<Notice>) {
+    let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let mut g = STATE.lock().unwrap();
     let st = g.get_or_insert_with(State::default);
     match n {
@@ -66,46 +69,53 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
             let _ = w.close();
         }
     }
-    for (i, d) in displays.iter().enumerate() {
-        let label = &want[i];
-        let w = match app.get_webview_window(label) {
-            Some(w) => w,
-            None => {
-                let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App(format!("border.html#{}", pct(&serde_json::json!([text, hint, away]).to_string())).into()))
-                    .title("UltraLinking")
-                    .decorations(false)
-                    .transparent(true)
-                    .always_on_top(true)
-                    .skip_taskbar(true)
-                    .resizable(false)
-                    .focused(false)
-                    .shadow(false)
-                    .visible_on_all_workspaces(true)
-                    .visible(false);
-                match b.build() {
-                    Ok(w) => w,
-                    Err(e) => {
-                        eprintln!("边框窗口建不了：{e}");
-                        continue;
+    // 建窗口要回到主线程排队：在主线程上直接 build 会在 Windows 上把面板卡死（「未响应」），所以放到别的线程做
+    let jobs: Vec<(String, ultralinking_core::geometry::Display)> = want.iter().cloned().zip(displays.iter().cloned()).collect();
+    let (app2, text2, hint2) = (app.clone(), text.clone(), hint.clone());
+    std::thread::spawn(move || {
+        for (label, d) in jobs {
+            let w = match app2.get_webview_window(&label) {
+                Some(w) => w,
+                None => {
+                    let b = WebviewWindowBuilder::new(&app2, &label, WebviewUrl::App(format!("border.html#{}", pct(&serde_json::json!([text2, hint2, away]).to_string())).into()))
+                        .title("UltraLinking")
+                        .decorations(false)
+                        .transparent(true)
+                        .always_on_top(true)
+                        .skip_taskbar(true)
+                        .resizable(false)
+                        .focused(false)
+                        .shadow(false)
+                        .visible_on_all_workspaces(true)
+                        .visible(false);
+                    match b.build() {
+                        Ok(w) => w,
+                        Err(e) => {
+                            eprintln!("边框窗口建不了：{e}");
+                            continue;
+                        }
                     }
                 }
+            };
+            // Mac 的系统坐标是点（= 逻辑像素），Windows 是物理像素
+            #[cfg(target_os = "macos")]
+            {
+                let _ = w.set_position(tauri::LogicalPosition::new(d.x as f64, d.y as f64));
+                let _ = w.set_size(tauri::LogicalSize::new(d.width as f64, d.height as f64));
             }
-        };
-        // Mac 的系统坐标是点（= 逻辑像素），Windows 是物理像素
-        #[cfg(target_os = "macos")]
-        {
-            let _ = w.set_position(tauri::LogicalPosition::new(d.x as f64, d.y as f64));
-            let _ = w.set_size(tauri::LogicalSize::new(d.width as f64, d.height as f64));
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = w.set_position(tauri::PhysicalPosition::new(d.x, d.y));
+                let _ = w.set_size(tauri::PhysicalSize::new(d.width, d.height));
+            }
+            if GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return; // 已经有更新的状态，交给那一次处理（它会关掉或改写这些窗口）
+            }
+            let _ = w.set_ignore_cursor_events(true);
+            let _ = w.eval(format!("window.setBorder && setBorder({}, {}, {})", js_str(&text2), js_str(&hint2), away));
+            let _ = w.show();
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = w.set_position(tauri::PhysicalPosition::new(d.x, d.y));
-            let _ = w.set_size(tauri::PhysicalSize::new(d.width, d.height));
-        }
-        let _ = w.set_ignore_cursor_events(true);
-        let _ = w.eval(format!("window.setBorder && setBorder({}, {}, {})", js_str(&text), js_str(&hint), away));
-        let _ = w.show();
-    }
+    });
     st.labels = want;
     st.text = text;
 }
