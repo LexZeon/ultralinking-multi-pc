@@ -24,6 +24,8 @@ pub struct Virtual {
     pub trusted: std::sync::atomic::AtomicBool,
     /// 钩子装了没有、现在是否启用（测试「协同关着不耗性能」）
     pub hooks_active: std::sync::atomic::AtomicBool,
+    /// 模拟前台程序藏起 / 锁住了光标（游戏）
+    pub cursor_locked: std::sync::atomic::AtomicBool,
     /// 模拟「从桌面上摘掉」的屏
     detached: Mutex<Vec<Display>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
@@ -56,6 +58,7 @@ impl Virtual {
             trusted: std::sync::atomic::AtomicBool::new(true),
             hooks_active: std::sync::atomic::AtomicBool::new(false),
             grabbed: Mutex::new(false),
+            cursor_locked: std::sync::atomic::AtomicBool::new(false),
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
@@ -127,6 +130,9 @@ impl Platform for Virtual {
     }
     fn warp(&self, x: i32, y: i32) {
         self.set_cursor(x, y);
+    }
+    fn edge_blocked(&self) -> bool {
+        self.cursor_locked.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn can_detach(&self) -> bool {
         true

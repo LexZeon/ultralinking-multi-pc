@@ -314,6 +314,28 @@ impl Platform for Win {
         fullscreen_at(x, y)
     }
 
+    fn edge_blocked(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+        unsafe {
+            // 光标藏起来了（游戏里）
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING == 0 {
+                return true;
+            }
+            // 光标被锁在一块区域里（游戏、远程桌面全屏）：比整个虚拟桌面小就算
+            let mut r: RECT = std::mem::zeroed();
+            if GetClipCursor(&mut r) != 0 {
+                let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+                let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                if r.left > vx || r.top > vy || r.right < vx + vw || r.bottom < vy + vh {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn can_detach(&self) -> bool {
         true
     }
