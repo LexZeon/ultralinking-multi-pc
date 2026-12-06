@@ -34,6 +34,7 @@ static CURSOR_TX: OnceLock<Mutex<mpsc::Sender<bool>>> = OnceLock::new();
 static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WM_HOOKS_OFF: u32 = WM_APP + 1;
 const WM_HOOKS_ON: u32 = WM_APP + 2;
+const WM_HOOKS_REFRESH: u32 = WM_APP + 3;
 
 fn pack(x: i32, y: i32) -> i64 {
     ((x as i64) << 32) | (y as u32 as i64)
@@ -266,6 +267,12 @@ impl Platform for Win {
                                 k = std::ptr::null_mut();
                             }
                         }
+                        WM_HOOKS_REFRESH if !k.is_null() => {
+                            UnhookWindowsHookEx(m);
+                            UnhookWindowsHookEx(k);
+                            m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
+                            k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), hmod, 0);
+                        }
                         WM_HOOKS_ON => {
                             if m.is_null() {
                                 m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0);
@@ -289,6 +296,13 @@ impl Platform for Win {
         let tid = HOOK_TID.load(Ordering::Acquire);
         if tid != 0 {
             unsafe { PostThreadMessageW(tid, if on { WM_HOOKS_ON } else { WM_HOOKS_OFF }, 0, 0) };
+        }
+    }
+
+    fn refresh_hooks(&self) {
+        let tid = HOOK_TID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe { PostThreadMessageW(tid, WM_HOOKS_REFRESH, 0, 0) };
         }
     }
 

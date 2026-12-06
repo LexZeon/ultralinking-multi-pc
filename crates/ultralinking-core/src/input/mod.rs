@@ -60,6 +60,9 @@ pub trait Platform: Send + Sync + 'static {
     fn show_cursor(&self) {}
     /// 协同模式关着时停用钩子（不再经过本程序，零开销），打开时恢复。start 之后才有意义
     fn set_active(&self, _on: bool) {}
+    /// 重新装一遍钩子，排到钩子链最前面。Windows 会悄悄摘掉回调慢过的钩子，别的程序后装的钩子也排在前面；
+    /// 进「操作」（要靠钩子认急停）时调一次
+    fn refresh_hooks(&self) {}
     /// (x, y) 所在的屏上，最前面的窗口是不是全屏（游戏、全屏视频、演示）。全屏时不从屏边交出键鼠，
     /// 不然游戏里把光标推到屏边（比如拖视角）就会把键鼠交给别的电脑，游戏里什么都点不了
     fn fullscreen_at(&self, _x: i32, _y: i32) -> bool {
@@ -159,6 +162,9 @@ impl Hub {
     }
 
     pub fn set_esc_watch(&self, on: bool) {
+        if on && !self.esc_watch.load(Ordering::Acquire) {
+            self.platform.refresh_hooks();
+        }
         self.esc_watch.store(on, Ordering::Release);
         ESC_WATCH.store(on, Ordering::Relaxed);
     }
