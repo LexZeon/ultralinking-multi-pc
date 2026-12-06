@@ -4,6 +4,7 @@
 mod autostart;
 pub mod cli;
 pub mod firewall;
+mod mcp;
 mod i18n;
 
 use std::sync::{Arc, Mutex};

@@ -58,4 +58,12 @@ Commands from `status` on talk to the running app over 127.0.0.1 with a token on
 
 Binary location: macOS `/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking` (or under `~/Applications`); Windows `%LOCALAPPDATA%\UltraLinking Multi PC\ultralinking.exe`.
 
-Planned: an MCP server exposing the same actions.
+### MCP server
+
+`ultralinking mcp` is a Model Context Protocol server over stdio with the same actions as tools (`list_computers`, `status`, `find_nearby`, `get_layout`, `set_layout`, `start_pairing`, `finish_pairing`, `cancel_pairing`, `set_collaboration`, `take_control`, `release_control`, `permissions`, `request_permission`, `stream_stats`). Add it to an MCP client with the binary path above, for example:
+
+```json
+{ "mcpServers": { "ultralinking": { "command": "/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking", "args": ["mcp"] } } }
+```
+
+On Windows use `%LOCALAPPDATA%\\UltraLinking Multi PC\\ultralinking.exe` (spelled out, with doubled backslashes in JSON). Claude Code: `claude mcp add ultralinking -- "<binary path>" mcp`. The same pairing rule applies: the code appears on the other computer, so ask the person to read it to you.
