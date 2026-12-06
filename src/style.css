@@ -137,8 +137,20 @@ body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
 .monitor.selected { box-shadow: 0 0 0 2.5px var(--accent), 0 24px 40px -18px rgba(20,20,40,.35); }
 .stage.moving .monitor { transition: none; }
 .monitor.dragging { transition: none; cursor: grabbing; z-index: 5; box-shadow: 0 0 0 2.5px var(--accent), 0 40px 60px -20px rgba(20,20,40,.45); }
-.monitor.offline .art { filter: grayscale(1) contrast(.8) brightness(1.05); opacity: .55; }
-.monitor.offline .num { opacity: .5; }
+.monitor.offline { outline: 1.5px dashed color-mix(in srgb, var(--label-3) 70%, transparent); outline-offset: -1.5px; }
+.monitor.offline .art { filter: grayscale(1) contrast(.7) brightness(1.1); opacity: .35; }
+.monitor.offline .num { opacity: .35; }
+.monitor.offline .label { color: var(--label-2); text-shadow: none; }
+.monitor.offline .label .meta { opacity: .9; }
+/* 离线：屏中间一枚小牌子，写明离线和上次在线 */
+.off-pill {
+  position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%); z-index: 1; max-width: calc(100% - 16px);
+  padding: 2px 9px; border-radius: 999px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 10.5px; font-weight: 500; color: var(--label-2); background: var(--glass-fill); border: 1px solid var(--glass-edge);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); pointer-events: none;
+}
+.monitor.offline .off-pill ~ .num, .monitor.offline:has(.off-pill) .num { opacity: 0; }
+.monitor.tiny .off-pill { display: none; }
 .stage.identify .monitor .num { font-size: clamp(40px, 7vw, 96px); opacity: 1; }
 .stage.identify .monitor .label { opacity: 0; }
 
@@ -174,6 +186,11 @@ body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
 .link-line.h { height: 2px; }
 .link-line.off { background: repeating-linear-gradient(var(--dir, 180deg), var(--orange) 0 4px, transparent 4px 8px); box-shadow: none; }
 .link-line.h.off { --dir: 90deg; }
+/* 一头离线：灰色虚线，连接点淡下去 */
+.link-line.idle { background: repeating-linear-gradient(var(--dir, 180deg), var(--label-3) 0 3px, transparent 3px 7px); box-shadow: none; }
+.link-line.h.idle { --dir: 90deg; }
+.link.idle { opacity: .6; }
+.link.idle svg { stroke: var(--label-3); }
 .link {
   position: absolute; left: 0; top: 0; z-index: 4; width: 26px; height: 26px; padding: 0; border-radius: 13px; cursor: pointer;
   display: grid; place-items: center; border: 1px solid var(--glass-edge);
@@ -200,7 +217,7 @@ body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
   background: light-dark(rgba(0,0,0,.015), rgba(255,255,255,.02));
   transition: transform .42s cubic-bezier(.25,1.3,.4,1), width .42s, height .42s;
 }
-.group-name { position: absolute; z-index: 2; left: 0; top: 0; pointer-events: none; line-height: 16px; transition: transform .42s cubic-bezier(.25,1.3,.4,1); white-space: nowrap; padding: 0 6px; font-size: 11px; font-weight: 500; color: var(--label-2); background: var(--wall); border-radius: 4px; }
+.group-name { position: absolute; z-index: 2; left: 0; top: 0; pointer-events: none; line-height: 16px; transition: transform .42s cubic-bezier(.25,1.3,.4,1); white-space: nowrap; padding: 0 6px; font-size: 10.5px; font-weight: 500; color: var(--label-2); background: var(--wall); border-radius: 4px; }
 .stage.dragging-any .group-frame, .stage.dragging-any .group-name { transition: none; }
 
 /* —— 侧栏：组、多选、路线 —— */

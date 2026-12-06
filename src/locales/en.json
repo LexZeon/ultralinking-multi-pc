@@ -158,5 +158,6 @@
   "sharedUseOn": "Use on {name}",
   "parkFailed": "Couldn't take this screen off the desktop. The pointer still stays out of it; you can also press Win+P on that computer and pick the other screens.",
   "inputLearn": "Press the input button on {screen} to switch it to this computer. Once it's remembered, switching takes one click.",
-  "inputLearned": "Remembered {screen}'s input. Switching now takes one click."
+  "inputLearned": "Remembered {screen}'s input. Switching now takes one click.",
+  "linkIdle": "{name} is offline, so this edge is idle until it comes back."
 }
