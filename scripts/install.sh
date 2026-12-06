@@ -145,7 +145,7 @@ try_release() {
     # 私有仓库，或者只有内测（草稿 / 预发布）版本：带上凭据，在列表里找最新的（或指定的）一个
     local tok; tok="$(github_token)"
     [ -n "$tok" ] && auth=(-H "Authorization: Bearer $tok")
-    curl -fsSL ${auth[@]+"${auth[@]}"} "https://api.github.com/repos/$REPO/releases?per_page=50" -o "$json" 2>/dev/null \
+    curl -fsSL ${auth[@]+"${auth[@]}"} "https://api.github.com/repos/$REPO/releases?per_page=100" -o "$json" 2>/dev/null \
       && found="$(pick_asset "$json" "$want" "$only")"
   fi
   rm -f "$json"
