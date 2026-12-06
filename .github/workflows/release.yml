@@ -1,6 +1,6 @@
 # 预编译安装包：普通用户不用装 Node、Rust、编译工具。
 # 推送 v* 标签时出一个草稿 Release（Windows x64 / ARM64 安装程序、macOS 通用版），确认后再手动发布。
-# 开发分支上提交说明里带 [build] 时也出一个草稿内测版，用来在真机上按新用户流程测安装。
+# 开发分支上提交说明里带 [build] 时也出一个内测版（公开仓库直接发布为预发布，私有仓库是草稿），用来在真机上按新用户流程测安装。
 name: release
 
 on:
@@ -52,7 +52,8 @@ jobs:
           tagName: ${{ env.REL_TAG }}
           releaseName: UltraLinking Multi PC ${{ env.REL_TAG }}
           releaseBody: "Commit ${{ github.sha }}"
-          releaseDraft: true
+          # 公开仓库：分支上的内测版直接作为「预发布」公开，一句话安装才找得到；私有仓库照旧出草稿
+          releaseDraft: ${{ github.ref_type == 'tag' || github.event.repository.private }}
           prerelease: ${{ contains(env.REL_TAG, '-') }}
           releaseCommitish: ${{ github.sha }}
       # 一键安装脚本（install.sh）下载的是 .app.tar.gz
