@@ -14,6 +14,12 @@ pub const MDNS_TYPE: &str = "_ulpc._tcp.local.";
 pub const BEACON_PORT: u16 = 47820;
 const MAGIC: &[u8] = b"ULPC1";
 const BEACON_EVERY: Duration = Duration::from_secs(3);
+/// 启动后（或网络变化后）的头一分钟每 3 秒广播一次，之后放慢到 10 秒。
+/// 新电脑一上线就会自己广播，我们听到就单播回复，所以放慢不影响发现速度
+const BEACON_SLOW: Duration = Duration::from_secs(10);
+const BEACON_FAST_FOR: Duration = Duration::from_secs(60);
+/// 网卡列表（广播地址）每 30 秒才重新枚举一次：枚举网卡是空闲时最大的开销
+const IFACES_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Beacon {
@@ -101,15 +107,30 @@ pub fn start(me: Beacon, beacon_port: u16, use_mdns: bool, tx: UnboundedSender<S
             });
             // 发
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(BEACON_EVERY);
+                let mut targets = broadcast_targets(beacon_port);
+                let mut listed = tokio::time::Instant::now();
+                let mut fast_until = tokio::time::Instant::now() + BEACON_FAST_FOR;
+                let mut next = tokio::time::Instant::now();
                 loop {
                     tokio::select! {
-                        _ = tick.tick() => {}
-                        k = kicked.recv() => if k.is_none() { break },
+                        _ = tokio::time::sleep_until(next) => {}
+                        k = kicked.recv() => {
+                            if k.is_none() { break }
+                            // 网络变了：马上重新看网卡、加快一阵
+                            targets = broadcast_targets(beacon_port);
+                            listed = tokio::time::Instant::now();
+                            fast_until = listed + BEACON_FAST_FOR;
+                        }
                     }
-                    for t in broadcast_targets(beacon_port) {
+                    let now = tokio::time::Instant::now();
+                    if now.duration_since(listed) >= IFACES_EVERY {
+                        targets = broadcast_targets(beacon_port);
+                        listed = now;
+                    }
+                    for t in &targets {
                         let _ = sock.send_to(&payload, t).await;
                     }
+                    next = now + if now < fast_until { BEACON_EVERY } else { BEACON_SLOW };
                 }
             });
         }
@@ -123,6 +144,8 @@ pub fn start(me: Beacon, beacon_port: u16, use_mdns: bool, tx: UnboundedSender<S
 
 fn start_mdns(me: &Beacon, tx: UnboundedSender<Seen>) -> Option<mdns_sd::ServiceDaemon> {
     let d = mdns_sd::ServiceDaemon::new().map_err(|e| log::warn!("mDNS 启动失败：{e}")).ok()?;
+    // 默认每 5 秒枚举一次网卡看 IP 变没变；30 秒足够（网络变化时我们自己的广播也会加快）
+    let _ = d.set_ip_check_interval(30);
     let props = [("id", me.id.as_str()), ("name", me.name.as_str()), ("os", me.os.as_str())];
     let info = mdns_sd::ServiceInfo::new(MDNS_TYPE, &me.id, &format!("ulpc-{}.local.", me.id), "", me.port, &props[..])
         .ok()?

@@ -1059,25 +1059,29 @@ impl Engine {
             self.dial(id, addrs);
         }
         // 显示器变化（插拔、改分辨率、改缩放）
-        // 协同开着每 2 秒看一次权限；关着时 30 秒一次（界面打开时会主动刷新）
-        if (self.collab && n % 8 == 4) || n % 120 == 4 {
+        // 协同开着每 5 秒看一次权限；关着时 30 秒一次（界面打开时会主动刷新）
+        if (self.collab && n % 20 == 4) || n % 120 == 4 {
             self.refresh_perms();
         }
-        if n % 8 == 0 {
+        // 屏幕变化：协同开着每 2 秒看一次，关着 8 秒一次（枚举显示器在 Mac 上不算便宜）
+        if (self.collab && n % 8 == 0) || n % 32 == 0 {
             self.refresh_displays();
+        }
+        if n % 8 == 0 {
             // 附近的电脑过期
             let before = self.found.len();
             self.found.retain(|id, f| f.seen.elapsed() < FOUND_TTL * 10 || self.trusted.contains_key(id));
             if self.found.iter().any(|(id, f)| !self.trusted.contains_key(id) && f.seen.elapsed() > FOUND_TTL) || before != self.found.len() {
                 self.notify(Notice::Found);
             }
-            // Mac：用户在系统设置里关掉了辅助功能。钩子还在但已经收不到事件，界面要提示，键鼠先收回本机
-            if self.collab && self.input_ok && self.permission && !self.cfg.platform.trusted(false) {
+            // Mac：用户在系统设置里关掉了辅助功能。钩子还在但已经收不到事件，界面要提示，键鼠先收回本机（每 4 秒查一次）
+            let check = n % 16 == 0;
+            if check && self.collab && self.input_ok && self.permission && !self.cfg.platform.trusted(false) {
                 self.permission = false;
                 self.release_local(None);
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: false });
-            } else if self.collab && self.input_ok && !self.permission && self.cfg.platform.trusted(false) {
+            } else if check && self.collab && self.input_ok && !self.permission && self.cfg.platform.trusted(false) {
                 self.permission = true;
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: true });
@@ -1096,7 +1100,8 @@ impl Engine {
                 }
             }
         }
-        if n % 4 == 0 {
+        // 状态快照（给命令行和界面读）：有变化时 notify 已经立刻更新，这里只是让延迟这类数字跟上
+        if n % 8 == 0 {
             self.publish();
         }
     }
