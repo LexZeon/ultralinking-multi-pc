@@ -982,6 +982,7 @@ impl Engine {
         self.refresh_watched();
         if self.view_ctl.as_deref() == Some(peer) {
             self.view_ctl = None;
+            self.hub.set_esc_watch(false);
             self.notify(Notice::ViewEnded { dev: peer.into(), reason: "offline".into() });
         }
         self.next_try.insert(peer.into(), (Instant::now(), Duration::from_millis(250)));
@@ -1502,6 +1503,7 @@ impl Engine {
             Msg::Reject => {
                 if self.view_ctl.as_deref() == Some(&peer) {
                     self.view_ctl = None;
+                    self.hub.set_esc_watch(false);
                     self.notify(Notice::ViewEnded { dev: peer.clone(), reason: "collabOff".into() });
                 }
                 if let Focus::Remote { peer: cur, exit } = &self.focus {
@@ -1673,11 +1675,13 @@ impl Engine {
                 }
                 // 接管：先收回别处的键鼠
                 if let Some(old) = self.view_ctl.take() {
+                    self.hub.set_esc_watch(false);
                     self.send(&old, Msg::Release);
                 }
                 self.release_local(None);
                 if self.send(&dev, Msg::Enter { display, x, y }) {
                     self.view_ctl = Some(dev);
+                    self.hub.set_esc_watch(true);
                 } else {
                     self.notify(Notice::ViewEnded { dev, reason: "offline".into() });
                 }
@@ -1703,6 +1707,7 @@ impl Engine {
     }
 
     fn end_view(&mut self, reason: &str) {
+        self.hub.set_esc_watch(false);
         if let Some(dev) = self.view_ctl.take() {
             self.send(&dev, Msg::Release);
             self.notify(Notice::ViewEnded { dev, reason: reason.into() });

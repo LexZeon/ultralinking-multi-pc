@@ -226,6 +226,8 @@ export function onEngine(n) {
         if (n.reason === "collabOff") {
           setMode("look");
           setViewerMsg(t("liveErrCollab", { name: deviceName(n.dev) }));
+        } else if (n.reason === "released") {
+          setMode("look"); // 急停：回到只看
         }
       }
       return;

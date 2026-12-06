@@ -113,6 +113,8 @@ pub struct Hub {
     /// 交出控制时所在屏的缩放，用来把原生位移换成逻辑点
     scale: Mutex<f64>,
     held: Mutex<Held>,
+    /// 在总览大图里「操作」别的电脑时（键鼠没交出去）也要认急停：Windows 会把 Ctrl+Alt+Esc 当 Alt+Esc 吞掉，面板收不到
+    esc_watch: AtomicBool,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
@@ -126,6 +128,7 @@ impl Hub {
             away: RwLock::new(HashSet::new()),
             scale: Mutex::new(1.0),
             held: Mutex::new(Held::default()),
+            esc_watch: AtomicBool::new(false),
             tx,
             platform,
         })
@@ -133,6 +136,10 @@ impl Hub {
 
     pub fn platform(&self) -> &Arc<dyn Platform> {
         &self.platform
+    }
+
+    pub fn set_esc_watch(&self, on: bool) {
+        self.esc_watch.store(on, Ordering::Release);
     }
 
     pub fn grabbed(&self) -> bool {
@@ -271,6 +278,15 @@ impl Hub {
             h.down.remove(&code);
         }
         if !self.grabbed() {
+            if down && code == keymap::ESC && self.esc_watch.load(Ordering::Acquire) {
+                let ctrl = h.down.contains(&keymap::L_CTRL) || h.down.contains(&keymap::R_CTRL);
+                let alt = h.down.contains(&keymap::L_ALT) || h.down.contains(&keymap::R_ALT);
+                if ctrl && alt {
+                    drop(h);
+                    let _ = self.tx.send(Captured::Escape);
+                    return true; // 吞掉，别让系统当 Alt+Esc 切走窗口
+                }
+            }
             return false;
         }
         if !down && h.pass_up.remove(&code) {
