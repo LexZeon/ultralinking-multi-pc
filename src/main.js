@@ -948,7 +948,9 @@ function renderSide() {
   // 没和本机连上的电脑：只是说明，不算错误
   const note = $("lonely-note");
   note.hidden = !lonely.length;
-  note.textContent = lonely.length ? t("isolatedNote", { name: lonely.map(nameOf).join(t("listSep")) }) : "";
+  // 选中的那台已经在「鼠标走向」里说过没挨着，这里不再重复它的名字
+  const others = adj.length ? lonely : lonely.filter((id) => id !== focus);
+  note.textContent = others.length ? t("isolatedNote", { name: others.map(nameOf).join(t("listSep")) }) : "";
   // 隔开放是允许的（不互联、只在总览里操控），所以不自动吸过去；给一个一键「靠过去」
   if (isolated(inUse(), localDev(), () => false).length) {
     const b = document.createElement("button");

@@ -245,7 +245,8 @@ body.live-on .live-sub-off, body:not(.live-on) .live-sub-on { display: none; }
 .group-btn[hidden] { display: none; }
 .hint { font-size: 11px; color: var(--label-3); margin: 8px 8px 0; line-height: 1.5; }
 .hint[hidden] { display: none; }
-.attach-btn { display: block; margin-top: 8px; }
+.hint .attach-btn { display: block; margin-top: 8px; background: var(--fill); color: var(--label); }
+.hint .attach-btn:first-child { margin-top: 0; }
 .edges li { padding: 0; }
 .edges li.muted { padding: 5px 8px; font-size: 12px; color: var(--label-3); line-height: 1.5; }
 .route { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 8px; border-radius: 7px; font-size: 12px; color: var(--label-2); cursor: pointer; }
@@ -451,7 +452,8 @@ body.view-arrange .monitor.tiny .grip { width: 14px; height: 14px; }
 }
 .monitor .live-msg[hidden], body:not(.live-on) .monitor .live-msg, body.view-arrange .monitor .live-msg { display: none; }
 .monitor.live-err .num, body.view-arrange .monitor.live .num { opacity: .9; }
-body.view-arrange .monitor .live, body.view-arrange .monitor .rcursor { display: none; }
+/* 排列页不显示画面，也不显示远端光标（总览切回来时画布还在） */
+body.view-arrange .monitor .live, body.view-arrange .monitor .rcursor, body.view-arrange .monitor.live .rcursor:not([hidden]) { display: none; }
 .monitor.tiny .live-msg { display: none; }
 
 .live-btn {
