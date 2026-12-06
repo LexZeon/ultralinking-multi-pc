@@ -488,3 +488,6 @@ body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px
 .shared-note { margin-top: 10px; }
 .shared-note .hint { margin-bottom: 6px; }
 .shared-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+
+/* 侧栏里离线电脑：上次在线时间代替点不了的「操控」 */
+.ctl.seen:disabled { background: transparent; border-color: transparent; color: var(--label-3); font-size: 11px; cursor: default; }

@@ -766,6 +766,11 @@ function deviceRow(d) {
   ctl.title = t(d.online ? "controlTip" : "controlOffline", { name: d.name });
   ctl.disabled = !d.online;
   ctl.hidden = d.local; // 本机不用「操控」
+  // 离线：不放一个点不了的灰按钮，直接写上次在线是什么时候
+  if (!d.online && !d.local) {
+    ctl.textContent = d.lastSeen ? ago(d.lastSeen) : t("offline");
+    ctl.classList.add("seen");
+  }
   ctl.addEventListener("click", (e) => {
     e.stopPropagation();
     controlFromMap(d.id);
