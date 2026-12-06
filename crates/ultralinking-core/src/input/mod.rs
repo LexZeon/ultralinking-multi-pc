@@ -63,6 +63,9 @@ pub trait Platform: Send + Sync + 'static {
     /// 重新装一遍钩子，排到钩子链最前面。Windows 会悄悄摘掉回调慢过的钩子，别的程序后装的钩子也排在前面；
     /// 进「操作」（要靠钩子认急停）时调一次
     fn refresh_hooks(&self) {}
+    /// 系统级热键 Ctrl+Alt+Esc（Windows RegisterHotKey）：不经过钩子链，别的程序的钩子吞不掉，
+    /// 也能挡住系统把它当 Alt+Esc 切窗口。在大图「操作」期间开着
+    fn set_esc_hotkey(&self, _on: bool) {}
     /// (x, y) 所在的屏上，最前面的窗口是不是全屏（游戏、全屏视频、演示）。全屏时不从屏边交出键鼠，
     /// 不然游戏里把光标推到屏边（比如拖视角）就会把键鼠交给别的电脑，游戏里什么都点不了
     fn fullscreen_at(&self, _x: i32, _y: i32) -> bool {
@@ -171,11 +174,24 @@ impl Hub {
     }
 
     pub fn set_esc_watch(&self, on: bool) {
-        if on && !self.esc_watch.load(Ordering::Acquire) {
+        let was = self.esc_watch.load(Ordering::Acquire);
+        if on && !was {
             self.platform.refresh_hooks();
+        }
+        if on != was {
+            self.platform.set_esc_hotkey(on);
         }
         self.esc_watch.store(on, Ordering::Release);
         ESC_WATCH.store(on, Ordering::Relaxed);
+    }
+
+    /// 系统热键触发的急停（Windows RegisterHotKey）
+    pub fn hotkey_escape(&self) {
+        if self.esc_watch.load(Ordering::Acquire) || self.grabbed() {
+            ESC_SEEN.fetch_add(1, Ordering::Relaxed);
+            ESC_MODS.store(0x13, Ordering::Relaxed); // 0x10 = 由系统热键触发
+            let _ = self.tx.send(Captured::Escape);
+        }
     }
 
     pub fn grabbed(&self) -> bool {

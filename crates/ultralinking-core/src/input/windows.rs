@@ -35,6 +35,8 @@ static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 const WM_HOOKS_OFF: u32 = WM_APP + 1;
 const WM_HOOKS_ON: u32 = WM_APP + 2;
 const WM_HOOKS_REFRESH: u32 = WM_APP + 3;
+const WM_ESC_HOTKEY: u32 = WM_APP + 4;
+const HOTKEY_ID: i32 = 0x554C;
 
 fn pack(x: i32, y: i32) -> i64 {
     ((x as i64) << 32) | (y as u32 as i64)
@@ -288,6 +290,18 @@ impl Platform for Win {
                                 k = std::ptr::null_mut();
                             }
                         }
+                        WM_ESC_HOTKEY => {
+                            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+                            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                            if msg.wParam != 0 {
+                                RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x1B);
+                            }
+                        }
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_HOTKEY if msg.wParam as i32 == HOTKEY_ID => {
+                            if let Some(hub) = HUB.get() {
+                                hub.hotkey_escape();
+                            }
+                        }
                         WM_HOOKS_REFRESH if !k.is_null() => {
                             UnhookWindowsHookEx(m);
                             UnhookWindowsHookEx(k);
@@ -317,6 +331,13 @@ impl Platform for Win {
         let tid = HOOK_TID.load(Ordering::Acquire);
         if tid != 0 {
             unsafe { PostThreadMessageW(tid, if on { WM_HOOKS_ON } else { WM_HOOKS_OFF }, 0, 0) };
+        }
+    }
+
+    fn set_esc_hotkey(&self, on: bool) {
+        let tid = HOOK_TID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe { PostThreadMessageW(tid, WM_ESC_HOTKEY, on as usize, 0) };
         }
     }
 
