@@ -23,7 +23,7 @@
 //!
 //!   ultralinking version                 版本和发布编号（比如 v0.1.0-build.68）
 //!   ultralinking mcp                     MCP 服务（stdio）：给 Claude、Cursor 等 AI 助手用，能力同上
-//!   ultralinking mcp install [auto|all|<助手>]   把上面这个服务写进 AI 助手的配置（mcp clients 看有哪些、接没接）
+//!   ultralinking mcp install [auto|all|<助手>]   把上面这个服务写进 AI 助手的配置（mcp clients 看有哪些、接没接；mcp prompt 打印给任何助手的提示词）
 
 use std::{fs, io::Read, path::PathBuf};
 

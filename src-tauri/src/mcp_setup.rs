@@ -234,7 +234,7 @@ fn apply(c: &Client, on: bool) -> Result<bool, String> {
 
 fn usage() -> i32 {
     eprintln!("usage: ultralinking mcp install|uninstall [auto|all|<client>…]   (clients: {})", clients().iter().map(|c| c.id).collect::<Vec<_>>().join(", "));
-    eprintln!("       ultralinking mcp clients");
+    eprintln!("       ultralinking mcp clients | mcp prompt [en|ja|zh-CN]");
     2
 }
 
@@ -279,8 +279,23 @@ pub fn connect(ids: &[&str], on: bool) -> Result<Value, String> {
     }))
 }
 
+/// 给任何 AI 助手的提示词（和面板里「复制提示词」一样）：路径、参数、一键接入命令、手动配置片段
+pub fn prompt(lang: &str) -> String {
+    let path = exe();
+    let snippet = serde_json::to_string_pretty(&json!({ "mcpServers": { NAME: { "command": path, "args": ["mcp"] } } })).unwrap();
+    crate::i18n::t(lang, "aiPrompt").replace("{path}", &path).replace("{json}", &snippet)
+}
+
 pub fn main(args: &[&str]) -> i32 {
     match args {
+        ["prompt"] => {
+            println!("{}", prompt(&crate::i18n::system_lang()));
+            0
+        }
+        ["prompt", lang] => {
+            println!("{}", prompt(&crate::i18n::normalize(lang)));
+            0
+        }
         ["clients"] => {
             println!("{}", serde_json::to_string_pretty(&list()).unwrap());
             0

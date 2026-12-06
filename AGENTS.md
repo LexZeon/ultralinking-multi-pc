@@ -36,7 +36,7 @@ When the install succeeds, ask the person one question: **"Do you want me to con
 
 On Windows the app is a windowed program, so in PowerShell pipe it to make the shell wait and show the JSON: `& "<binary>" mcp install <client> | Out-String`.
 
-`<binary>` is printed by the install script on its last line (`ULTRALINKING_BINARY=…`; see "Binary location" below). `<client>` is one of `claude-desktop`, `claude-code`, `cursor`, `windsurf`, `codex`, `gemini`, `vscode`. It adds only an `ultralinking` entry to that client's MCP config, keeps everything else, and backs the file up first. `"<binary>" mcp clients` shows which assistants are installed and already connected. Then tell the person to restart you or start a new chat so the tools load. If they say no, don't ask again; they can do it later from the panel (sidebar › Connect an AI assistant) or the tray menu.
+`<binary>` is printed by the install script on its last line (`ULTRALINKING_BINARY=…`; see "Binary location" below). `<client>` is one of `claude-desktop`, `claude-code`, `cursor`, `windsurf`, `codex`, `gemini`, `vscode`. It adds only an `ultralinking` entry to that client's MCP config, keeps everything else, and backs the file up first. `"<binary>" mcp clients` shows which assistants are installed and already connected; `"<binary>" mcp prompt` prints the same setup text the panel copies. Then tell the person to restart you or start a new chat so the tools load. If they say no, don't ask again; they can do it later from the panel (sidebar › Connect an AI assistant) or the tray menu.
 
 ## If the person sends you the app's path or the in-app prompt
 
