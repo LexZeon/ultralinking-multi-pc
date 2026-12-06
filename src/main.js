@@ -50,6 +50,7 @@ async function init() {
   rects = mergeLayout(stored, devices);
   saved = key();
   resetHistory();
+  upgradeLayout(stored);
   focus = devices.find((d) => d.local)?.id ?? devices[0]?.id;
   selected = new Set([focus]);
   setCollab(await api.getCollabMode(), false);
@@ -104,6 +105,7 @@ async function reloadIfClean() {
   away = nextAway;
   saved = key();
   resetHistory();
+  upgradeLayout(stored);
   render();
 }
 
@@ -132,11 +134,12 @@ const inUse = () => rects.filter((r) => !away.has(r.id));
 // 读已保存的布局。v3 存每块屏的位置和大小（实际物理大小，可被用户调过）。
 // v1/v2 是按像素记的电脑偏移，单位不同：按实际大小重新排一次。新出现的电脑放到最右边。
 function mergeLayout(stored, devs) {
-  if (!(stored?.version >= 3) || !(stored.devices?.length || stored.displays?.length)) return defaultRects(devs);
+  if (!(stored?.devices?.length || stored?.displays?.length)) return defaultRects(devs);
+  const v3 = stored.version >= 3;
   const pos = {};
-  for (const p of stored.displays ?? []) if (p.w > 0 && p.h > 0) pos[p.id] = p;
-  const origins = {};
-  for (const p of stored.devices ?? []) if (Number.isFinite(p.x)) origins[p.id] = { x: p.x, y: p.y };
+  if (v3) for (const p of stored.displays ?? []) if (p.w > 0 && p.h > 0) pos[p.id] = p;
+  const origins = v3 ? {} : v2Origins(stored, devs);
+  if (v3) for (const p of stored.devices ?? []) if (Number.isFinite(p.x)) origins[p.id] = { x: p.x, y: p.y };
   const known = devs.filter((d) => origins[d.id] || d.displays.some((s) => pos[`${d.id}/${s.id}`]));
   let right = Math.max(0, ...displayRects(known, pos, origins).map((r) => r.x + r.w));
   for (const d of devs) {
@@ -147,6 +150,37 @@ function mergeLayout(stored, devs) {
     right += Math.max(...rs.map((r) => r.x + r.w)) - minX;
   }
   return normalize(displayRects(devs, pos, origins), localDev());
+}
+
+// 旧版（v2）排列：x/y 是系统像素，和现在按物理尺寸画的单位不同，不能直接拿来用。
+// 核心库照 v2 的左右顺序过鼠标，所以这里按同样的左右顺序（看每台电脑的中线）一台挨一台排开、顶边对齐，
+// 面板画出来的和实际过鼠标的就是同一套；随后马上存成 v3（见 upgradeLayout）。
+function v2Origins(stored, devs) {
+  const byId = Object.fromEntries(devs.map((d) => [d.id, d]));
+  const cx = [];
+  for (const p of stored.devices ?? []) {
+    const d = byId[p.id];
+    if (!d?.displays.length || !Number.isFinite(p.x)) continue;
+    const l = Math.min(...d.displays.map((s) => s.x));
+    const r = Math.max(...d.displays.map((s) => s.x + s.width));
+    cx.push({ d, c: p.x + (l + r) / 2 });
+  }
+  cx.sort((a, b) => a.c - b.c);
+  const origins = {};
+  let right = 0;
+  for (const { d } of cx) {
+    const rs = deviceRects(d.displays);
+    const minX = Math.min(...rs.map((r) => r.x));
+    const minY = Math.min(...rs.map((r) => r.y));
+    origins[d.id] = { x: right - minX, y: -minY };
+    right += Math.max(...rs.map((r) => r.x + r.w)) - minX;
+  }
+  return origins;
+}
+
+// 读到的是旧格式：把面板画出来的这一份存回去，核心库和面板从此用同一份
+function upgradeLayout(stored) {
+  if (stored && (stored.devices?.length || stored.displays?.length) && !(stored.version >= 3)) api.saveLayout(layoutJson());
 }
 
 // —— 两个页面 ——
@@ -336,13 +370,16 @@ function build() {
     const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
       `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) ? " · " + t("awayTag") : ""}`;
+    el.querySelector(".meta").title = el.querySelector(".meta").textContent; // 屏小被截断时，悬停看全
     // 左上角：「这块屏现在给别的电脑用」开关（显示器切到了另一台电脑的输入）
     const ab = document.createElement("button");
     ab.className = "away-btn";
     ab.title = t(away.has(r.id) ? "awayOffTip" : "awayOnTip", { screen: s.name, name: d.name });
     ab.setAttribute("aria-label", ab.title);
     ab.setAttribute("aria-pressed", String(away.has(r.id)));
-    ab.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="10" rx="2"/><path d="M7.5 17h5M10 14v3"/>${away.has(r.id) ? "" : `<path d="M3 3l14 14"/>`}</svg>`;
+    ab.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="10" rx="2"/><path d="M7.5 17h5M10 14v3"/>${away.has(r.id) ? "" : `<path d="M3 3l14 14"/>`}</svg><span class="away-txt"></span>`;
+    // 光一个图标看不懂：悬停时展开文字说明
+    ab.querySelector(".away-txt").textContent = t(away.has(r.id) ? "awayBack" : "awayTag");
     ab.addEventListener("pointerdown", (e) => e.stopPropagation());
     ab.addEventListener("click", () => toggleAway(r.id));
     el.append(ab);
@@ -1067,7 +1104,8 @@ function layoutJson() {
     devices: devices.map((d) => ({ id: d.id, x: first(d.id)?.x ?? 0, y: first(d.id)?.y ?? 0, pose: null })),
     displays: rects.map((r) => ({ id: r.id, x: r.x, y: r.y, w: r.w, h: r.h })),
     groups,
-    links: { disabled: [...disabled].sort() },
+    // 只留两头都是已配对电脑的断开记录（测试或忘掉的电脑留下的不要再存）
+    links: { disabled: [...disabled].filter((k) => k.split("|").every((id) => devices.some((d) => d.id === id.split("/")[0]))).sort() },
     away: [...away].sort(),
   };
 }
@@ -1490,6 +1528,7 @@ async function refreshDevices() {
       rects = mergeLayout(stored, devices);
       saved = key();
       resetHistory();
+      upgradeLayout(stored);
     } else {
       rects = mergeLayout({ version: 3, displays: Object.entries(keep).map(([id, p]) => ({ id, ...p })) }, devices);
     }

@@ -175,5 +175,6 @@
   "trayAutostart": "ログイン時に開く",
   "autoTitle": "ログイン時に開く",
   "autoWhy": "再起動後も自動でほかのコンピュータに再接続します",
-  "localTag": "この PC"
+  "localTag": "この PC",
+  "awayBack": "この PC に戻す"
 }

@@ -175,5 +175,6 @@
   "trayAutostart": "开机时自动运行",
   "autoTitle": "开机时自动运行",
   "autoWhy": "电脑重启后自己连回其他电脑，不用再手动打开",
-  "localTag": "本机"
+  "localTag": "本机",
+  "awayBack": "恢复给本机用"
 }

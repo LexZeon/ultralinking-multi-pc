@@ -175,5 +175,6 @@
   "trayAutostart": "Open at Login",
   "autoTitle": "Open at login",
   "autoWhy": "After a restart this computer reconnects on its own, no need to open the app",
-  "localTag": "This computer"
+  "localTag": "This computer",
+  "awayBack": "Use here again"
 }

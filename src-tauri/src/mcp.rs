@@ -103,7 +103,7 @@ fn handle(msg: &Value) -> Option<Value> {
             json!({
                 "protocolVersion": if asked < "2024-11-05" { PROTOCOL } else { asked },
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "ultralinking", "title": "UltraLinking Multi PC", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "ultralinking", "title": "UltraLinking Multi PC", "version": crate::cli::build_tag() },
                 "instructions": "Controls UltraLinking Multi PC on this computer: list and pair computers, arrange their screens, turn shared keyboard and mouse on or off. Pairing codes appear only on the other computer's screen: ask the person to read them, never guess. Only pair or control computers the person asked for.",
             })
         }

@@ -21,11 +21,17 @@
 //!   ultralinking test push <side>        测试：假装光标从本机某条边推出去
 //!   ultralinking test move <dx> <dy>     测试：键鼠在别的电脑上时假装鼠标移动
 //!
+//!   ultralinking version                 版本和发布编号（比如 v0.1.0-build.68）
 //!   ultralinking mcp                     MCP 服务（stdio）：给 Claude、Cursor 等 AI 助手用，能力同上
 
 use std::{fs, io::Read, path::PathBuf};
 
 const IDENTIFIER: &str = "dev.ultralinking.multipc";
+
+/// 发布流程编的版本（v0.1.0-build.68）；自己编译的是 dev
+pub fn build_tag() -> &'static str {
+    option_env!("REL_TAG").unwrap_or("dev")
+}
 
 pub(crate) fn config_dir() -> Option<PathBuf> {
     layout_path().and_then(|p| p.parent().map(PathBuf::from))
@@ -45,7 +51,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | mcp");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp");
     2
 }
 
@@ -201,6 +207,10 @@ pub fn main(args: &[String]) -> i32 {
         // 由 setup 以管理员身份调用
         ["firewall", "apply"] => {
             if crate::firewall::apply() { 0 } else { 1 }
+        }
+        ["version"] | ["--version"] | ["-V"] => {
+            println!("{}", serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "build": build_tag() }));
+            0
         }
         ["mcp"] => crate::mcp::serve(),
         ["status"] => live("status", serde_json::json!({})),
