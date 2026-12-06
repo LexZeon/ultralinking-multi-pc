@@ -89,6 +89,16 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
 
     // 私有接口：允许后台应用隐藏光标（Barrier、Deskflow 等同类工具都这么做）
+    fn CGWindowListCopyWindowInfo(opts: u32, rel: u32) -> *const c_void;
+    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
+    fn CFArrayGetCount(a: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(a: *const c_void, i: isize) -> *const c_void;
+    fn CFDictionaryGetValue(d: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(n: *const c_void, ty: isize, out: *mut c_void) -> bool;
+    static kCGWindowLayer: CFStringRef;
+    static kCGWindowBounds: CFStringRef;
+    static kCGWindowAlpha: CFStringRef;
+
     fn _CGSDefaultConnection() -> i32;
     fn CGSSetConnectionProperty(cid: i32, target: i32, key: CFStringRef, value: *const c_void) -> i32;
 }
@@ -447,6 +457,10 @@ impl Platform for Mac {
         hide();
     }
 
+    fn fullscreen_at(&self, x: i32, y: i32) -> bool {
+        fullscreen_at(x as f64, y as f64)
+    }
+
     fn warp(&self, x: i32, y: i32) {
         unsafe {
             CGWarpMouseCursorPosition(CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 });
@@ -592,5 +606,61 @@ impl Platform for Mac {
             CGEventSetFlags(e, flags);
             self.post(e);
         }
+    }
+}
+
+/// 光标所在屏上最前面的普通窗口（第 0 层）盖满整块屏 = 全屏（包括菜单栏那一条；最大化的窗口盖不到菜单栏）
+fn fullscreen_at(x: f64, y: f64) -> bool {
+    const ON_SCREEN_ONLY: u32 = 1;
+    const EXCLUDE_DESKTOP: u32 = 16;
+    const CF_NUMBER_SINT32: isize = 3;
+    const CF_NUMBER_FLOAT64: isize = 6;
+    unsafe {
+        let mut ids = [0u32; 16];
+        let mut n = 0u32;
+        CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n);
+        let Some(screen) = ids[..n as usize].iter().map(|&d| CGDisplayBounds(d)).find(|b| {
+            x >= b.origin.x && x < b.origin.x + b.size.width && y >= b.origin.y && y < b.origin.y + b.size.height
+        }) else {
+            return false;
+        };
+        let list = CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0);
+        if list.is_null() {
+            return false;
+        }
+        let mut full = false;
+        for i in 0..CFArrayGetCount(list) {
+            let w = CFArrayGetValueAtIndex(list, i);
+            let layer = CFDictionaryGetValue(w, kCGWindowLayer as *const c_void);
+            let mut l: i32 = -1;
+            if layer.is_null() || !CFNumberGetValue(layer, CF_NUMBER_SINT32, &mut l as *mut i32 as *mut c_void) || l != 0 {
+                continue;
+            }
+            let alpha = CFDictionaryGetValue(w, kCGWindowAlpha as *const c_void);
+            let mut a: f64 = 1.0;
+            if !alpha.is_null() && CFNumberGetValue(alpha, CF_NUMBER_FLOAT64, &mut a as *mut f64 as *mut c_void) && a <= 0.0 {
+                continue;
+            }
+            let b = CFDictionaryGetValue(w, kCGWindowBounds as *const c_void);
+            let mut r = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } };
+            if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut r) {
+                continue;
+            }
+            // 只看和这块屏有交集的窗口：最前面那个盖满整块屏才算全屏
+            let overlaps = r.origin.x < screen.origin.x + screen.size.width
+                && r.origin.x + r.size.width > screen.origin.x
+                && r.origin.y < screen.origin.y + screen.size.height
+                && r.origin.y + r.size.height > screen.origin.y;
+            if !overlaps {
+                continue;
+            }
+            full = r.origin.x <= screen.origin.x
+                && r.origin.y <= screen.origin.y
+                && r.origin.x + r.size.width >= screen.origin.x + screen.size.width
+                && r.origin.y + r.size.height >= screen.origin.y + screen.size.height;
+            break;
+        }
+        CFRelease(list);
+        full
     }
 }

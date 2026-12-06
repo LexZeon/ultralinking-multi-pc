@@ -109,6 +109,8 @@ pub enum ViewInput {
     Key { hid: u16, down: bool },
     /// 结束操作：松开所有键，对方收回自己的光标
     End,
+    /// 大图切到「操作」/离开「操作」：切到时就开始认 Ctrl+Alt+Esc，不等第一次移动鼠标
+    Arm { on: bool },
 }
 
 /// 交给界面的一帧
@@ -433,6 +435,8 @@ struct Engine {
     watching: HashMap<(String, String), Want>,
     /// 正在总览画面上直接操作的电脑
     view_ctl: Option<String>,
+    /// 大图在「操作」模式的那台电脑（可能还没开始操作）
+    view_armed: Option<String>,
     watched_names: Vec<String>,
     /// 每次运行只替用户弹一次屏幕录制授权框
     screen_asked: bool,
@@ -560,6 +564,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         streams: HashMap::new(),
         watching: HashMap::new(),
         view_ctl: None,
+        view_armed: None,
         watched_names: Vec::new(),
         screen_asked: false,
         my_perms: Vec::new(),
@@ -1686,6 +1691,17 @@ impl Engine {
                     self.notify(Notice::ViewEnded { dev, reason: "offline".into() });
                 }
             }
+            ViewInput::Arm { on } => {
+                if on {
+                    self.view_armed = Some(dev);
+                    self.hub.set_esc_watch(true);
+                } else if self.view_armed.as_deref() == Some(&dev) {
+                    self.view_armed = None;
+                    if self.view_ctl.is_none() {
+                        self.hub.set_esc_watch(false);
+                    }
+                }
+            }
             ViewInput::End => {
                 if self.view_ctl.as_deref() == Some(&dev) {
                     self.end_view("ended");
@@ -1708,8 +1724,12 @@ impl Engine {
 
     fn end_view(&mut self, reason: &str) {
         self.hub.set_esc_watch(false);
+        let armed = self.view_armed.take();
         if let Some(dev) = self.view_ctl.take() {
             self.send(&dev, Msg::Release);
+            self.notify(Notice::ViewEnded { dev, reason: reason.into() });
+        } else if let Some(dev) = armed {
+            // 还没开始操作：界面也要切回「查看」
             self.notify(Notice::ViewEnded { dev, reason: reason.into() });
         }
     }

@@ -337,6 +337,7 @@ export async function open(r) {
 export function close() {
   if (!viewer.open) return;
   endOperate();
+  if (viewer.dev && viewer.mode === "operate") api.viewInput(viewer.dev, { type: "arm", on: false });
   viewer.open = false;
   $("viewer").hidden = true;
   document.body.classList.remove("viewing");
@@ -348,6 +349,8 @@ export function close() {
 function setMode(m) {
   if (m === "operate" && deviceOf(viewer.dev)?.local) m = "look";
   if (m !== "operate") endOperate();
+  // 「操作」期间核心就认急停 Ctrl+Alt+Esc（Windows 会把它当 Alt+Esc 吞掉，面板收不到）
+  if (viewer.dev && (m === "operate" || viewer.mode === "operate")) api.viewInput(viewer.dev, { type: "arm", on: m === "operate" });
   viewer.mode = m;
   for (const b of document.querySelectorAll("#viewer .seg button")) b.setAttribute("aria-checked", String(b.dataset.m === m));
   $("viewer").classList.toggle("operate", m === "operate");

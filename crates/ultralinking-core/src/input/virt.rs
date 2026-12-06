@@ -28,6 +28,8 @@ pub struct Virtual {
     detached: Mutex<Vec<Display>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
     pub inputs: Mutex<std::collections::HashMap<String, u16>>,
+    /// 模拟前台有全屏程序（游戏）
+    pub fullscreen: std::sync::atomic::AtomicBool,
     os: &'static str,
 }
 
@@ -56,6 +58,7 @@ impl Virtual {
             grabbed: Mutex::new(false),
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
+            fullscreen: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -92,6 +95,9 @@ impl Virtual {
 impl Platform for Virtual {
     fn os(&self) -> &'static str {
         self.os
+    }
+    fn fullscreen_at(&self, _x: i32, _y: i32) -> bool {
+        self.fullscreen.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn displays(&self) -> Vec<Display> {
         self.displays.lock().unwrap().clone()

@@ -60,6 +60,11 @@ pub trait Platform: Send + Sync + 'static {
     fn show_cursor(&self) {}
     /// 协同模式关着时停用钩子（不再经过本程序，零开销），打开时恢复。start 之后才有意义
     fn set_active(&self, _on: bool) {}
+    /// (x, y) 所在的屏上，最前面的窗口是不是全屏（游戏、全屏视频、演示）。全屏时不从屏边交出键鼠，
+    /// 不然游戏里把光标推到屏边（比如拖视角）就会把键鼠交给别的电脑，游戏里什么都点不了
+    fn fullscreen_at(&self, _x: i32, _y: i32) -> bool {
+        false
+    }
     /// 把本机光标移到 (x, y)（不交出控制）。用来把光标挡在「给别的电脑用」的屏外
     fn warp(&self, _x: i32, _y: i32) {}
     /// 能不能把屏从桌面上暂时摘掉（Windows 可以；Mac 没有公开的接口，只挡光标）
@@ -115,6 +120,8 @@ pub struct Hub {
     held: Mutex<Held>,
     /// 在总览大图里「操作」别的电脑时（键鼠没交出去）也要认急停：Windows 会把 Ctrl+Alt+Esc 当 Alt+Esc 吞掉，面板收不到
     esc_watch: AtomicBool,
+    /// 上次查全屏的时间和结果：光标顶在边上时每次移动都会问，查一次管 0.5 秒
+    fs_cache: Mutex<Option<(std::time::Instant, bool)>>,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
@@ -129,6 +136,7 @@ impl Hub {
             scale: Mutex::new(1.0),
             held: Mutex::new(Held::default()),
             esc_watch: AtomicBool::new(false),
+            fs_cache: Mutex::new(None),
             tx,
             platform,
         })
@@ -220,6 +228,19 @@ impl Hub {
         }
     }
 
+    fn fullscreen(&self, x: i32, y: i32) -> bool {
+        let now = std::time::Instant::now();
+        let mut c = self.fs_cache.lock().unwrap();
+        if let Some((t, v)) = *c {
+            if now.duration_since(t) < std::time::Duration::from_millis(500) {
+                return v;
+            }
+        }
+        let v = self.platform.fullscreen_at(x, y);
+        *c = Some((now, v));
+        v
+    }
+
     /// 返回 true 表示吞掉这个事件（本机不处理）
     pub fn on_motion(&self, x: i32, y: i32, dx: f64, dy: f64) -> bool {
         if self.grabbed() {
@@ -242,7 +263,8 @@ impl Hub {
             };
             push && along >= z.from && along < z.to
         });
-        let Some(z) = hit.cloned() else {
+        let hit = hit.cloned().filter(|_| !self.fullscreen(x, y));
+        let Some(z) = hit else {
             drop(zones);
             if let Some((cx, cy)) = confined {
                 self.platform.warp(cx, cy);
@@ -494,6 +516,40 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    #[test]
+    fn fullscreen_app_keeps_keys_local() {
+        // 游戏里把光标推到屏边拖视角，不能把键鼠交给隔壁电脑
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "pc2".into() }]);
+        v.fullscreen.store(true, Ordering::Relaxed);
+        assert!(!hub.on_motion(1919, 500, 8.0, 0.0));
+        assert!(!hub.grabbed());
+        assert!(rx.try_recv().is_err());
+        // 退出全屏后（缓存 0.5 秒过期）照常交出去
+        v.fullscreen.store(false, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        assert!(hub.on_motion(1919, 500, 8.0, 0.0));
+        assert!(hub.grabbed());
+    }
+
+    #[test]
+    fn emergency_stop_while_operating_from_the_big_view() {
+        // 没交出键鼠（在大图上操作）时，Ctrl+Alt+Esc 只在「操作」期间被拦下
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.on_key(keymap::L_CTRL, true);
+        hub.on_key(keymap::L_ALT, true);
+        assert!(!hub.on_key(keymap::ESC, true));
+        hub.on_key(keymap::ESC, false);
+        assert!(rx.try_recv().is_err());
+        hub.set_esc_watch(true);
+        assert!(hub.on_key(keymap::ESC, true));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Escape);
     }
 
     #[test]

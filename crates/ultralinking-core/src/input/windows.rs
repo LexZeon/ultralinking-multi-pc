@@ -310,6 +310,10 @@ impl Platform for Win {
         unsafe { SetCursorPos(x, y) };
     }
 
+    fn fullscreen_at(&self, x: i32, y: i32) -> bool {
+        fullscreen_at(x, y)
+    }
+
     fn can_detach(&self) -> bool {
         true
     }
@@ -385,5 +389,39 @@ impl Platform for Win {
             KEYBDINPUT { wVk: 0, wScan: sc & 0xFF, dwFlags: KEYEVENTF_SCANCODE | ext | up, time: 0, dwExtraInfo: MAGIC }
         };
         self.send(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }]);
+    }
+}
+
+/// 前台窗口没有标题栏、并且盖满光标所在的那块屏 = 全屏（游戏、全屏视频、演示）。
+/// 桌面本身也盖满整块屏，要排除；最大化的窗口有标题栏，不算
+fn fullscreen_at(x: i32, y: i32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect, GWL_STYLE, WS_CAPTION};
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_null() || w == GetShellWindow() {
+            return false;
+        }
+        let mut cls = [0u16; 32];
+        let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        let cls = String::from_utf16_lossy(&cls[..n]);
+        if cls == "WorkerW" || cls == "Progman" {
+            return false;
+        }
+        if GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+            return false;
+        }
+        let mon = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
+        if mon.is_null() || mon != MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut r: RECT = std::mem::zeroed();
+        if GetMonitorInfoW(mon, &mut mi) == 0 || GetWindowRect(w, &mut r) == 0 {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
 }
