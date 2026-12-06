@@ -34,7 +34,7 @@ async function init() {
   await setupLang();
   devices = await api.listDevices();
   const stored = await api.loadLayout();
-  groups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+  groups = loadGroups(stored);
   disabled = new Set(stored?.links?.disabled ?? []);
   away = new Set(stored?.away ?? []);
   rects = mergeLayout(stored, devices);
@@ -81,7 +81,7 @@ async function reloadIfClean() {
   if (key() !== saved || stage.querySelector(".dragging")) return;
   const stored = await api.loadLayout();
   const next = mergeLayout(stored, devices);
-  const nextGroups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+  const nextGroups = loadGroups(stored);
   const nextDisabled = new Set(stored?.links?.disabled ?? []);
   const nextAway = new Set(stored?.away ?? []);
   const nextKey = JSON.stringify([positionsOf(next), nextGroups, [...nextDisabled].sort(), [...nextAway].sort()]);
@@ -102,6 +102,12 @@ function maybeTrayHint() {
     localStorage.setItem("ul.trayHint", "1");
   } catch {}
   setTimeout(() => showToast(t("trayHintWin"), 6000), 800);
+}
+
+// 分组只留认识的电脑（旧版本或预览数据可能留下不存在的成员）
+function loadGroups(stored) {
+  const known = new Set(devices.map((d) => d.id));
+  return (stored?.groups ?? []).map((g) => ({ ...g, members: (g.members ?? []).filter((m) => known.has(m)) })).filter((g) => g.members.length > 1);
 }
 
 const devIndex = (id) => devices.findIndex((d) => d.id === id);
@@ -1270,7 +1276,7 @@ async function refreshDevices() {
     devices = next;
     const stored = await api.loadLayout();
     if (clean) {
-      groups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+      groups = loadGroups(stored);
       disabled = new Set(stored?.links?.disabled ?? []);
       away = new Set(stored?.away ?? []);
       rects = mergeLayout(stored, devices);
