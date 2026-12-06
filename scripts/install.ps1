@@ -106,14 +106,22 @@ function Try-Release {
       $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
     } catch {}
     if (-not $asset) {
-      # 私有仓库，或者只有内测（草稿 / 预发布）版本：带上凭据再找最新的一个
+      # 只有内测（预发布）版本，或私有仓库：在列表里找最新的一个。公开仓库不需要凭据；有凭据就带上（私有仓库和草稿要）
       $tok = Get-GitHubToken
-      if ($tok) {
-        $h['Authorization'] = "Bearer $tok"
+      if ($tok) { $h['Authorization'] = "Bearer $tok" }
+      $all = @()
+      try {
+        # 带凭据时列表里还有很多草稿：翻页找，最多 300 个
+        foreach ($page in 1..3) {
+          # PowerShell 5.1 会把整个数组当成一个对象送进管道，先展开
+          $part = @(Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=100&page=$page" -Headers $h | ForEach-Object { $_ })
+          $all += $part
+          if ($part.Count -lt 100) { break }
+        }
+      } catch {}
+      if ($all.Count) {
         # 草稿在列表里不按时间排，自己按创建时间排，取最新的
-        # PowerShell 5.1 会把整个数组当成一个对象送进管道，先展开
-        $rels = @(Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $h) |
-                ForEach-Object { $_ } | Sort-Object { [datetime]$_.created_at } -Descending
+        $rels = $all | Sort-Object { [datetime]$_.created_at } -Descending
         # 测试时可以指定某一版：ULTRALINKING_RELEASE=build.16（名字或标签里含这段即可）
         if ($want) { $rels = @($rels | Where-Object { $_.name -like "*$want*" -or $_.tag_name -like "*$want*" }) }
         foreach ($r in $rels) {
