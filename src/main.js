@@ -1301,8 +1301,12 @@ async function refreshDevices() {
     if (!selected.size) selected = new Set([focus]);
     if (autoFit) fitView();
   } else {
-    // 只是在线状态 / 延迟变了
+    // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
+    // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.local, d.os]));
+    const same = look(next) === look(devices);
     devices = next;
+    if (same) return renderSide();
   }
   render();
 }
