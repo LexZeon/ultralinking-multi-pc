@@ -1711,8 +1711,13 @@ impl Engine {
 
     fn enter_remote(&mut self, peer: String, display: String, x: i32, y: i32, exit: (i32, i32)) {
         if !self.send(&peer, Msg::Enter { display, x, y }) {
+            // 交接到第三台失败：之前若在别的电脑上，界面和屏顶提示也要跟着回来
+            let was_remote = matches!(self.focus, Focus::Remote { .. });
             self.focus = Focus::Local;
             self.hub.release(Some(exit));
+            if was_remote {
+                self.notify(Notice::Focus { dev: None, name: None });
+            }
             return;
         }
         self.focus = Focus::Remote { peer: peer.clone(), exit };
