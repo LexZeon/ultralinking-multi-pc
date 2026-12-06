@@ -1088,7 +1088,7 @@ impl Engine {
     fn tick(&mut self, n: u64) {
         let now = Instant::now();
         // 断线检测和测延迟
-        if n % 4 == 0 {
+        if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
             let dead: Vec<u64> = self.conns.iter().filter(|(_, c)| now - c.last_rx > DEAD_AFTER).map(|(&id, _)| id).collect();
             for id in dead {
