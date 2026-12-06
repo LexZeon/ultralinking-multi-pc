@@ -1,0 +1,120 @@
+//! 两台电脑之间的消息。全部走同一条加密连接，按顺序到达。
+
+use crate::geometry::Display;
+use crate::screen::Want;
+use serde::{Deserialize, Serialize};
+
+/// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
+pub const VERSION: u16 = 4;
+pub const VERSION_WATCH: u16 = 2;
+/// 从这一版起互相同步权限状态、可以请对方弹授权框
+pub const VERSION_PERMS: u16 = 3;
+/// 从这一版起协同开关在所有电脑间同步
+pub const VERSION_COLLAB: u16 = 4;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum Msg {
+    /// 连接建立后双方各发一次
+    Hello { id: String, name: String, os: String, displays: Vec<Display>, version: u16, pair: bool },
+
+    // —— 配对（只在 pair=true 的连接上） ——
+    /// 对方屏幕上已显示配对码，等这边输入
+    PairShowing,
+    PairSpake(Vec<u8>),
+    PairConfirm(Vec<u8>),
+    PairResult { ok: bool },
+
+    // —— 状态同步 ——
+    /// 排列（面板保存的 JSON 原文）。rev 大的为准。
+    Layout { rev: u64, json: String },
+    /// 本机显示器变了（插拔、改分辨率、改缩放）
+    Displays(Vec<Display>),
+    Ping { t: u64 },
+    Pong { t: u64 },
+
+    // —— 键鼠：控制方 → 被控方 ——
+    /// 光标进入对方的某块屏（对方系统坐标）
+    Enter { display: String, x: i32, y: i32 },
+    /// 相对位移，单位是逻辑点
+    Motion { dx: f32, dy: f32 },
+    /// 0 左 1 右 2 中 3 后退 4 前进
+    Button { b: u8, down: bool },
+    /// 1/120 格为单位，和 Windows 一致；正数 = 向上 / 向右
+    Wheel { dx: i32, dy: i32 },
+    /// USB HID 键码
+    Key { hid: u16, down: bool },
+    /// 控制结束：松开所有按着的键
+    Release,
+
+    // —— 被控方 → 控制方 ——
+    /// 光标从被控方的屏边推出去了，应该落到 dev（可能就是控制方自己）
+    Leave { dev: String, display: String, x: i32, y: i32 },
+    /// 被控方没开协同模式，不接受
+    Reject,
+
+    /// 剪贴板文字，双向
+    Clipboard { text: String },
+
+    // —— 看屏（总览里的实时画面）。新消息只加在末尾，老版本收到不认识的会断开重连，不会错乱 ——
+    /// 观看方 → 被看方：请开始（或更新）发这块屏的画面
+    Watch { display: String, want: Want },
+    Unwatch { display: String },
+    /// 被看方 → 观看方：一帧 JPEG
+    Frame { display: String, seq: u32, w: u32, h: u32, region: Option<[f32; 4]>, cursor: Option<[f32; 2]>, jpeg: Vec<u8> },
+    /// 观看方收下了一帧（流控：被看方据此决定什么时候发下一帧）
+    FrameAck { display: String },
+    /// 被看方拒绝：collabOff（没开协同模式）/ permission（Mac 没给屏幕录制权限）/ noDisplay
+    WatchDenied { display: String, reason: String },
+    /// 在总览画面上直接操作：光标移到绝对位置（被控方系统坐标）。先用 Enter 接管，之后用它
+    Point { x: i32, y: i32 },
+
+    // —— 权限（双向）——
+    /// 本机的权限状态（变了就发）
+    Perms(Vec<crate::perms::PermState>),
+    /// 请对方在它那台电脑上弹出这一项的系统授权框 / 打开设置页（允许仍由那台前的人点）
+    PermRequest { kind: String },
+
+    // —— 协同开关（所有配对的电脑一起开关）——
+    /// rev：改动时间（毫秒），大的为准；连上时也互发一次，离线时错过的改动会补上
+    Collab { on: bool, rev: u64 },
+    /// 共用的偏好（界面语言、被看时的边框……），JSON 对象原文。rev 大的为准
+    Prefs { rev: u64, json: String },
+    /// 本机认识的其他电脑，和「忘掉」的记录（id，时间毫秒）。
+    /// 你的几台电脑只要有一台和新电脑配对过，其他几台就互相认识，不用两两配对
+    Peers { peers: Vec<PeerIntro>, forgotten: Vec<(String, u64)> },
+}
+
+/// 介绍一台电脑：公钥决定 id（id = 公钥哈希），换不了钥匙就冒充不了
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PeerIntro {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub public: String,
+    pub addrs: Vec<String>,
+    /// 配对的时间：比「忘掉」更晚就是重新配对过，照收
+    pub paired_at: u64,
+}
+
+impl Msg {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("消息编码失败")
+    }
+    pub fn decode(b: &[u8]) -> Result<Msg, String> {
+        postcard::from_bytes(b).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_input_messages() {
+        // 键鼠消息要小：每次移动只有几个字节
+        assert!(Msg::Motion { dx: 1.5, dy: -2.0 }.encode().len() <= 9);
+        assert!(Msg::Key { hid: 0xE3, down: true }.encode().len() <= 4);
+        let m = Msg::Leave { dev: "abc".into(), display: "1".into(), x: -5, y: 7 };
+        assert_eq!(Msg::decode(&m.encode()).unwrap(), m);
+    }
+}

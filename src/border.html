@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8" />
+<title>UltraLinking</title>
+<style>
+  /* 被看 / 被操控时的提示：四周一圈柔和的亮边，顶上一枚说明。整窗不接收鼠标。 */
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; cursor: default; }
+  body:not(.ready) { visibility: hidden; }
+  .ring {
+    position: fixed; inset: 0; border-radius: 0;
+    box-shadow: inset 0 0 0 3px rgb(10 132 255 / .95), inset 0 0 28px 4px rgb(10 132 255 / .38);
+    animation: breathe 2.4s ease-in-out infinite;
+  }
+  .pill {
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 10px; align-items: center; white-space: nowrap;
+    padding: 6px 14px 6px 10px; border-radius: 999px;
+    font: 500 12.5px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    color: #fff; background: rgb(10 132 255 / .92);
+    box-shadow: 0 6px 24px rgb(0 0 0 / .22);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: blink 1.2s ease-in-out infinite; }
+  .hint { opacity: .78; font-weight: 400; }
+  @keyframes breathe { 50% { opacity: .62; } }
+  @keyframes blink { 50% { opacity: .35; } }
+  /* 键鼠在别的电脑上：不亮整圈，只在顶上放一枚灰色说明，光标藏起来时人也知道去哪了、怎么回来 */
+  body.away .ring { display: none; }
+  body.away .pill { background: rgb(28 28 30 / .86); }
+  @media (prefers-reduced-motion: reduce) { .ring, .dot { animation: none; } }
+</style>
+</head>
+<body>
+  <div class="ring"></div>
+  <div class="pill"><span class="dot"></span><span id="text"></span><span class="hint" id="hint"></span></div>
+  <script>
+    window.setBorder = (text, hint, away) => {
+      document.body.classList.toggle("away", !!away);
+      document.body.classList.add("ready");
+      document.getElementById("text").textContent = text;
+      document.getElementById("hint").textContent = hint;
+    };
+    try {
+      const [text, hint, away] = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+      setBorder(text, hint, away);
+    } catch {}
+  </script>
+</body>
+</html>

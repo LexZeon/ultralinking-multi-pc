@@ -4,10 +4,12 @@
   "license": "Apache-2.0",
   "version": "0.1.0",
   "scripts": {
+    "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build",
     "locales": "node scripts/gen-locales.mjs",
-    "preview": "node scripts/gen-locales.mjs && npx serve src"
+    "preview": "node scripts/gen-locales.mjs && npx serve src",
+    "tauri": "tauri"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

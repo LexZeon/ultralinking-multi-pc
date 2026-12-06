@@ -1,0 +1,182 @@
+//! 虚拟平台：没有真实键鼠，只把注入的事件记下来。用于自动化测试、性能测试和暂不支持的系统。
+
+use super::{Hub, Platform};
+use crate::geometry::Display;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Injected {
+    Move { x: i32, y: i32 },
+    Button { b: u8, down: bool },
+    Wheel { dx: i32, dy: i32 },
+    Key { hid: u16, down: bool },
+}
+
+pub struct Virtual {
+    displays: Mutex<Vec<Display>>,
+    cursor: Mutex<(i32, i32)>,
+    log: Mutex<Vec<(Instant, Injected)>>,
+    hub: Mutex<Option<Arc<Hub>>>,
+    pub grabbed: Mutex<bool>,
+    /// 测试里模拟用户在系统设置里关掉/打开权限
+    pub trusted: std::sync::atomic::AtomicBool,
+    /// 钩子装了没有、现在是否启用（测试「协同关着不耗性能」）
+    pub hooks_active: std::sync::atomic::AtomicBool,
+    /// 模拟前台程序藏起 / 锁住了光标（游戏）
+    pub cursor_locked: std::sync::atomic::AtomicBool,
+    /// 模拟「从桌面上摘掉」的屏
+    detached: Mutex<Vec<Display>>,
+    /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
+    pub inputs: Mutex<std::collections::HashMap<String, u16>>,
+    /// 模拟前台有全屏程序（游戏）
+    pub fullscreen: std::sync::atomic::AtomicBool,
+    os: &'static str,
+}
+
+impl Virtual {
+    pub fn new(displays: Vec<Display>) -> Virtual {
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        Virtual::with_os(displays, os)
+    }
+
+    /// 测试里模拟别的系统（比如 Mac 和 Windows 互控时 ⌘/Ctrl 对调）
+    pub fn with_os(displays: Vec<Display>, os: &'static str) -> Virtual {
+        Virtual {
+            os,
+            displays: Mutex::new(displays),
+            cursor: Mutex::new((0, 0)),
+            log: Mutex::new(Vec::new()),
+            hub: Mutex::new(None),
+            trusted: std::sync::atomic::AtomicBool::new(true),
+            hooks_active: std::sync::atomic::AtomicBool::new(false),
+            grabbed: Mutex::new(false),
+            cursor_locked: std::sync::atomic::AtomicBool::new(false),
+            detached: Mutex::new(Vec::new()),
+            inputs: Mutex::new(std::collections::HashMap::new()),
+            fullscreen: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn log(&self) -> Vec<Injected> {
+        self.log.lock().unwrap().iter().map(|x| x.1.clone()).collect()
+    }
+
+    pub fn timed_log(&self) -> Vec<(Instant, Injected)> {
+        self.log.lock().unwrap().clone()
+    }
+
+    pub fn clear_log(&self) {
+        self.log.lock().unwrap().clear();
+    }
+
+    pub fn set_displays(&self, d: Vec<Display>) {
+        *self.displays.lock().unwrap() = d;
+    }
+
+    /// 测试用：模拟本机用户动鼠标
+    pub fn hub(&self) -> Option<Arc<Hub>> {
+        self.hub.lock().unwrap().clone()
+    }
+
+    pub fn set_cursor(&self, x: i32, y: i32) {
+        *self.cursor.lock().unwrap() = (x, y);
+    }
+
+    fn push(&self, e: Injected) {
+        self.log.lock().unwrap().push((Instant::now(), e));
+    }
+}
+
+impl Platform for Virtual {
+    fn os(&self) -> &'static str {
+        self.os
+    }
+    fn fullscreen_at(&self, _x: i32, _y: i32) -> bool {
+        self.fullscreen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn displays(&self) -> Vec<Display> {
+        self.displays.lock().unwrap().clone()
+    }
+    fn start(&self, hub: Arc<Hub>) -> Result<(), String> {
+        *self.hub.lock().unwrap() = Some(hub);
+        self.hooks_active.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    fn set_active(&self, on: bool) {
+        self.hooks_active.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn trusted(&self, _prompt: bool) -> bool {
+        self.trusted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn grab(&self, _x: i32, _y: i32) {
+        *self.grabbed.lock().unwrap() = true;
+    }
+    fn ungrab(&self, warp: Option<(i32, i32)>) {
+        *self.grabbed.lock().unwrap() = false;
+        if let Some((x, y)) = warp {
+            self.set_cursor(x, y);
+        }
+    }
+    fn cursor(&self) -> (i32, i32) {
+        *self.cursor.lock().unwrap()
+    }
+    fn warp(&self, x: i32, y: i32) {
+        self.set_cursor(x, y);
+    }
+    fn edge_blocked(&self) -> bool {
+        self.cursor_locked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn can_detach(&self) -> bool {
+        true
+    }
+    fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
+        let mut ds = self.displays.lock().unwrap();
+        if ds.iter().all(|d| ids.contains(&d.id)) {
+            return Err("lastDisplay".into());
+        }
+        let (gone, keep): (Vec<Display>, Vec<Display>) = ds.drain(..).partition(|d| ids.contains(&d.id));
+        *ds = keep;
+        self.detached.lock().unwrap().extend(gone);
+        Ok(())
+    }
+    fn ddc_input(&self, id: &str) -> Option<u16> {
+        // 和真的一样：摘掉的屏够不着
+        if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
+            return None;
+        }
+        self.inputs.lock().unwrap().get(id).copied()
+    }
+    fn ddc_set_input(&self, id: &str, code: u16) -> bool {
+        if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
+            return false;
+        }
+        self.inputs.lock().unwrap().insert(id.to_string(), code);
+        true
+    }
+    fn restore_displays(&self) -> Result<(), String> {
+        let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
+        self.displays.lock().unwrap().extend(back);
+        Ok(())
+    }
+    fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
+        self.set_cursor(x, y);
+        self.push(Injected::Move { x, y });
+    }
+    fn inject_button(&self, b: u8, down: bool, _x: i32, _y: i32) {
+        self.push(Injected::Button { b, down });
+    }
+    fn inject_wheel(&self, dx: i32, dy: i32) {
+        self.push(Injected::Wheel { dx, dy });
+    }
+    fn inject_key(&self, hid: u16, down: bool, _held: &HashSet<u16>) {
+        self.push(Injected::Key { hid, down });
+    }
+}

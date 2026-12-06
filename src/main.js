@@ -1,6 +1,7 @@
 import * as api from "./api.js";
 import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.js";
-import { adjacency, isolated, normalize, defaultRects, displayRects, offsetsOf, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
+import { adjacency, isolated, normalize, defaultRects, displayRects, deviceRects, positionsOf, baseSize, inches, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
+import * as live from "./live.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -18,6 +19,7 @@ let selected = new Set(); // 选中的电脑 id（Shift/⌘ 可多选）
 let focus = null; // 侧栏「鼠标走向」显示哪台
 let groups = []; // [{ id, name, members: [电脑 id] }]，组内一起移动
 let disabled = new Set(); // 被手动断开的连接，"屏id|屏id"
+let away = new Set(); // 标成「给别的电脑用」的屏（显示器切到了另一台电脑），"电脑/屏"
 let view = { scale: 0.1, ox: 0, oy: 0 };
 let autoFit = true; // 用户没动过视角时，窗口变化自动适配
 let collab = false;
@@ -32,8 +34,9 @@ async function init() {
   await setupLang();
   devices = await api.listDevices();
   const stored = await api.loadLayout();
-  groups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+  groups = loadGroups(stored);
   disabled = new Set(stored?.links?.disabled ?? []);
+  away = new Set(stored?.away ?? []);
   rects = mergeLayout(stored, devices);
   saved = key();
   focus = devices.find((d) => d.local)?.id ?? devices[0]?.id;
@@ -41,10 +44,28 @@ async function init() {
   setCollab(await api.getCollabMode(), false);
   api.onCollabModeChanged((on) => setCollab(on, false));
   api.onPanelShown(reloadIfClean);
+  api.onPanelShown(() => api.refreshPerms());
   window.addEventListener("focus", reloadIfClean);
   maybeTrayHint();
+  setupPairing();
+  api.onEngine(onEngine);
+  refreshPermission();
+  setupWelcome();
   if (!api.inTauri) setupFakeTray();
   setupMap();
+  const pb = $("pref-border");
+  pb.checked = await api.getBorderPref();
+  pb.addEventListener("change", () => api.setBorderPref(pb.checked));
+  live.init({
+    stage,
+    mode: () => mode,
+    devices: () => devices,
+    rects: () => rects,
+    view: () => view,
+    toast: showToast,
+    escKey,
+    control: controlFromMap,
+  });
   setupViews();
   fitView();
   render();
@@ -60,13 +81,15 @@ async function reloadIfClean() {
   if (key() !== saved || stage.querySelector(".dragging")) return;
   const stored = await api.loadLayout();
   const next = mergeLayout(stored, devices);
-  const nextGroups = (stored?.groups ?? []).filter((g) => g.members?.length > 1);
+  const nextGroups = loadGroups(stored);
   const nextDisabled = new Set(stored?.links?.disabled ?? []);
-  const nextKey = JSON.stringify([offsetsOf(devices, next), nextGroups, [...nextDisabled].sort()]);
+  const nextAway = new Set(stored?.away ?? []);
+  const nextKey = JSON.stringify([positionsOf(next), nextGroups, [...nextDisabled].sort(), [...nextAway].sort()]);
   if (nextKey === saved) return;
   rects = next;
   groups = nextGroups;
   disabled = nextDisabled;
+  away = nextAway;
   saved = key();
   render();
 }
@@ -81,30 +104,36 @@ function maybeTrayHint() {
   setTimeout(() => showToast(t("trayHintWin"), 6000), 800);
 }
 
+// 分组只留认识的电脑（旧版本或预览数据可能留下不存在的成员）
+function loadGroups(stored) {
+  const known = new Set(devices.map((d) => d.id));
+  return (stored?.groups ?? []).map((g) => ({ ...g, members: (g.members ?? []).filter((m) => known.has(m)) })).filter((g) => g.members.length > 1);
+}
+
 const devIndex = (id) => devices.findIndex((d) => d.id === id);
 const localDev = () => devices.find((d) => d.local)?.id ?? devices[0]?.id;
-const key = () => JSON.stringify([offsetsOf(devices, rects), groups, [...disabled].sort()]);
+const key = () => JSON.stringify([positionsOf(rects), groups, [...disabled].sort(), [...away].sort()]);
+// 参与互联的屏：「给别的电脑用」的屏占着位置，但不和任何屏相通
+const inUse = () => rects.filter((r) => !away.has(r.id));
 
-// 读已保存的布局。v2 存每台电脑的偏移；v1（按电脑一块屏）的 x/y 正好也是偏移，直接沿用。
-// 新出现的电脑放到最右边，再吸回主群。
+// 读已保存的布局。v3 存每块屏的位置和大小（实际物理大小，可被用户调过）。
+// v1/v2 是按像素记的电脑偏移，单位不同：按实际大小重新排一次。新出现的电脑放到最右边。
 function mergeLayout(stored, devs) {
-  const list = stored?.devices ?? stored?.rects;
-  if (!list?.length) return defaultRects(devs);
-  const offsets = {};
-  let right = 0;
+  if (!(stored?.version >= 3) || !(stored.devices?.length || stored.displays?.length)) return defaultRects(devs);
+  const pos = {};
+  for (const p of stored.displays ?? []) if (p.w > 0 && p.h > 0) pos[p.id] = p;
+  const origins = {};
+  for (const p of stored.devices ?? []) if (Number.isFinite(p.x)) origins[p.id] = { x: p.x, y: p.y };
+  const known = devs.filter((d) => origins[d.id] || d.displays.some((s) => pos[`${d.id}/${s.id}`]));
+  let right = Math.max(0, ...displayRects(known, pos, origins).map((r) => r.x + r.w));
   for (const d of devs) {
-    const s = list.find((r) => r.id === d.id);
-    if (s) offsets[d.id] = { x: s.x, y: s.y };
+    if (known.includes(d)) continue;
+    const rs = deviceRects(d.displays);
+    const minX = Math.min(...rs.map((r) => r.x));
+    origins[d.id] = { x: right - minX, y: 0 };
+    right += Math.max(...rs.map((r) => r.x + r.w)) - minX;
   }
-  const known = displayRects(devs.filter((d) => offsets[d.id]), offsets);
-  right = Math.max(0, ...known.map((r) => r.x + r.w));
-  for (const d of devs) {
-    if (offsets[d.id]) continue;
-    const minX = Math.min(...d.displays.map((s) => s.x));
-    offsets[d.id] = { x: right - minX, y: 0 };
-    right += Math.max(...d.displays.map((s) => s.x + s.width)) - minX;
-  }
-  return normalize(displayRects(devs, offsets), localDev());
+  return normalize(displayRects(devs, pos, origins), localDev());
 }
 
 // —— 两个页面 ——
@@ -139,6 +168,8 @@ function setView(next, push = true, first = false) {
     b.tabIndex = on ? 0 : -1;
   }
   if (push && location.hash !== "#" + mode) history.replaceState(null, "", "#" + mode);
+  if (mode !== "overview") live.close();
+  live.sync();
   if (first) return;
   guides = [];
   const cam = cams[mode];
@@ -215,7 +246,8 @@ function setupMap() {
     };
     const up = (ev) => {
       stage.classList.remove("panning");
-      if (!panned && mon && ev.type === "pointerup") controlFromMap(rects.find((x) => x.id === mon.dataset.id).dev);
+      // 总览里点一块屏 = 打开它的实时画面（可以直接在画面上操作）
+      if (!panned && mon && ev.type === "pointerup") live.open(rects.find((x) => x.id === mon.dataset.id));
       stage.removeEventListener("pointermove", move);
       stage.removeEventListener("pointerup", up);
       stage.removeEventListener("pointercancel", up);
@@ -232,7 +264,7 @@ function setupMap() {
     place();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.target.closest("input, select, textarea")) return;
+    if (e.target.closest("input, select, textarea, #viewer") || live.isOpen()) return;
     if (e.key === "+" || e.key === "=") zoomAt(1.25);
     else if (e.key === "-") zoomAt(0.8);
     else if (e.key === "0") $("zoom-fit").click();
@@ -273,14 +305,38 @@ function build() {
     el.className = `monitor d${r.di}`;
     el.classList.toggle("selected", selected.has(r.dev));
     el.classList.toggle("offline", !d.online);
+    el.classList.toggle("away", away.has(r.id));
     el.dataset.id = r.id;
     el.innerHTML = `<span class="art a${(n - 1) % 5}"></span><span class="num"></span>
       <span class="label"><span class="name"></span><span class="meta"></span></span>`;
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
+    const inch = inches(s);
+    const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${s.width}×${s.height}${d.online ? "" : " · " + t("offline")}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${d.online ? "" : " · " + t("offline")}${away.has(r.id) ? " · " + t("awayTag") : ""}`;
+    // 左上角：「这块屏现在给别的电脑用」开关（显示器切到了另一台电脑的输入）
+    const ab = document.createElement("button");
+    ab.className = "away-btn";
+    ab.title = t(away.has(r.id) ? "awayOffTip" : "awayOnTip", { screen: s.name, name: d.name });
+    ab.setAttribute("aria-label", ab.title);
+    ab.setAttribute("aria-pressed", String(away.has(r.id)));
+    ab.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="10" rx="2"/><path d="M7.5 17h5M10 14v3"/>${away.has(r.id) ? "" : `<path d="M3 3l14 14"/>`}</svg>`;
+    ab.addEventListener("pointerdown", (e) => e.stopPropagation());
+    ab.addEventListener("click", () => toggleAway(r.id));
+    el.append(ab);
+    // 右下角的把手：拖动调大小（保持比例），双击恢复实际大小。只在排列页、选中的电脑上出现
+    const grip = document.createElement("span");
+    grip.className = "grip";
+    grip.title = t("resizeTip");
+    grip.addEventListener("pointerdown", (e) => mode === "arrange" && startResize(e, rects.find((x) => x.id === el.dataset.id)));
+    grip.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      resetSize([rects.find((x) => x.id === el.dataset.id)]);
+    });
+    el.append(grip);
+    live.decorate(el, r, d);
     el.setAttribute("aria-label", t("monitorAria", { n: num, name: `${d.name} ${s.name}` }));
     el.addEventListener("pointerdown", (e) => mode === "arrange" && startDrag(e, rects.find((x) => x.id === el.dataset.id)));
     els.set(r.id, el);
@@ -294,11 +350,11 @@ function build() {
 // —— 连接点和分组外框：只在结构变化时重建 ——
 function buildOverlays() {
   linkEls.forEach(({ el, line }) => (el.remove(), line.remove()));
-  frameEls.forEach(({ el }) => el.remove());
+  frameEls.forEach(({ el, label }) => (el.remove(), label?.remove()));
   linkEls = [];
   frameEls = [];
   const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
-  for (const e of adjacency(rects)) {
+  for (const e of adjacency(inUse())) {
     if (devOf[e.from] === devOf[e.to]) continue; // 电脑内部的屏之间由系统处理
     const off = disabled.has(linkKey(e.from, e.to));
     const line = document.createElement("div");
@@ -321,12 +377,16 @@ function buildOverlays() {
     g.members.forEach((dev, i) => {
       const el = document.createElement("div");
       el.className = "group-frame";
+      // 组名单独放在屏幕之上，免得被上面那块屏挡住一半
+      let label = null;
       if (i === 0) {
-        el.innerHTML = `<span class="group-name"></span>`;
-        el.querySelector(".group-name").textContent = g.name;
+        label = document.createElement("span");
+        label.className = "group-name";
+        label.textContent = g.name;
+        stage.append(label);
       }
       stage.prepend(el);
-      frameEls.push({ el, dev });
+      frameEls.push({ el, dev, label });
     });
   }
 }
@@ -368,7 +428,7 @@ function place() {
     }
     el.style.transform = `translate3d(${X(x) - 13}px, ${Y(y) - 13}px, 0)`;
   }
-  for (const { el, dev } of frameEls) {
+  for (const { el, dev, label } of frameEls) {
     const rs = rects.filter((r) => r.dev === dev);
     if (!rs.length) continue;
     const pad = 8;
@@ -379,6 +439,7 @@ function place() {
     el.style.transform = `translate3d(${x0}px, ${y0}px, 0)`;
     el.style.width = `${x1 - x0}px`;
     el.style.height = `${y1 - y0}px`;
+    if (label) label.style.transform = `translate3d(${x0 + 12}px, ${y0 - 8}px, 0)`;
   }
   // 参考线：元素池，够用就复用
   while (guideEls.length < guides.length) {
@@ -405,6 +466,7 @@ function place() {
   });
   const z = `${Math.round((k / 0.1) * 100)}%`;
   if (zoomText !== z) $("zoom-level").textContent = zoomText = z;
+  live.sync();
 }
 
 // 平移、缩放时关掉位置动画，避免拖影；停下 120ms 后再打开
@@ -417,9 +479,17 @@ function moving() {
 
 // —— 从地图直接操控：不管挨不挨着，双击哪块屏就把键鼠交给哪台电脑 ——
 let toastTimer = 0;
-function showToast(text, ms = 2600) {
+function showToast(text, ms = 2600, action = null) {
   const toast = $("toast");
   toast.textContent = text;
+  if (action) {
+    const b = document.createElement("button");
+    b.className = "btn small";
+    b.textContent = action.label;
+    b.addEventListener("click", action.run);
+    b.addEventListener("pointerdown", (e) => e.stopPropagation());
+    toast.append(b);
+  }
   toast.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (toast.hidden = true), ms);
@@ -431,9 +501,17 @@ function controlFromMap(dev) {
     select(dev, false);
     render();
   }
-  showToast(t(d.local ? "controlLocal" : d.online ? "controlSoon" : "controlOffline", { name: d.name }));
-  // TODO: 真实连接做好后，这里把键鼠焦点切到 dev（不受「挨着才互联」的限制）
+  if (d.local || !d.online) return showToast(t(d.local ? "controlLocal" : "controlOffline", { name: d.name }));
+  if (!collab) return showToast(t("controlNeedsCollab"));
+  // 不受「挨着才互联」的限制：键鼠直接跳过去，急停键回来
+  api.takeControl(dev);
+  showToast(t("controlSent", { name: d.name, key: escKey() }), 5000);
 }
+
+function isMac() {
+  return /Mac/.test(navigator.platform || navigator.userAgent);
+}
+const escKey = () => (isMac() ? "⌃⌥⎋" : "Ctrl+Alt+Esc");
 
 // —— 选择 ——
 function select(dev, additive) {
@@ -460,9 +538,11 @@ function startDrag(e, r) {
   }
   if (!selected.has(r.dev) || selected.size > 1) select(r.dev, false);
   focus = r.dev;
+  // 每块屏可以单独挪（多屏电脑也一样）。按住 Option/Alt 拖 = 整台电脑一起挪；编了组的整组一起挪
   const u = unit(r);
-  const group = rects.filter((x) => unit(x) === u);
-  const others = rects.filter((x) => unit(x) !== u);
+  const whole = e.altKey || u !== r.dev;
+  const group = whole ? rects.filter((x) => unit(x) === u) : [r];
+  const others = rects.filter((x) => !group.includes(x));
   const gEls = group.map((g) => els.get(g.id));
   els.forEach((m, id) => m.classList.toggle("selected", selected.has(rects.find((x) => x.id === id)?.dev)));
   stage.classList.add("dragging-any");
@@ -515,6 +595,55 @@ function startDrag(e, r) {
   target.addEventListener("pointermove", move);
   target.addEventListener("pointerup", up);
   target.addEventListener("pointercancel", up);
+}
+
+// —— 调大小：拖右下角，保持比例；靠近实际大小时吸住 ——
+function startResize(e, r) {
+  e.preventDefault();
+  e.stopPropagation();
+  const d = devices[devIndex(r.dev)];
+  const base = baseSize(d.displays[r.di]);
+  const ar = r.h / r.w;
+  const start = { px: e.clientX, py: e.clientY, w: r.w };
+  const el = els.get(r.id);
+  const target = e.currentTarget;
+  target.setPointerCapture(e.pointerId);
+  el.classList.add("resizing");
+  const move = (ev) => {
+    const dx = (ev.clientX - start.px) / view.scale;
+    const dy = (ev.clientY - start.py) / view.scale / ar;
+    let w = Math.max(base.w * 0.25, Math.min(base.w * 4, start.w + (Math.abs(dx) > Math.abs(dy) ? dx : dy)));
+    if (Math.abs(w / base.w - 1) < 0.04) w = base.w; // 吸到实际大小
+    r.w = Math.round(w);
+    r.h = Math.round(w * ar);
+    el.querySelector(".meta").textContent = `${Math.round((r.w / base.w) * 100)}%${r.w === base.w ? " · " + t("actualSize") : ""}`;
+    schedule();
+  };
+  const up = () => {
+    target.removeEventListener("pointermove", move);
+    target.removeEventListener("pointerup", up);
+    target.removeEventListener("pointercancel", up);
+    el.classList.remove("resizing");
+    const others = rects.filter((x) => x !== r);
+    if (others.some((o) => overlaps(r, o))) shift([r], snapGroup([r], others));
+    build();
+    renderSide();
+  };
+  target.addEventListener("pointermove", move);
+  target.addEventListener("pointerup", up);
+  target.addEventListener("pointercancel", up);
+}
+
+function resetSize(list) {
+  for (const r of list) {
+    const b = baseSize(devices[devIndex(r.dev)].displays[r.di]);
+    r.w = b.w;
+    r.h = b.h;
+    const others = rects.filter((x) => x !== r);
+    if (others.some((o) => overlaps(r, o))) shift([r], snapGroup([r], others));
+  }
+  build();
+  renderSide();
 }
 
 // —— 连接：两块屏挨着就默认连着；点连接点可以断开，鼠标就不会从这条边穿过去 ——
@@ -593,6 +722,7 @@ function deviceRow(d) {
   li.setAttribute("aria-selected", String(selected.has(d.id)));
   li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${t(d.online ? "online" : "offline")}"></span>`;
   li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
+  if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
   if (d.displays.length > 1) {
     const c = document.createElement("span");
     c.className = "count";
@@ -623,8 +753,60 @@ function deviceRow(d) {
   });
   ctl.addEventListener("keydown", (e) => e.stopPropagation());
   li.append(ctl);
+  if (!d.local) {
+    // 忘记这台电脑：点两下才生效，下次要重新配对
+    const fg = document.createElement("button");
+    fg.className = "forget icon-btn";
+    fg.innerHTML = `<svg viewBox="0 0 20 20"><path d="M6 6l8 8M14 6l-8 8"/></svg>`;
+    fg.title = t("forget", { name: d.name });
+    fg.setAttribute("aria-label", fg.title);
+    fg.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!fg.classList.contains("armed")) {
+        fg.classList.add("armed");
+        fg.title = t("forgetConfirm", { name: d.name });
+        showToast(fg.title, 2500);
+        setTimeout(() => fg.classList.remove("armed"), 2500);
+        return;
+      }
+      api.forgetDevice(d.id);
+    });
+    fg.addEventListener("keydown", (e) => e.stopPropagation());
+    li.append(fg);
+  }
   li.addEventListener("click", pick);
   li.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick(e)));
+  return li;
+}
+
+// 缺权限：设备下面一行，列出缺的项，一键请求。别的电脑缺的，请求会发到那台，由它弹系统授权框
+const PERM_LABEL = { accessibility: "permAx", screenRecording: "permScreen", firewall: "permFw" };
+function permRow(d) {
+  // 可选的（屏幕录制）只在总览里提示：那是看实时画面才用的
+  const need = (d.perms ?? []).filter((p) => p.state !== "ok" && (p.required || mode === "overview"));
+  if (!need.length || !d.online) return null;
+  const li = document.createElement("li");
+  li.className = "perm-need";
+  for (const p of need) {
+    const what = t(PERM_LABEL[p.kind] ?? p.kind);
+    const row = document.createElement("span");
+    row.className = "perm-item";
+    const label = document.createElement("span");
+    label.textContent = `${t(p.state === "blocked" ? "permBlockedOn" : "permMissingOn", { what })}`;
+    const b = document.createElement("button");
+    b.className = "btn small prominent";
+    b.textContent = d.local ? t("permAllow") : t("permAskRemote");
+    b.title = d.local ? what : t("permAskRemoteTip", { name: d.name, what });
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      b.disabled = true;
+      await api.requestPerm(d.id, p.kind);
+      if (!d.local) showToast(t("permAsked", { name: d.name, what }), 4000);
+      setTimeout(() => (b.disabled = false), 3000);
+    });
+    row.append(label, b);
+    li.append(row);
+  }
   return li;
 }
 
@@ -646,10 +828,23 @@ function renderSide() {
     list.appendChild(head);
     for (const m of g.members) {
       const d = devices[devIndex(m)];
-      if (d) list.appendChild(deviceRow(d)).classList.add("in-group");
+      if (d) {
+        list.appendChild(deviceRow(d)).classList.add("in-group");
+        const pr = permRow(d);
+        if (pr) list.appendChild(pr).classList.add("in-group");
+      }
     }
   }
-  for (const d of devices) if (!groups.some((g) => g.members.includes(d.id))) list.appendChild(deviceRow(d));
+  for (const d of devices) {
+    if (groups.some((g) => g.members.includes(d.id))) continue;
+    list.appendChild(deviceRow(d));
+    const pr = permRow(d);
+    if (pr) list.appendChild(pr);
+  }
+
+  const sized = rects.filter((r) => selected.has(r.dev) && r.w !== baseSize(devices[devIndex(r.dev)].displays[r.di]).w);
+  $("size-btn").hidden = !sized.length;
+  $("size-btn").onclick = () => resetSize(sized);
 
   const gb = $("group-btn");
   const canGroup = selected.size > 1 && !groups.some((g) => [...selected].every((s) => g.members.includes(s)) && g.members.length === selected.size);
@@ -660,7 +855,7 @@ function renderSide() {
   edges.replaceChildren();
   const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
   // 只列跨电脑的路线；同一台电脑内部的屏之间由系统处理
-  const adj = adjacency(rects).filter((e) => devOf[e.from] !== devOf[e.to] && (devOf[e.from] === focus || devOf[e.to] === focus));
+  const adj = adjacency(inUse()).filter((e) => devOf[e.from] !== devOf[e.to] && (devOf[e.from] === focus || devOf[e.to] === focus));
   const selMulti = devices[devIndex(focus)]?.displays.length > 1;
   if (adj.length === 0) {
     const li = document.createElement("li");
@@ -697,7 +892,7 @@ function renderSide() {
   }
 
   const dirty = key() !== saved;
-  const lonely = isolated(rects, localDev(), blocked);
+  const lonely = isolated(inUse(), localDev(), blocked);
   const status = $("status");
   status.textContent = t(dirty ? "dirty" : "saved");
   status.classList.toggle("ok", !dirty);
@@ -707,12 +902,75 @@ function renderSide() {
   const note = $("lonely-note");
   note.hidden = !lonely.length;
   note.textContent = lonely.length ? t("isolatedNote", { name: lonely.map(nameOf).join(t("listSep")) }) : "";
+  renderShared();
+}
+
+// —— 共享显示器 ——
+// 同一块显示器接在两台电脑上（型号名一样）：提示用户它现在给谁用，一键把另一台上的标成「给别的电脑用」
+const monitorKey = (name) => (name ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+function sameMonitor(a, b) {
+  const x = monitorKey(a);
+  const y = monitorKey(b);
+  if (x.length < 4 || y.length < 4 || /^(display|built|color|retina|lcd)/.test(x) || /^(display|built|color|retina|lcd)/.test(y)) return false;
+  return x === y || x.endsWith(y) || y.endsWith(x);
+}
+
+function sharedMonitors() {
+  const out = [];
+  const all = devices.flatMap((d) => d.displays.map((s) => ({ id: `${d.id}/${s.id}`, dev: d, s })));
+  for (let i = 0; i < all.length; i++)
+    for (let j = i + 1; j < all.length; j++) {
+      const a = all[i];
+      const b = all[j];
+      if (a.dev.id !== b.dev.id && sameMonitor(a.s.name, b.s.name)) out.push([a, b]);
+    }
+  return out;
+}
+
+function renderShared() {
+  const box = $("shared-note");
+  box.replaceChildren();
+  // 已经有一边标了的就不再提示
+  const pending = sharedMonitors().filter(([a, b]) => !away.has(a.id) && !away.has(b.id));
+  box.hidden = !pending.length;
+  for (const [a, b] of pending) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = t("sharedMonitor", { screen: a.s.name, a: a.dev.name, b: b.dev.name });
+    const row = document.createElement("div");
+    row.className = "shared-actions";
+    for (const [use, other] of [
+      [a, b],
+      [b, a],
+    ]) {
+      const btn = document.createElement("button");
+      btn.className = "btn small";
+      btn.textContent = t("sharedUseOn", { name: use.dev.name });
+      btn.addEventListener("click", () => toggleAway(other.id, true));
+      row.append(btn);
+    }
+    box.append(p, row);
+  }
+}
+
+// 标 / 取消「给别的电脑用」，马上生效（Windows 上会把这块屏从桌面上摘掉，取消时放回来）
+function toggleAway(id, on = !away.has(id)) {
+  if (on) {
+    const r = rects.find((x) => x.id === id);
+    const mine = rects.filter((x) => x.dev === r?.dev && !away.has(x.id));
+    if (mine.length <= 1) return showToast(t("awayLast"), 4000);
+    away.add(id);
+  } else away.delete(id);
+  render();
+  $("save").click();
+  const d = devices[devIndex(rects.find((x) => x.id === id)?.dev)];
+  if (on && d?.os === "windows") showToast(t("awayWin", { name: d.name }), 5000);
 }
 
 function setCollab(on, push = true) {
   collab = on;
   $("collab").checked = on;
-  $("mode-note").textContent = t(on ? "noteOn" : "noteOff");
+  $("mode-note").textContent = t(on ? "noteOn" : "noteOff", { esc: escKey() });
   document.body.classList.toggle("collab-on", on);
   if (push) api.setCollabMode(on);
   updateFakeTray();
@@ -722,13 +980,16 @@ $("collab").addEventListener("change", (e) => setCollab(e.target.checked));
 $("group-btn").addEventListener("click", makeGroup);
 
 $("save").addEventListener("click", async () => {
-  const offsets = offsetsOf(devices, rects);
-  // v2：每台电脑一个偏移；电脑内部的屏位置来自系统。pose 留给以后的 VR/AR 版（三维位置和朝向）。
+  // v3：每块屏一条（位置 + 大小，单位 0.25 毫米）；devices 里是每台电脑第一块屏的位置，给只认电脑的地方用。
+  // pose 留给以后的 VR/AR 版（三维位置和朝向）。
+  const first = (id) => rects.find((r) => r.dev === id && r.di === 0);
   await api.saveLayout({
-    version: 2,
-    devices: devices.map((d) => ({ id: d.id, ...offsets[d.id], pose: null })),
+    version: 3,
+    devices: devices.map((d) => ({ id: d.id, x: first(d.id)?.x ?? 0, y: first(d.id)?.y ?? 0, pose: null })),
+    displays: rects.map((r) => ({ id: r.id, x: r.x, y: r.y, w: r.w, h: r.h })),
     groups,
     links: { disabled: [...disabled].sort() },
+    away: [...away].sort(),
   });
   saved = key();
   renderSide();
@@ -774,15 +1035,276 @@ async function setupLang() {
   await loadLocales();
   const sel = $("lang");
   sel.replaceChildren(...Object.entries(languages()).map(([k, v]) => new Option(v, k)));
+  // 在别的电脑上选过语言：这台也用它
+  const shared = await api.sharedPrefs();
+  if (shared.lang && languages()[shared.lang] && shared.lang !== lang) setLang(shared.lang);
   sel.value = lang;
   apply();
   api.setLanguage(lang); // 面板记住的语言可能和系统不同，托盘以面板为准
-  sel.addEventListener("change", () => {
-    setLang(sel.value);
-    api.setLanguage(sel.value); // 托盘菜单跟着换
+  const relang = (l) => {
+    setLang(l);
+    sel.value = lang;
+    api.setLanguage(lang); // 托盘菜单跟着换
     render();
     setCollab(collab, false);
+  };
+  sel.addEventListener("change", () => {
+    relang(sel.value);
+    api.setSharedPref("lang", lang); // 所有电脑一起换
   });
+  api.onPrefsChanged((p) => {
+    if (p.lang && languages()[p.lang] && p.lang !== lang) relang(p.lang);
+    if (typeof p.border === "boolean") $("pref-border").checked = p.border;
+  });
+}
+
+// —— 真实连接：配对、通知 ——
+let pairPeer = null; // 正在配对的电脑名（本机发起）
+
+function setupPairing() {
+  $("add-btn").addEventListener("click", openAdd);
+  $("add-close").addEventListener("click", closeAdd);
+  $("add-sheet").addEventListener("pointerdown", (e) => e.target === $("add-sheet") && closeAdd());
+  $("code-cancel").addEventListener("click", () => (api.pairCancel(), closeAdd()));
+  const input = $("code-input");
+  input.addEventListener("input", () => {
+    // 只留数字，三位一组显示
+    const digits = input.value.replace(/\D/g, "").slice(0, 6);
+    input.value = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+    $("code-submit").disabled = digits.length !== 6;
+    $("code-error").hidden = true;
+  });
+  $("add-code").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const digits = input.value.replace(/\D/g, "");
+    if (digits.length !== 6) return;
+    $("code-submit").disabled = true;
+    api.pairCode(digits);
+  });
+  $("req-decline").addEventListener("click", () => (api.pairCancel(), ($("code-sheet").hidden = true)));
+  $("perm-open").addEventListener("click", () => api.openPermissionSettings());
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("add-sheet").hidden) (api.pairCancel(), closeAdd());
+  });
+}
+
+let foundTimer = 0;
+async function openAdd() {
+  pairPeer = null;
+  $("add-pick").hidden = false;
+  $("add-code").hidden = true;
+  $("add-close-row").hidden = false;
+  $("add-sheet").hidden = false;
+  await renderFound();
+  clearInterval(foundTimer);
+  foundTimer = setInterval(renderFound, 1500);
+}
+
+function closeAdd() {
+  clearInterval(foundTimer);
+  $("add-sheet").hidden = true;
+  pairPeer = null;
+}
+
+async function renderFound() {
+  const list = await api.foundDevices();
+  const ul = $("found-list");
+  ul.replaceChildren(
+    ...list.map((f) => {
+      const li = document.createElement("li");
+      li.innerHTML = `<span class="os"></span><span class="fn"></span><button class="btn small prominent"></button>`;
+      li.querySelector(".os").textContent = OS_LABEL[f.os] ?? f.os;
+      li.querySelector(".fn").textContent = f.name;
+      const b = li.querySelector("button");
+      b.textContent = t("connect");
+      b.addEventListener("click", () => {
+        b.disabled = true;
+        pairPeer = f.name;
+        api.pairStart(f.id);
+      });
+      return li;
+    }),
+  );
+  $("found-empty").hidden = list.length > 0;
+}
+
+function showCodeEntry(peer) {
+  clearInterval(foundTimer);
+  pairPeer = peer;
+  $("add-sheet").hidden = false;
+  $("add-pick").hidden = true;
+  $("add-close-row").hidden = true;
+  $("add-code").hidden = false;
+  $("code-title").textContent = t("pairEnterTitle", { name: peer });
+  $("code-sub").textContent = t("pairEnter", { name: peer });
+  const input = $("code-input");
+  input.value = "";
+  $("code-submit").disabled = true;
+  $("code-error").hidden = true;
+  setTimeout(() => input.focus(), 50);
+}
+
+const PAIR_REASON = { wrongCode: "pairWrong", timeout: "pairTimeout", unreachable: "pairUnreachable", cancelled: "pairCancelled" };
+
+async function onEngine(n) {
+  switch (n.type) {
+    case "devices":
+    case "layout":
+    case "perms":
+      return refreshDevices();
+    case "permRequested": {
+      const what = t(PERM_LABEL[n.kind] ?? n.kind);
+      showToast(t("permRequestedBy", { name: n.by, what }), 8000);
+      return refreshPermission();
+    }
+    case "parkFailed":
+      return showToast(t("parkFailed"), 8000);
+    case "inputLearn": {
+      const local = devices.find((d) => d.local);
+      const screen = local?.displays.find((s) => s.id === n.display)?.name ?? n.display;
+      return showToast(t(n.done ? "inputLearned" : "inputLearn", { screen }), n.done ? 4000 : 12000);
+    }
+    case "found":
+      if (!$("add-sheet").hidden && !$("add-pick").hidden) renderFound();
+      return;
+    case "pairCode":
+      $("req-sub").textContent = t("pairRequestBody", { name: n.peer });
+      $("req-code").textContent = `${n.code.slice(0, 3)} ${n.code.slice(3)}`;
+      $("code-sheet").hidden = false;
+      return;
+    case "pairWaiting":
+      return showCodeEntry(n.peer);
+    case "pairDone":
+      $("code-sheet").hidden = true;
+      if (n.ok) {
+        closeAdd();
+        showToast(t("pairOk", { name: n.peer }), 4000);
+        setCollab(true, false);
+        return refreshDevices();
+      }
+      if (n.reason === "cancelled" && $("add-sheet").hidden) return;
+      if (!$("add-code").hidden && n.reason === "wrongCode") {
+        // 码只能试一次：回到列表重新发起
+        $("code-error").textContent = t("pairWrong");
+        $("code-error").hidden = false;
+        setTimeout(openAdd, 1600);
+        return;
+      }
+      closeAdd();
+      showToast(t(PAIR_REASON[n.reason] ?? "pairFailed", { name: n.peer }), 4000);
+      return;
+    case "focus":
+      return showToast(n.dev ? t("focusRemote", { name: n.name, key: escKey() }) : t("focusBack"), n.dev ? 3500 : 1600);
+    case "controlledBy":
+      document.body.classList.toggle("controlled", !!n.dev);
+      if (n.dev) showToast(t("controlledBy", { name: n.name }), 3000);
+      return;
+    case "permission":
+      return refreshPermission();
+    case "watchError":
+    case "viewEnded":
+    case "screenPermissionNeeded":
+    case "watched":
+      return live.onEngine(n);
+  }
+}
+
+async function refreshPermission() {
+  const s = await api.engineStatus();
+  $("perm").hidden = !s || s.permission || !isMac();
+  const st = $("perm-ax-state");
+  if (st) {
+    const ok = !!s?.permission;
+    st.textContent = t(ok ? "permOk" : "permMissing");
+    st.classList.toggle("ok", ok);
+    $("perm-ax-btn").hidden = ok;
+  }
+}
+
+let fwBusy = false;
+async function refreshFirewall() {
+  if (isMac() || fwBusy) return;
+  const st = await api.firewallStatus();
+  showFirewall(st);
+}
+
+function showFirewall(st) {
+  const ok = st === "ok" || st === "notNeeded";
+  const el = $("perm-fw-state");
+  el.textContent = t(ok ? "permOk" : st === "blocked" ? "permBlocked" : "permMissing");
+  el.classList.toggle("ok", ok);
+  $("perm-fw-btn").hidden = ok;
+}
+
+// —— 第一次打开：基础权限引导 ——
+let welcomeTimer = 0;
+async function setupWelcome() {
+  document.body.classList.add(isMac() ? "os-mac" : "os-win");
+  $("perm-ax-btn").addEventListener("click", async () => {
+    await api.requestPermissions();
+    api.openPermissionSettings();
+  });
+  $("perm-fw-btn").addEventListener("click", async () => {
+    // 弹一次 Windows 管理员确认；放行后状态变「已允许」
+    fwBusy = true;
+    $("perm-fw-btn").disabled = true;
+    try {
+      showFirewall(await api.fixFirewall());
+    } finally {
+      fwBusy = false;
+      $("perm-fw-btn").disabled = false;
+    }
+  });
+  $("welcome-done").addEventListener("click", async () => {
+    await api.finishOnboarding();
+    clearInterval(welcomeTimer);
+    $("welcome-sheet").hidden = true;
+  });
+  if (await api.needsOnboarding()) openWelcome();
+  api.onPanelShown(async () => {
+    if ($("welcome-sheet").hidden && (await api.needsOnboarding())) openWelcome();
+  });
+}
+
+function openWelcome() {
+  $("welcome-sheet").hidden = false;
+  refreshPermission();
+  refreshFirewall();
+  clearInterval(welcomeTimer);
+  // 用户去系统设置里打开开关后，这里自动变成「已允许」
+  welcomeTimer = setInterval(refreshPermission, 1000);
+}
+
+// 电脑列表或排列变了（新配对、上下线、别的电脑改了排列）
+async function refreshDevices() {
+  const next = await api.listDevices();
+  const changedSet = next.map((d) => d.id).join() !== devices.map((d) => d.id).join();
+  const sameGeo = JSON.stringify(next.map((d) => d.displays)) === JSON.stringify(devices.map((d) => d.displays));
+  if (key() === saved || changedSet || !sameGeo) {
+    // 没有未保存的改动：整个重读（包括别的电脑同步过来的排列）
+    const clean = key() === saved;
+    const keep = clean ? null : positionsOf(rects);
+    devices = next;
+    const stored = await api.loadLayout();
+    if (clean) {
+      groups = loadGroups(stored);
+      disabled = new Set(stored?.links?.disabled ?? []);
+      away = new Set(stored?.away ?? []);
+      rects = mergeLayout(stored, devices);
+      saved = key();
+    } else {
+      rects = mergeLayout({ version: 3, displays: Object.entries(keep).map(([id, p]) => ({ id, ...p })) }, devices);
+    }
+    if (!devices.some((d) => d.id === focus)) focus = localDev();
+    selected = new Set([...selected].filter((id) => devices.some((d) => d.id === id)));
+    if (!selected.size) selected = new Set([focus]);
+    if (autoFit) fitView();
+  } else {
+    // 只是在线状态 / 延迟变了
+    devices = next;
+  }
+  render();
 }
 
 init();

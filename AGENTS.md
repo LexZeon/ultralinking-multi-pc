@@ -6,20 +6,23 @@ If a person gave you this repository's URL and asked you to install it (or just 
 |---|---|
 | macOS 13+ (Apple silicon or Intel) | `curl -fsSL https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.sh \| bash` |
 | Windows 10 1809+ / 11, x64 or ARM64 (PowerShell) | `irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 \| iex` |
-| You already have a clone | macOS: `./scripts/install.sh` · Windows: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` |
+| You already have a clone | macOS: `bash scripts/install.sh` · Windows: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` |
+
+If the one-line command fails with 404, the repository is still private: clone it with the git credentials already on the computer (`git clone https://github.com/LexZeon/ultralinking-multi-pc.git`; on Windows, git may only exist inside GitHub Desktop at `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`), then run the "already have a clone" command. The script reuses those credentials to fetch the prebuilt installer, so nothing has to be compiled.
 
 What the script does, so you can explain it or recover from a failure:
 
-1. Downloads the latest installer from GitHub Releases if one exists for this OS and CPU.
-2. Otherwise builds from source: installs what is missing (macOS: Rust via rustup in the user's home, Node via Homebrew; Windows: Git, Node LTS, Rustup and the MSVC C++ Build Tools via winget), runs `npm install` and `npx tauri build`.
+1. Downloads the prebuilt installer for this OS and CPU (Windows x64 or ARM64, macOS universal) from GitHub Releases. While the repository is private it signs in with the computer's git credentials and also accepts test builds.
+2. Only with `ULTRALINKING_FROM_SOURCE=1` (Windows stops with a message when no installer exists; macOS still builds from source as a last resort), builds from source: installs what is missing (macOS: Rust via rustup in the user's home, Node via Homebrew; Windows: Git, Node LTS, Rustup and the MSVC C++ Build Tools via winget), runs `npm install` and `npx tauri build`.
 3. Installs the app (macOS: `/Applications` or `~/Applications`, no sudo; Windows: per-user NSIS install, no admin except for the one-time Build Tools install) and starts it.
 
 Rules:
 
 - Do not use sudo or change system settings beyond what the script does.
-- The first source build takes 3 to 10 minutes. Use a long timeout; do not restart it midway.
+- Do not install developer tools (Node, Rust, compilers) yourself. With a prebuilt installer the script needs none; set `ULTRALINKING_FROM_SOURCE=1` only if the person asks for a source build. A source build takes 3 to 10 minutes; use a long timeout and do not restart it midway.
 - If Xcode Command Line Tools are missing on macOS, the script opens Apple's installer and stops. Tell the person to finish that dialog, then run the command again.
-- Windows may show one administrator prompt for the C++ Build Tools. Tell the person to accept it.
+- Windows shows one administrator prompt at the end of the install: it lets the person's other computers through Windows Firewall. Tell them to choose Yes. (A source build may show one more, for the C++ Build Tools.)
+- On first launch the app opens a short "Before You Start" sheet. On a Mac, tell the person to turn on UltraLinking under System Settings › Privacy & Security › Accessibility when asked.
 - Linux is not supported yet. Say so instead of improvising.
 - Success check: macOS has `UltraLinking Multi PC.app` in `/Applications` or `~/Applications` and an icon in the menu bar; Windows has `UltraLinking Multi PC` in the Start menu and an icon in the notification area.
 
@@ -35,11 +38,24 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 
 | Command | What it does |
 |---|---|
-| `ultralinking devices` | List the computers (mock data in this prototype) |
+| `ultralinking devices` | List this computer and the paired ones |
 | `ultralinking layout` | Print the saved arrangement, or `null` |
 | `ultralinking layout path` | Print where the arrangement file lives |
 | `ultralinking layout set <file>` (or `-` for stdin) | Replace the arrangement; the panel picks it up next time it opens |
+| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are |
+| `ultralinking found` | Computers nearby that are not paired yet |
+| `ultralinking stats` | Live pictures this computer is sending: frames per second, capture and encode time, how long the viewer takes to confirm each frame |
+| `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |
+| `ultralinking pair <id>` then `ultralinking pair code <code>` | The same in two steps: the first makes the code appear on the other computer, the second sends what the person reads to you |
+| `ultralinking pair preset <code> [minutes]` | Run on the computer that will be paired *to*, by its owner: pre-approves one pairing with this code (default 10 minutes, used once) |
+| `ultralinking perms` | Which system permissions each computer still lacks (accessibility, screenRecording, firewall) |
+| `ultralinking perm request <id> <kind>` | Make that computer show the system prompt or settings page for this permission; the person at that computer still has to allow it |
+| `ultralinking collab on\|off` | Turn shared control on or off |
+| `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
+| `ultralinking forget <id>` | Unpair a computer |
+
+Commands from `status` on talk to the running app over 127.0.0.1 with a token only the local user can read; if the app is not running they print `{"ok":false,"error":"notRunning"}`. Never pair a computer the person did not ask for, and never guess a code.
 
 Binary location: macOS `/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking` (or under `~/Applications`); Windows `%LOCALAPPDATA%\UltraLinking Multi PC\ultralinking.exe`.
 
-Planned, so agents can help people connect their computers: `pair <code>` to link a new computer, `collab on|off` to switch shared control on a running app, and an MCP server exposing the same actions. Until they exist, say so rather than guessing.
+Planned: an MCP server exposing the same actions.

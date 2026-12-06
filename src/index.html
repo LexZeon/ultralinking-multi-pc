@@ -13,15 +13,26 @@
       <div class="titlebar-space" data-tauri-drag-region></div>
       <h2 data-i18n="computers"></h2>
       <ul id="device-list" class="devices"></ul>
+      <button id="add-btn" class="add-btn"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5v10M5 10h10"/></svg><span data-i18n="addComputer"></span></button>
+      <div id="perm" class="perm" hidden>
+        <p data-i18n="permissionNeeded"></p>
+        <button id="perm-open" class="btn small" data-i18n="permissionOpen"></button>
+      </div>
       <div class="only-arrange">
         <button id="group-btn" class="btn group-btn" hidden data-i18n="group"></button>
+        <button id="size-btn" class="btn group-btn" hidden data-i18n="resetSize"></button>
         <p id="group-hint" class="hint" data-i18n="groupHint"></p>
         <h2 data-i18n="routes"></h2>
         <ul id="edges" class="edges"></ul>
         <p id="lonely-note" class="hint" hidden></p>
+        <div id="shared-note" class="shared-note" hidden></div>
       </div>
       <p class="hint only-overview" data-i18n="overviewNote"></p>
       <p class="note" id="mode-note"></p>
+      <label class="switch pref" data-i18n-title="prefBorderTip"><span data-i18n="prefBorder"></span>
+        <input type="checkbox" id="pref-border" role="switch" />
+        <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+      </label>
       <label class="lang"><span data-i18n="language"></span>
         <select id="lang"></select>
       </label>
@@ -38,7 +49,8 @@
           <h1 class="only-arrange" data-i18n="heading"></h1>
           <p class="only-arrange" data-i18n="sub"></p>
           <h1 class="only-overview" data-i18n="headingOverview"></h1>
-          <p class="only-overview" data-i18n="subOverview"></p>
+          <p class="only-overview live-sub-on" data-i18n="subOverview"></p>
+          <p class="only-overview live-sub-off"><span data-i18n="subOverviewOff"></span> <button id="live-cta" class="inline-cta" data-i18n="liveTurnOn"></button></p>
         </div>
         <label class="switch" data-i18n-title="collabTip">
           <span id="collab-label" data-i18n="collab"></span>
@@ -49,6 +61,8 @@
 
       <div id="stage" class="stage" data-i18n-aria="stage">
         <div class="map-tools glass" role="toolbar">
+          <button id="live-btn" class="live-btn only-overview" aria-pressed="false"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.75" y="4" width="14.5" height="10" rx="2.25"/><path d="M7.5 17h5"/><circle class="rec" cx="10" cy="9" r="1.6"/></svg><span></span></button>
+          <span class="tool-sep only-overview"></span>
           <button id="zoom-out" class="icon-btn" data-i18n-title="zoomOut" data-i18n-aria="zoomOut"><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
           <span id="zoom-level" class="zoom-level" aria-live="polite"></span>
           <button id="zoom-in" class="icon-btn" data-i18n-title="zoomIn" data-i18n-aria="zoomIn"><svg viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></svg></button>
@@ -69,6 +83,79 @@
         <button id="save" class="btn prominent only-arrange" data-i18n="save"></button>
       </footer>
     </section>
+  </div>
+
+  <!-- 添加电脑：附近的电脑 → 输入对方屏幕上的配对码 -->
+  <div id="add-sheet" class="scrim" hidden>
+    <div class="sheet glass" role="dialog" aria-modal="true" aria-labelledby="add-title">
+      <div id="add-pick">
+        <h3 id="add-title" data-i18n="addTitle"></h3>
+        <p class="sheet-sub" data-i18n="addHint"></p>
+        <ul id="found-list" class="found"></ul>
+        <p id="found-empty" class="searching"><span class="pulse"></span><span data-i18n="searching"></span></p>
+      </div>
+      <form id="add-code" hidden>
+        <h3 id="code-title"></h3>
+        <p class="sheet-sub" id="code-sub"></p>
+        <input id="code-input" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000 000" aria-labelledby="code-title" />
+        <p id="code-error" class="code-error" role="alert" hidden></p>
+        <div class="sheet-actions">
+          <button type="button" class="btn" id="code-cancel" data-i18n="cancel"></button>
+          <button type="submit" class="btn prominent" id="code-submit" data-i18n="pairSubmit" disabled></button>
+        </div>
+      </form>
+      <div class="sheet-actions" id="add-close-row">
+        <button type="button" class="btn" id="add-close" data-i18n="close"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 第一次打开：基础权限一次说清楚；可选功能（看屏等）在打开时再单独请求 -->
+  <div id="welcome-sheet" class="scrim" hidden>
+    <div class="sheet glass welcome" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+      <h3 id="welcome-title" data-i18n="welcomeTitle"></h3>
+      <p class="sheet-sub" data-i18n="welcomeSub"></p>
+      <ul class="perms">
+        <li class="only-mac" id="perm-ax">
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><rect x="3" y="5" width="14" height="10" rx="2.5"/><path d="M7 15v2M13 15v2"/></svg></span>
+          <span class="perm-text"><b data-i18n="permAx"></b><small data-i18n="permAxWhy"></small></span>
+          <span class="perm-state" id="perm-ax-state"></span>
+          <button class="btn small prominent" id="perm-ax-btn" data-i18n="permAllow"></button>
+        </li>
+        <li class="only-mac">
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5"/><path d="M3.5 10h13M10 3.5c2 2 2 11 0 13M10 3.5c-2 2-2 11 0 13"/></svg></span>
+          <span class="perm-text"><b data-i18n="permLan"></b><small data-i18n="permLanWhy"></small></span>
+        </li>
+        <li class="only-win">
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><path d="M10 3l6 2.5v4c0 3.5-2.6 6.2-6 7.5-3.4-1.3-6-4-6-7.5v-4z"/></svg></span>
+          <span class="perm-text"><b data-i18n="permFw"></b><small data-i18n="permFwWhy"></small></span>
+          <span class="perm-state" id="perm-fw-state"></span>
+          <button class="btn small prominent" id="perm-fw-btn" data-i18n="permAllow" hidden></button>
+        </li>
+        <li class="only-win">
+          <span class="perm-icon"><svg viewBox="0 0 20 20"><rect x="3" y="5" width="14" height="10" rx="2.5"/><path d="M7 15v2M13 15v2"/></svg></span>
+          <span class="perm-text"><b data-i18n="permInput"></b><small data-i18n="permInputWinWhy"></small></span>
+          <span class="perm-state ok" data-i18n="permNotNeeded"></span>
+        </li>
+      </ul>
+      <p class="sheet-foot left" data-i18n="welcomeOptional"></p>
+      <div class="sheet-actions">
+        <button type="button" class="btn prominent" id="welcome-done" data-i18n="welcomeDone"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 别的电脑请求配对：在本机屏幕上显示配对码 -->
+  <div id="code-sheet" class="scrim" hidden>
+    <div class="sheet glass" role="alertdialog" aria-modal="true" aria-labelledby="req-title">
+      <h3 id="req-title" data-i18n="pairRequest"></h3>
+      <p class="sheet-sub" id="req-sub"></p>
+      <p id="req-code" class="big-code" aria-live="assertive"></p>
+      <p class="sheet-foot" data-i18n="pairRequestFoot"></p>
+      <div class="sheet-actions">
+        <button type="button" class="btn" id="req-decline" data-i18n="pairDecline"></button>
+      </div>
+    </div>
   </div>
 
   <!-- 只在浏览器预览里出现：模拟系统托盘，桌面版用真的托盘 -->

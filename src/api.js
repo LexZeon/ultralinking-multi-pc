@@ -49,6 +49,17 @@ function stressDevices(n) {
   }));
 }
 
+// Windows 防火墙："ok" | "missing" | "blocked" | "notNeeded"
+export async function firewallStatus() {
+  if (inTauri) return tauri.core.invoke("firewall_status");
+  return "ok";
+}
+
+export async function fixFirewall() {
+  if (inTauri) return tauri.core.invoke("fix_firewall");
+  return "ok";
+}
+
 export async function loadLayout() {
   try {
     if (inTauri) return await tauri.core.invoke("load_layout");
@@ -93,4 +104,203 @@ export function onCollabModeChanged(cb) {
 // 告诉后端界面语言，托盘菜单跟着换
 export async function setLanguage(lang) {
   if (inTauri) return tauri.core.invoke("set_language", { lang });
+}
+
+// 所有电脑共用的偏好（语言、边框）：在一台上改，其他电脑跟着变
+export async function sharedPrefs() {
+  if (inTauri) return (await tauri.core.invoke("shared_prefs")) ?? {};
+  return {};
+}
+export async function setSharedPref(key, value) {
+  if (inTauri) return tauri.core.invoke("set_shared_pref", { key, value });
+}
+export function onPrefsChanged(cb) {
+  if (inTauri) tauri.event.listen("prefs-changed", (e) => cb(e.payload ?? {}));
+}
+
+// —— 真实连接（核心库）——
+// 浏览器预览里用一台假的「附近的电脑」演示配对流程
+
+const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }];
+const engineListeners = [];
+const emitPreview = (n) => setTimeout(() => engineListeners.forEach((cb) => cb(n)), 500);
+
+// 核心库的通知：devices / found / layout / pairCode / pairWaiting / pairDone / focus / controlledBy / permission
+export function onEngine(cb) {
+  if (inTauri) tauri.event.listen("engine", (e) => cb(e.payload));
+  else engineListeners.push(cb);
+}
+
+export async function foundDevices() {
+  if (inTauri) return tauri.core.invoke("found_devices");
+  return PREVIEW_FOUND.filter((f) => !MOCK_DEVICES.some((d) => d.id === f.id));
+}
+
+export async function engineStatus() {
+  if (inTauri) return tauri.core.invoke("engine_status");
+  return { collab: store.get(KEY_MODE) === "1", permission: true, input: true, focus: null, controlledBy: null };
+}
+
+export async function pairStart(id) {
+  if (inTauri) return tauri.core.invoke("pair_start", { id });
+  const f = PREVIEW_FOUND.find((x) => x.id === id);
+  emitPreview({ type: "pairWaiting", peer: f.name });
+}
+
+export async function pairCode(code) {
+  if (inTauri) return tauri.core.invoke("pair_code", { code });
+  const f = PREVIEW_FOUND[0];
+  if (code.length !== 6) return emitPreview({ type: "pairDone", ok: false, peer: f.name, reason: "wrongCode" });
+  MOCK_DEVICES.push({ ...f, online: true, local: false, displays: [{ id: "1", name: "Display 1", width: 2560, height: 1600, x: 0, y: 0, physicalMm: [345, 215] }] });
+  emitPreview({ type: "pairDone", ok: true, peer: f.name });
+  emitPreview({ type: "devices" });
+}
+
+export async function pairCancel() {
+  if (inTauri) return tauri.core.invoke("pair_cancel");
+}
+
+export async function forgetDevice(id) {
+  if (inTauri) return tauri.core.invoke("forget_device", { id });
+  const i = MOCK_DEVICES.findIndex((d) => d.id === id);
+  if (i >= 0) MOCK_DEVICES.splice(i, 1);
+  emitPreview({ type: "devices" });
+}
+
+// 地图总览：键鼠直接交给这台电脑（不要求挨着）
+export async function takeControl(id) {
+  if (inTauri) return tauri.core.invoke("take_control", { id });
+}
+
+export async function openPermissionSettings() {
+  if (inTauri) return tauri.core.invoke("open_permission_settings");
+}
+
+// —— 第一次打开：基础权限引导 ——
+export async function needsOnboarding() {
+  if (inTauri) return tauri.core.invoke("needs_onboarding");
+  return store.get("ul.onboarded") !== "1";
+}
+export async function requestPermissions() {
+  if (inTauri) return tauri.core.invoke("request_permissions");
+}
+// 请某台电脑（可以是本机）弹出权限授权：accessibility / screenRecording / firewall
+export async function requestPerm(dev, kind) {
+  if (inTauri) return tauri.core.invoke("request_perm", { dev, kind });
+}
+export async function refreshPerms() {
+  if (inTauri) return tauri.core.invoke("refresh_perms");
+}
+export async function finishOnboarding() {
+  if (inTauri) return tauri.core.invoke("finish_onboarding");
+  store.set("ul.onboarded", "1");
+}
+
+// —— 看屏（总览的实时画面） ——
+// 每帧：head = { dev, display, seq, w, h, region, cursor }，blob = JPEG
+export function subscribeFrames(cb) {
+  if (inTauri) {
+    const ch = new tauri.core.Channel();
+    ch.onmessage = (msg) => {
+      const buf = msg instanceof ArrayBuffer ? new Uint8Array(msg) : ArrayBuffer.isView(msg) ? new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength) : new Uint8Array(msg);
+      const n = buf[0] | (buf[1] << 8);
+      const head = JSON.parse(new TextDecoder().decode(buf.subarray(2, 2 + n)));
+      cb(head, new Blob([buf.subarray(2 + n)], { type: "image/jpeg" }));
+    };
+    tauri.core.invoke("subscribe_frames", { channel: ch });
+    return;
+  }
+  previewFrames.cb = cb;
+}
+export async function watchScreen(dev, display, want) {
+  if (inTauri) return tauri.core.invoke("watch_screen", { dev, display, want });
+  previewWatch(dev, display, want);
+}
+export async function unwatchScreen(dev, display) {
+  if (inTauri) return tauri.core.invoke("unwatch_screen", { dev, display });
+  previewFrames.watching.delete(`${dev}/${display}`);
+}
+export async function frameAck(dev, display) {
+  if (inTauri) return tauri.core.invoke("frame_ack", { dev, display });
+}
+// 在总览画面上直接操作：{type:"point",display,nx,ny} / {type:"button",b,down} / {type:"wheel",dx,dy} / {type:"key",hid,down} / {type:"end"}
+export async function viewInput(dev, input) {
+  if (inTauri) return tauri.core.invoke("view_input", { dev, input });
+  if (input.type === "point") previewFrames.cursor[dev] = [input.nx, input.ny];
+}
+export async function screenPermission(prompt) {
+  if (inTauri) return tauri.core.invoke("screen_permission", { prompt });
+  return true;
+}
+// 被看、被操控时屏幕四周的蓝色边框（默认关）
+export async function getBorderPref() {
+  if (inTauri) return tauri.core.invoke("get_border_pref");
+  return store.get("ul.border") === "1";
+}
+export async function setBorderPref(on) {
+  if (inTauri) return tauri.core.invoke("set_border_pref", { on });
+  store.set("ul.border", on ? "1" : "0");
+}
+export async function relaunch() {
+  if (inTauri) return tauri.core.invoke("relaunch");
+}
+export async function openScreenSettings() {
+  if (inTauri) return tauri.core.invoke("open_screen_settings");
+}
+
+// 浏览器预览：没有真的电脑，画一幅会动的「桌面」代替（窗口、时钟、光标），按请求的区域和大小出图
+const previewFrames = { cb: null, watching: new Map(), cursor: {}, timer: 0 };
+function previewWatch(dev, display, want) {
+  previewFrames.watching.set(`${dev}/${display}`, { dev, display, want });
+  if (previewFrames.timer) return;
+  previewFrames.timer = setInterval(async () => {
+    for (const w of [...previewFrames.watching.values()]) {
+      const d = MOCK_DEVICES.find((x) => x.id === w.dev) ?? stressDevices(1)[0];
+      const s = d.displays.find((x) => x.id === w.display) ?? d.displays[0];
+      const blob = await fakeDesktop(d, s, w.want, previewFrames.cursor[w.dev]);
+      const r = w.want.region ?? [0, 0, 1, 1];
+      const k = Math.min(w.want.maxW / (s.width * r[2]), w.want.maxH / (s.height * r[3]), 1);
+      previewFrames.cb?.({ dev: w.dev, display: w.display, seq: 0, w: Math.round(s.width * r[2] * k), h: Math.round(s.height * r[3] * k), region: w.want.region, cursor: previewFrames.cursor[w.dev] ?? [0.62, 0.48] }, blob);
+    }
+  }, 200);
+}
+
+async function fakeDesktop(d, s, want, cursor) {
+  const r = want.region ?? [0, 0, 1, 1];
+  const k = Math.min(want.maxW / (s.width * r[2]), want.maxH / (s.height * r[3]), 1);
+  const W = Math.max(1, Math.round(s.width * r[2] * k));
+  const H = Math.max(1, Math.round(s.height * r[3] * k));
+  const c = new OffscreenCanvas(W, H);
+  const g = c.getContext("2d");
+  // 整块屏的坐标系：先移到所看的区域
+  const S = W / (s.width * r[2]);
+  g.scale(S, S);
+  g.translate(-r[0] * s.width, -r[1] * s.height);
+  const hue = (d.id.length * 47 + s.width) % 360;
+  const bg = g.createLinearGradient(0, 0, s.width, s.height);
+  bg.addColorStop(0, `hsl(${hue} 60% 72%)`);
+  bg.addColorStop(1, `hsl(${(hue + 60) % 360} 55% 48%)`);
+  g.fillStyle = bg;
+  g.fillRect(0, 0, s.width, s.height);
+  const u = s.width / 100;
+  const win = (x, y, w, h, title) => {
+    g.fillStyle = "rgba(0,0,0,.18)";
+    g.fillRect(x * u + u * 0.4, y * u + u * 0.6, w * u, h * u);
+    g.fillStyle = "#fbfbfd";
+    g.fillRect(x * u, y * u, w * u, h * u);
+    g.fillStyle = "#ececf0";
+    g.fillRect(x * u, y * u, w * u, 3 * u);
+    g.fillStyle = "#333";
+    g.font = `${1.5 * u}px -apple-system, Segoe UI, sans-serif`;
+    g.fillText(title, (x + 1.5) * u, (y + 2) * u);
+    g.fillStyle = "#c9c9d1";
+    for (let i = 0; i < Math.floor(h / 3) - 2; i++) g.fillRect((x + 2) * u, (y + 5.5 + i * 2.6) * u, (w - 4 - ((i * 7) % 11)) * u, 0.9 * u);
+  };
+  win(8, 8, 46, 30, d.name);
+  win(40, 20, 50, 32, d.os === "macos" ? "Finder" : "Explorer");
+  const now = new Date();
+  g.fillStyle = "rgba(255,255,255,.9)";
+  g.font = `200 ${6 * u}px -apple-system, Segoe UI, sans-serif`;
+  g.fillText(now.toLocaleTimeString(), 6 * u, (s.height / u - 6) * u);
+  return c.convertToBlob({ type: "image/jpeg", quality: 0.8 });
 }

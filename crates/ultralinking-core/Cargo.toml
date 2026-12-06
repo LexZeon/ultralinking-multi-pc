@@ -1,0 +1,50 @@
+[package]
+name = "ultralinking-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "UltraLinking Multi PC core: discovery, pairing, encrypted links, edge crossing, input capture and injection"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+snow = { version = "0.10", default-features = false, features = ["default-resolver", "std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+spake2 = "0.4"
+sha2 = "0.10"
+getrandom = "0.2"
+mdns-sd = "0.13"
+if-addrs = "0.13"
+socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+arboard = { version = "3", default-features = false }
+log = "0.4"
+jpeg-encoder = "0.7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Devices_Display",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_HiDpi",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+] }
+
+# 看屏：DXGI 桌面复制（GPU 直接给出整块屏，画面没变时几乎零开销）
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
