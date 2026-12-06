@@ -161,6 +161,8 @@ pub struct Status {
     pub controlled_by: Option<String>,
     pub port: u16,
     pub pairing: Option<String>,
+    /// 钩子诊断：收到的键数、Esc 次数、最近一次 Esc 的修饰键（1 Ctrl 2 Alt 4 Shift 8 Win）、急停是否在拦
+    pub hook: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -223,7 +225,15 @@ impl Handle {
         self.shared.lock().unwrap().layout.clone()
     }
     pub fn status(&self) -> Status {
-        self.shared.lock().unwrap().status.clone()
+        let mut s = self.shared.lock().unwrap().status.clone();
+        use std::sync::atomic::Ordering::Relaxed;
+        s.hook = Some(serde_json::json!({
+            "keys": crate::input::KEYS_SEEN.load(Relaxed),
+            "esc": crate::input::ESC_SEEN.load(Relaxed),
+            "escMods": crate::input::ESC_MODS.load(Relaxed),
+            "escWatch": crate::input::ESC_WATCH.load(Relaxed),
+        }));
+        s
     }
     pub fn set_collab(&self, on: bool) {
         self.cmd(Cmd::SetCollab(on))
@@ -837,6 +847,7 @@ impl Engine {
             controlled_by: self.controlled_by.clone(),
             port: self.port,
             pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
+            hook: None,
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;

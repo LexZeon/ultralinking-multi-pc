@@ -114,6 +114,13 @@ struct Held {
     pass_up: HashSet<u16>,
 }
 
+/// 钩子诊断（`ultralinking status` 里的 hook）：钩子真的收到键了吗、急停有没有在拦
+pub static KEYS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ESC_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 最近一次按下 Esc 时按着的修饰键：bit0 Ctrl、bit1 Alt、bit2 Shift、bit3 Win
+pub static ESC_MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static ESC_WATCH: AtomicBool = AtomicBool::new(false);
+
 pub struct Hub {
     grabbed: AtomicBool,
     zones: RwLock<Vec<Zone>>,
@@ -153,6 +160,7 @@ impl Hub {
 
     pub fn set_esc_watch(&self, on: bool) {
         self.esc_watch.store(on, Ordering::Release);
+        ESC_WATCH.store(on, Ordering::Relaxed);
     }
 
     pub fn grabbed(&self) -> bool {
@@ -304,6 +312,16 @@ impl Hub {
             h.down.insert(code);
         } else {
             h.down.remove(&code);
+        }
+        KEYS_SEEN.fetch_add(1, Ordering::Relaxed);
+        if down && code == keymap::ESC {
+            ESC_SEEN.fetch_add(1, Ordering::Relaxed);
+            let has = |a: u16, b: u16| h.down.contains(&a) || h.down.contains(&b);
+            let m = has(keymap::L_CTRL, keymap::R_CTRL) as u8
+                | (has(keymap::L_ALT, keymap::R_ALT) as u8) << 1
+                | (has(keymap::L_SHIFT, keymap::R_SHIFT) as u8) << 2
+                | (has(keymap::L_GUI, keymap::R_GUI) as u8) << 3;
+            ESC_MODS.store(m, Ordering::Relaxed);
         }
         if !self.grabbed() {
             if down && code == keymap::ESC && self.esc_watch.load(Ordering::Acquire) {

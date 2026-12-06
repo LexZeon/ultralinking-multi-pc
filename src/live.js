@@ -288,6 +288,12 @@ function buildViewer() {
   c.addEventListener("wheel", onWheel, { passive: false });
   c.addEventListener("keydown", onKey);
   c.addEventListener("keyup", onKey);
+  // 焦点在大图的按钮上（刚点过「查看」「操作」）时，Esc 也能回到总览
+  $("viewer").addEventListener("keydown", (e) => {
+    if (e.target === c || e.key !== "Escape" || e.ctrlKey || e.altKey || viewer.mode === "operate") return;
+    e.preventDefault();
+    close();
+  });
   c.addEventListener("blur", endOperate);
   window.addEventListener("blur", endOperate);
   new ResizeObserver(() => viewer.open && (layout(), drawViewer())).observe(v);

@@ -734,3 +734,25 @@ async fn computers_introduce_each_other_and_share_prefs() {
         n.h.shutdown();
     }
 }
+
+/// 大图切到「操作」后（还没动鼠标），Ctrl+Alt+Esc 被钩子拦下，界面收到 ViewEnded released
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn emergency_stop_armed_in_operate_mode() {
+    use ultralinking_core::engine::ViewInput;
+    use ultralinking_core::keymap;
+    let a = node("A", tmpdir("ea"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("eb"), vec![disp("7", 1600, 1000, 0, 0, 1.0)]).await;
+    let bid = b.h.status().id;
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+    let hub = a.v.hub().expect("A 的钩子");
+    // 没进「操作」：不拦
+    hub.on_key(keymap::L_CTRL, true);
+    hub.on_key(keymap::L_ALT, true);
+    assert!(!hub.on_key(keymap::ESC, true));
+    hub.on_key(keymap::ESC, false);
+    a.h.view_input(&bid, ViewInput::Arm { on: true });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(hub.on_key(keymap::ESC, true), "进了「操作」应该拦下");
+    until("界面收到急停", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ViewEnded { reason, .. } if reason == "released"))).await;
+}
