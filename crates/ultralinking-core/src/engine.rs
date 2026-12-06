@@ -65,6 +65,8 @@ pub enum Notice {
     Devices,
     /// 别的电脑开 / 关了协同，本机跟着变了（托盘和界面要更新）
     Collab { on: bool },
+    /// 别的电脑改了共用偏好（语言、边框）：本机跟着变
+    Prefs,
     /// 没能把「给别的电脑用」的屏从桌面上摘掉（比如只剩这一块屏）
     ParkFailed,
     /// 显示器还不知道本机是哪一路输入：请用户按一下显示器的输入按钮切过来（done=false）；记住了（done=true）
@@ -169,9 +171,11 @@ struct Shared {
     status: Status,
     sink: Option<FrameSink>,
     edges: Vec<serde_json::Value>,
+    prefs: serde_json::Value,
 }
 
 enum Cmd {
+    SetPref(String, serde_json::Value),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
     /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
@@ -223,6 +227,20 @@ impl Handle {
     }
     pub fn set_collab(&self, on: bool) {
         self.cmd(Cmd::SetCollab(on))
+    }
+    /// 所有电脑共用的偏好（界面语言 "lang"、边框 "border"…）
+    pub fn prefs(&self) -> serde_json::Value {
+        self.shared.lock().unwrap().prefs.clone()
+    }
+    /// 改一项共用偏好，同步给所有电脑
+    pub fn set_pref(&self, key: &str, value: serde_json::Value) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if let Some(o) = s.prefs.as_object_mut() {
+                o.insert(key.into(), value.clone());
+            }
+        }
+        self.cmd(Cmd::SetPref(key.into(), value))
     }
     /// 面板保存排列。引擎加上版本号、存盘、同步给其他电脑
     pub fn set_layout(&self, v: serde_json::Value) {
@@ -418,6 +436,10 @@ struct Engine {
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
+    /// 所有电脑共用的偏好（prefs.json：{"rev":…, "lang":…, "border":…}）
+    prefs: serde_json::Value,
+    /// 「忘掉」的电脑和时间：传给其他电脑，免得被别的电脑又介绍回来
+    forgotten: HashMap<String, u64>,
     permission: bool,
     input_ok: bool,
 
@@ -530,6 +552,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         std::fs::read_to_string(cfg.dir.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let collab = settings.get("collab").and_then(|v| v.as_bool()).unwrap_or(false);
     let collab_rev = settings.get("collabRev").and_then(|v| v.as_u64()).unwrap_or(0);
+    let read_json = |f: &str| std::fs::read(cfg.dir.join(f)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let prefs = read_json("prefs.json").filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
+    let forgotten: HashMap<String, u64> = read_json("forgotten.json").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let trusted = store.peers().into_iter().map(|p| (p.id.clone(), p)).collect();
 
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -556,6 +581,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         parked,
         collab,
         collab_rev,
+        prefs,
+        forgotten,
         permission: false,
         input_ok: false,
         hub,
@@ -761,6 +788,7 @@ impl Engine {
 
     // —— 快照给界面 ——
     fn publish(&self) {
+        self.shared.lock().unwrap().prefs = self.prefs.clone();
         let mut devices = vec![DeviceView {
             id: self.me.id.clone(),
             name: self.me.name.clone(),
@@ -1121,6 +1149,17 @@ impl Engine {
     fn on_cmd(&mut self, c: Cmd) {
         match c {
             Cmd::SetCollab(on) => self.set_collab_everywhere(on),
+            Cmd::SetPref(k, v) => {
+                let rev = now_ms().max(self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0) + 1);
+                if let Some(o) = self.prefs.as_object_mut() {
+                    o.insert(k, v);
+                    o.insert("rev".into(), rev.into());
+                }
+                self.save_prefs();
+                let m = Msg::Prefs { rev, json: self.prefs.to_string() };
+                self.broadcast(VERSION_COLLAB, m);
+                self.publish();
+            }
             Cmd::SetLayout(mut v) => {
                 self.rev = now_ms().max(self.rev + 1);
                 if let Some(o) = v.as_object_mut() {
@@ -1162,6 +1201,10 @@ impl Engine {
             Cmd::PairCode(code) => self.pair_enter_code(code),
             Cmd::PairCancel => self.pair_cancel_inner(),
             Cmd::Forget(id) => {
+                // 记下来并告诉其他电脑：它们也一起忘掉，也不会再把它介绍回来
+                self.forgotten.insert(id.clone(), now_ms());
+                self.save_forgotten();
+                self.share_peers();
                 if self.trusted.remove(&id).is_some() {
                     self.save_peers();
                     if let Some(c) = self.sessions.get(&id).copied() {
@@ -1253,6 +1296,88 @@ impl Engine {
             }
             Cmd::Seen(s) => self.on_seen(s),
             Cmd::Shutdown => {}
+        }
+    }
+
+    fn broadcast(&self, min_version: u16, m: Msg) {
+        for &cid in self.sessions.values() {
+            if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= min_version) {
+                let _ = c.tx.send(m.clone());
+            }
+        }
+    }
+
+    fn save_prefs(&self) {
+        let _ = std::fs::write(self.cfg.dir.join("prefs.json"), self.prefs.to_string());
+    }
+
+    fn save_forgotten(&self) {
+        let _ = std::fs::write(self.cfg.dir.join("forgotten.json"), serde_json::to_vec(&self.forgotten).unwrap_or_default());
+    }
+
+    fn peers_msg(&self) -> Msg {
+        let peers = self
+            .trusted
+            .values()
+            .map(|p| crate::proto::PeerIntro { id: p.id.clone(), name: p.name.clone(), os: p.os.clone(), public: p.public.clone(), addrs: p.addrs.clone(), paired_at: p.paired_at })
+            .collect();
+        Msg::Peers { peers, forgotten: self.forgotten.iter().map(|(k, v)| (k.clone(), *v)).collect() }
+    }
+
+    /// 把本机认识的电脑告诉所有连着的电脑
+    fn share_peers(&self) {
+        self.broadcast(VERSION_COLLAB, self.peers_msg());
+    }
+
+    /// 别的电脑介绍来的电脑：公钥和 id 对得上才收；本机忘掉过的（比介绍的那次配对更晚）不收
+    fn on_peers(&mut self, from: &str, peers: Vec<crate::proto::PeerIntro>, forgotten: Vec<(String, u64)>) {
+        let mut changed = false;
+        for (id, t) in forgotten {
+            if id == self.me.id {
+                continue;
+            }
+            if self.forgotten.get(&id).is_none_or(|&mine| t > mine) {
+                self.forgotten.insert(id.clone(), t);
+                self.save_forgotten();
+            }
+            if self.trusted.get(&id).is_some_and(|p| p.paired_at < t) {
+                self.trusted.remove(&id);
+                if let Some(c) = self.sessions.get(&id).copied() {
+                    self.close(c);
+                }
+                changed = true;
+            }
+        }
+        for p in peers {
+            if p.id == self.me.id || p.id == from || self.trusted.contains_key(&p.id) {
+                continue;
+            }
+            match self.forgotten.get(&p.id) {
+                Some(&t) if t >= p.paired_at => continue,
+                Some(_) => {
+                    // 忘掉之后又重新配对过
+                    self.forgotten.remove(&p.id);
+                    self.save_forgotten();
+                }
+                None => {}
+            }
+            let Some(key) = crate::store::unhex(&p.public) else { continue };
+            if device_id(&key) != p.id {
+                continue;
+            }
+            log::info!("{} 介绍了 {}", self.name_of(from), p.name);
+            self.trusted.insert(
+                p.id.clone(),
+                PeerRecord { id: p.id.clone(), name: p.name, os: p.os, public: p.public, displays: vec![], addrs: p.addrs, paired_at: p.paired_at.max(1), last_seen: 0 },
+            );
+            self.next_try.insert(p.id, (Instant::now(), Duration::from_millis(250)));
+            changed = true;
+        }
+        if changed {
+            self.save_peers();
+            self.share_peers();
+            self.refresh_zones();
+            self.notify(Notice::Devices);
         }
     }
 
@@ -1376,8 +1501,14 @@ impl Engine {
         if conn.version >= VERSION_PERMS {
             let _ = conn.tx.send(Msg::Perms(self.my_perms.clone()));
         }
-        if conn.version >= VERSION_COLLAB && self.collab_rev > 0 {
-            let _ = conn.tx.send(Msg::Collab { on: self.collab, rev: self.collab_rev });
+        if conn.version >= VERSION_COLLAB {
+            if self.collab_rev > 0 {
+                let _ = conn.tx.send(Msg::Collab { on: self.collab, rev: self.collab_rev });
+            }
+            if let Some(rev) = self.prefs.get("rev").and_then(|r| r.as_u64()) {
+                let _ = conn.tx.send(Msg::Prefs { rev, json: self.prefs.to_string() });
+            }
+            let _ = conn.tx.send(self.peers_msg());
         }
         self.conns.insert(up.conn, conn);
         self.sessions.insert(peer.clone(), up.conn);
@@ -1419,6 +1550,20 @@ impl Engine {
                 let now = self.epoch.elapsed().as_micros() as u64;
                 c.rtt = Some(now.saturating_sub(t) as f32 / 1000.0);
             }
+            Msg::Prefs { rev, json } => {
+                let mine = self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
+                if rev > mine {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                        if v.is_object() {
+                            self.prefs = v;
+                            self.save_prefs();
+                            self.publish();
+                            self.notify(Notice::Prefs);
+                        }
+                    }
+                }
+            }
+            Msg::Peers { peers, forgotten } => self.on_peers(&peer, peers, forgotten),
             Msg::Collab { on, rev } => {
                 if rev > self.collab_rev {
                     self.collab_rev = rev;
@@ -1980,6 +2125,11 @@ impl Engine {
         };
         self.trusted.insert(ps.peer.clone(), rec);
         self.save_peers();
+        // 重新配对过的电脑不再算「忘掉」；告诉其他电脑多了一台
+        if self.forgotten.remove(&ps.peer).is_some() {
+            self.save_forgotten();
+        }
+        self.share_peers();
         // 只由发起方（用户正坐在前面输码的那台）摆放新电脑，避免两边各摆一次、互相覆盖
         if ps.initiator {
             self.place_new(&ps.peer);

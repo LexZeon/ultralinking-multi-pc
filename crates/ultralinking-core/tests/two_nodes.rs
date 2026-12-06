@@ -709,3 +709,28 @@ async fn collab_switch_is_shared() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn computers_introduce_each_other_and_share_prefs() {
+    // A 和 B 配对、A 和 C 配对：B 和 C 不用再配对就互相认识；改语言、边框，所有电脑一起变；忘掉一台，大家一起忘
+    let a = node("A", tmpdir("ia"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("ib"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let c = node("C", tmpdir("ic"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    a.notes.lock().unwrap().clear();
+    pair(&a, &c).await;
+    let (bid, cid) = (b.h.status().id, c.h.status().id);
+    until("B 认识 C 并连上", || b.h.devices().iter().any(|d| d.id == cid && d.online)).await;
+    until("C 认识 B 并连上", || c.h.devices().iter().any(|d| d.id == bid && d.online)).await;
+    b.h.set_pref("lang", serde_json::json!("ja"));
+    until("C 的语言跟着变", || c.h.prefs().get("lang").and_then(|v| v.as_str()) == Some("ja")).await;
+    until("C 收到通知", || c.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::Prefs))).await;
+    until("A 的语言跟着变", || a.h.prefs().get("lang").and_then(|v| v.as_str()) == Some("ja")).await;
+    a.h.forget(&cid);
+    until("B 也忘掉 C", || !b.h.devices().iter().any(|d| d.id == cid)).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!a.h.devices().iter().any(|d| d.id == cid), "不会被介绍回来");
+    for n in [a, b, c] {
+        n.h.shutdown();
+    }
+}

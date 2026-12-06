@@ -1035,14 +1035,26 @@ async function setupLang() {
   await loadLocales();
   const sel = $("lang");
   sel.replaceChildren(...Object.entries(languages()).map(([k, v]) => new Option(v, k)));
+  // 在别的电脑上选过语言：这台也用它
+  const shared = await api.sharedPrefs();
+  if (shared.lang && languages()[shared.lang] && shared.lang !== lang) setLang(shared.lang);
   sel.value = lang;
   apply();
   api.setLanguage(lang); // 面板记住的语言可能和系统不同，托盘以面板为准
-  sel.addEventListener("change", () => {
-    setLang(sel.value);
-    api.setLanguage(sel.value); // 托盘菜单跟着换
+  const relang = (l) => {
+    setLang(l);
+    sel.value = lang;
+    api.setLanguage(lang); // 托盘菜单跟着换
     render();
     setCollab(collab, false);
+  };
+  sel.addEventListener("change", () => {
+    relang(sel.value);
+    api.setSharedPref("lang", lang); // 所有电脑一起换
+  });
+  api.onPrefsChanged((p) => {
+    if (p.lang && languages()[p.lang] && p.lang !== lang) relang(p.lang);
+    if (typeof p.border === "boolean") $("pref-border").checked = p.border;
   });
 }
 

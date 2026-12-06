@@ -106,6 +106,18 @@ export async function setLanguage(lang) {
   if (inTauri) return tauri.core.invoke("set_language", { lang });
 }
 
+// 所有电脑共用的偏好（语言、边框）：在一台上改，其他电脑跟着变
+export async function sharedPrefs() {
+  if (inTauri) return (await tauri.core.invoke("shared_prefs")) ?? {};
+  return {};
+}
+export async function setSharedPref(key, value) {
+  if (inTauri) return tauri.core.invoke("set_shared_pref", { key, value });
+}
+export function onPrefsChanged(cb) {
+  if (inTauri) tauri.event.listen("prefs-changed", (e) => cb(e.payload ?? {}));
+}
+
 // —— 真实连接（核心库）——
 // 浏览器预览里用一台假的「附近的电脑」演示配对流程
 

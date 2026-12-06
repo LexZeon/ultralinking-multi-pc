@@ -160,12 +160,47 @@ fn get_border_pref(app: AppHandle) -> bool {
 
 #[tauri::command]
 fn set_border_pref(app: AppHandle, on: bool) {
+    apply_border(&app, on);
+    // 所有电脑共用这个偏好
+    if let Some(e) = engine(&app) {
+        e.set_pref("border", serde_json::Value::Bool(on));
+    }
+}
+
+fn apply_border(app: &AppHandle, on: bool) {
     app.state::<AppState>().border.store(on, std::sync::atomic::Ordering::Relaxed);
-    if let Some(m) = border_marker(&app) {
+    if let Some(m) = border_marker(app) {
         let _ = if on { std::fs::write(&m, b"1") } else { std::fs::remove_file(&m) };
     }
     let h = app.clone();
     let _ = app.run_on_main_thread(move || border::update(&h, None));
+}
+
+/// 所有电脑共用的偏好（语言、边框）
+#[tauri::command]
+fn shared_prefs(app: AppHandle) -> serde_json::Value {
+    engine(&app).map(|e| e.prefs()).unwrap_or_else(|| serde_json::json!({}))
+}
+
+#[tauri::command]
+fn set_shared_pref(app: AppHandle, key: String, value: serde_json::Value) {
+    if let Some(e) = engine(&app) {
+        e.set_pref(&key, value);
+    }
+}
+
+/// 别的电脑改了共用偏好：本机跟着变（托盘语言、边框开关），再告诉面板
+fn apply_shared_prefs(app: &AppHandle) {
+    let Some(p) = engine(app).map(|e| e.prefs()) else { return };
+    if let Some(on) = p.get("border").and_then(|v| v.as_bool()) {
+        if on != border_on(app) {
+            apply_border(app, on);
+        }
+    }
+    if let Some(l) = p.get("lang").and_then(|v| v.as_str()) {
+        set_language(app.clone(), l.to_string());
+    }
+    let _ = app.emit("prefs-changed", p);
 }
 
 fn onboarded_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
@@ -360,6 +395,7 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PermRequested { .. } => show_panel(&h),
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
+            Notice::Prefs => apply_shared_prefs(&h),
             _ => {}
         });
         let _ = handle.emit("engine", n);
@@ -472,6 +508,8 @@ pub fn run() {
             relaunch,
             get_border_pref,
             set_border_pref,
+            shared_prefs,
+            set_shared_pref,
             firewall_status,
             fix_firewall,
             request_perm,
@@ -505,6 +543,18 @@ pub fn run() {
                 Err(e) => eprintln!("核心启动失败：{e}"),
             }
             let collab = engine(app.handle()).map(|e| e.status().collab).unwrap_or(false);
+            // 共用偏好：别的电脑上选过的语言、边框开关，这台一打开就照着来
+            if let Some(p) = engine(app.handle()).map(|e| e.prefs()) {
+                if let Some(on) = p.get("border").and_then(|v| v.as_bool()) {
+                    app.state::<AppState>().border.store(on, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(m) = border_marker(app.handle()) {
+                        let _ = if on { std::fs::write(&m, b"1") } else { std::fs::remove_file(&m) };
+                    }
+                }
+                if let Some(l) = p.get("lang").and_then(|v| v.as_str()) {
+                    *app.state::<AppState>().lang.lock().unwrap() = i18n::normalize(l);
+                }
+            }
 
             let l = app.state::<AppState>().lang.lock().unwrap().clone();
             let toggle = CheckMenuItem::with_id(app, "toggle", i18n::t(&l, "trayCollab"), true, collab, None::<&str>)?;

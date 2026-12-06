@@ -77,6 +77,23 @@ pub enum Msg {
     // —— 协同开关（所有配对的电脑一起开关）——
     /// rev：改动时间（毫秒），大的为准；连上时也互发一次，离线时错过的改动会补上
     Collab { on: bool, rev: u64 },
+    /// 共用的偏好（界面语言、被看时的边框……），JSON 对象原文。rev 大的为准
+    Prefs { rev: u64, json: String },
+    /// 本机认识的其他电脑，和「忘掉」的记录（id，时间毫秒）。
+    /// 你的几台电脑只要有一台和新电脑配对过，其他几台就互相认识，不用两两配对
+    Peers { peers: Vec<PeerIntro>, forgotten: Vec<(String, u64)> },
+}
+
+/// 介绍一台电脑：公钥决定 id（id = 公钥哈希），换不了钥匙就冒充不了
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PeerIntro {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub public: String,
+    pub addrs: Vec<String>,
+    /// 配对的时间：比「忘掉」更晚就是重新配对过，照收
+    pub paired_at: u64,
 }
 
 impl Msg {
