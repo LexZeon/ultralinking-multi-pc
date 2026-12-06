@@ -135,6 +135,7 @@ try_release() {
   say "查找 $REPO 的安装包…"
   local want="aarch64"; [ "$ARCH" = "x86_64" ] && want="x64"
   local only="${ULTRALINKING_RELEASE:-}" json found="" url auth=()
+  only="$(printf '%s' "$only" | tr -d '[:space:]')"
   json="$(mktemp)"
   # 正式版：公开的 latest。指定了某一版（测试用）就跳过，直接去列表里找
   if [ -z "$only" ]; then

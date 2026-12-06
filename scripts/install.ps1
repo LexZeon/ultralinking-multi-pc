@@ -98,7 +98,10 @@ function Try-Release {
     $h = @{ 'User-Agent' = 'ultralinking-installer'; 'Accept' = 'application/vnd.github+json' }
     $pattern = if ($IsArm) { '_arm64-setup\.exe$' } else { '_x64-setup\.exe$' }
     $asset = $null
+    # 指定的版本去掉首尾空格（cmd 里 `set X=build.31 && ...` 会把空格带进来）
+    $want = "$env:ULTRALINKING_RELEASE".Trim()
     try {
+      if ($want) { throw 'skip latest' }
       $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers $h
       $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
     } catch {}
@@ -112,14 +115,16 @@ function Try-Release {
         $rels = @(Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $h) |
                 ForEach-Object { $_ } | Sort-Object { [datetime]$_.created_at } -Descending
         # 测试时可以指定某一版：ULTRALINKING_RELEASE=build.16（名字或标签里含这段即可）
-        if ($env:ULTRALINKING_RELEASE) { $rels = @($rels | Where-Object { $_.name -like "*$($env:ULTRALINKING_RELEASE)*" -or $_.tag_name -like "*$($env:ULTRALINKING_RELEASE)*" }) }
+        if ($want) { $rels = @($rels | Where-Object { $_.name -like "*$want*" -or $_.tag_name -like "*$want*" }) }
         foreach ($r in $rels) {
           $asset = $r.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
           if ($asset) { Say "使用 $($r.name)"; break }
         }
       }
     }
-    if (-not $asset) { Say '还没有可用的安装包，改为从源码编译。'; return $false }
+    if (-not $asset -and $want) { Fail "没找到名字里含 $want 的安装包。" }
+    # 没有安装包时不自动从源码编译（那要装 Node、Rust 和 C++ 编译工具）：要编译得明确设 ULTRALINKING_FROM_SOURCE=1
+    if (-not $asset) { Fail '还没有可用的安装包。要从源码编译，设置 ULTRALINKING_FROM_SOURCE=1 再运行。' }
     # 下到「下载」文件夹（不在 AppData 里，容器外的安装程序才看得到），装完删掉
     $dl = Join-Path $env:USERPROFILE 'Downloads'
     if (-not (Test-Path $dl)) { $dl = $env:USERPROFILE }

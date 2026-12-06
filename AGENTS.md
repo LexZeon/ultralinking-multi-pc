@@ -13,7 +13,7 @@ If the one-line command fails with 404, the repository is still private: clone i
 What the script does, so you can explain it or recover from a failure:
 
 1. Downloads the prebuilt installer for this OS and CPU (Windows x64 or ARM64, macOS universal) from GitHub Releases. While the repository is private it signs in with the computer's git credentials and also accepts test builds.
-2. Only if no installer exists, builds from source: installs what is missing (macOS: Rust via rustup in the user's home, Node via Homebrew; Windows: Git, Node LTS, Rustup and the MSVC C++ Build Tools via winget), runs `npm install` and `npx tauri build`.
+2. Only with `ULTRALINKING_FROM_SOURCE=1` (Windows stops with a message when no installer exists; macOS still builds from source as a last resort), builds from source: installs what is missing (macOS: Rust via rustup in the user's home, Node via Homebrew; Windows: Git, Node LTS, Rustup and the MSVC C++ Build Tools via winget), runs `npm install` and `npx tauri build`.
 3. Installs the app (macOS: `/Applications` or `~/Applications`, no sudo; Windows: per-user NSIS install, no admin except for the one-time Build Tools install) and starts it.
 
 Rules:
