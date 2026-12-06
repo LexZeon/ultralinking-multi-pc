@@ -115,6 +115,14 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             }
             _ => json!({ "ok": false, "error": "layout.devices" }),
         },
+        // 同步的设置：ring（被看/被操控时亮蓝框，默认关）、lang（界面语言）
+        "setPref" => match (s("key").as_str(), a.get("value")) {
+            ("ring", Some(v @ Value::Bool(_))) | ("lang", Some(v @ Value::String(_))) => {
+                h.set_pref(&s("key"), v.clone());
+                ok
+            }
+            _ => json!({ "ok": false, "error": "pref" }),
+        },
         "collab" => {
             h.set_collab(a.get("on").and_then(Value::as_bool).unwrap_or(true));
             ok

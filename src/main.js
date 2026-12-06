@@ -1226,7 +1226,7 @@ async function setupLang() {
   });
   api.onPrefsChanged((p) => {
     if (p.lang && languages()[p.lang] && p.lang !== lang) relang(p.lang);
-    if (typeof p.border === "boolean") $("pref-border").checked = p.border;
+    if (typeof p.ring === "boolean") $("pref-border").checked = p.ring;
   });
 }
 

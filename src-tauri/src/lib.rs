@@ -150,9 +150,14 @@ fn request_permissions(app: AppHandle) {
     }
 }
 
+/// 本机记住「亮蓝框」开关。默认关（用户 2026-12-06）：早先测试留下的旧开关（border-on 文件、共用偏好里的 "border"）
+/// 一律不认，改用新名字，所以升级后蓝框先是关的，想要再到侧栏打开。
 fn border_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
-    app.path().app_config_dir().ok().map(|d| d.join("border-on"))
+    app.path().app_config_dir().ok().map(|d| d.join("ring-on"))
 }
+
+/// 共用偏好里蓝框开关的键名（旧的 "border" 不再认）
+const RING_PREF: &str = "ring";
 
 pub(crate) fn border_on(app: &AppHandle) -> bool {
     app.state::<AppState>().border.load(std::sync::atomic::Ordering::Relaxed)
@@ -168,7 +173,7 @@ fn set_border_pref(app: AppHandle, on: bool) {
     apply_border(&app, on);
     // 所有电脑共用这个偏好
     if let Some(e) = engine(&app) {
-        e.set_pref("border", serde_json::Value::Bool(on));
+        e.set_pref(RING_PREF, serde_json::Value::Bool(on));
     }
 }
 
@@ -197,7 +202,7 @@ fn set_shared_pref(app: AppHandle, key: String, value: serde_json::Value) {
 /// 别的电脑改了共用偏好：本机跟着变（托盘语言、边框开关），再告诉面板
 fn apply_shared_prefs(app: &AppHandle) {
     let Some(p) = engine(app).map(|e| e.prefs()) else { return };
-    if let Some(on) = p.get("border").and_then(|v| v.as_bool()) {
+    if let Some(on) = p.get(RING_PREF).and_then(|v| v.as_bool()) {
         if on != border_on(app) {
             apply_border(app, on);
         }
@@ -578,6 +583,9 @@ pub fn run() {
                     prev(info);
                 }));
             }
+            if let Ok(dir) = app.path().app_config_dir() {
+                let _ = std::fs::remove_file(dir.join("border-on")); // 旧版的开关，见 border_marker
+            }
             if border_marker(app.handle()).is_some_and(|m| m.exists()) {
                 app.state::<AppState>().border.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -607,7 +615,7 @@ pub fn run() {
             let collab = engine(app.handle()).map(|e| e.status().collab).unwrap_or(false);
             // 共用偏好：别的电脑上选过的语言、边框开关，这台一打开就照着来
             if let Some(p) = engine(app.handle()).map(|e| e.prefs()) {
-                if let Some(on) = p.get("border").and_then(|v| v.as_bool()) {
+                if let Some(on) = p.get(RING_PREF).and_then(|v| v.as_bool()) {
                     app.state::<AppState>().border.store(on, std::sync::atomic::Ordering::Relaxed);
                     if let Some(m) = border_marker(app.handle()) {
                         let _ = if on { std::fs::write(&m, b"1") } else { std::fs::remove_file(&m) };

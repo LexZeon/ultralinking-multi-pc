@@ -239,7 +239,7 @@ impl Handle {
     pub fn set_collab(&self, on: bool) {
         self.cmd(Cmd::SetCollab(on))
     }
-    /// 所有电脑共用的偏好（界面语言 "lang"、边框 "border"…）
+    /// 所有电脑共用的偏好（界面语言 "lang"、蓝框 "ring"…）
     pub fn prefs(&self) -> serde_json::Value {
         self.shared.lock().unwrap().prefs.clone()
     }
@@ -447,7 +447,7 @@ struct Engine {
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
-    /// 所有电脑共用的偏好（prefs.json：{"rev":…, "lang":…, "border":…}）
+    /// 所有电脑共用的偏好（prefs.json：{"rev":…, "lang":…, "ring":…}）
     prefs: serde_json::Value,
     /// 「忘掉」的电脑和时间：传给其他电脑，免得被别的电脑又介绍回来
     forgotten: HashMap<String, u64>,
@@ -1178,6 +1178,8 @@ impl Engine {
                 let m = Msg::Prefs { rev, json: self.prefs.to_string() };
                 self.broadcast(VERSION_COLLAB, m);
                 self.publish();
+                // 本机界面也按新值走（命令行改的设置，面板和边框要跟上）
+                self.notify(Notice::Prefs);
             }
             Cmd::SetLayout(mut v) => {
                 self.rev = now_ms().max(self.rev + 1);
