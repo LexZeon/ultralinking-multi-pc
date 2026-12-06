@@ -64,6 +64,9 @@ pub struct Rect {
     pub ny: i64,
     pub nw: i64,
     pub nh: i64,
+    /// 用户标了「这块屏现在给别的电脑用」（比如显示器切到了另一台电脑的输入）：
+    /// 它还占着排列里的位置，但不和任何屏相通，光标也不会进去
+    pub away: bool,
 }
 
 /// 排列 v3 的单位：1 = 0.25 毫米。数值大小和像素差不多，面板的缩放手感不变。
@@ -191,6 +194,17 @@ pub struct Landing {
     pub y: i32,
 }
 
+/// 排列里标成「给别的电脑用」的屏（"电脑/屏"）
+pub fn away_list(layout: &serde_json::Value) -> Vec<String> {
+    layout.get("away").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// 本机哪些屏标成了「给别的电脑用」（屏 id）
+pub fn away_displays(layout: &serde_json::Value, dev: &str) -> HashSet<String> {
+    let prefix = format!("{dev}/");
+    away_list(layout).into_iter().filter_map(|k| k.strip_prefix(&prefix).map(String::from)).collect()
+}
+
 pub struct World {
     pub rects: Vec<Rect>,
     disabled: HashSet<String>,
@@ -201,7 +215,8 @@ impl World {
     /// v2：{"devices":[{id,x,y}]}，x/y 是电脑的偏移，屏按系统坐标一比一摆。
     /// v3：{"version":3,"devices":[{id,x,y}],"displays":[{id:"电脑/屏",x,y,w,h}]}，每块屏单独摆、按实际物理大小（可被用户调大小）；
     ///     某台电脑没有逐屏记录时，按 device_rects 从它的 x/y 摆开。
-    /// 都有 "links":{"disabled":["a/s|b/t"]}。devices：所有已知电脑和它们的屏。排列里没有的电脑不参与。
+    /// 都有 "links":{"disabled":["a/s|b/t"]}；可选 "away":["电脑/屏"]，见 [`Rect::away`]。
+    /// devices：所有已知电脑和它们的屏。排列里没有的电脑不参与。
     pub fn new(layout: &serde_json::Value, devices: &[DeviceInfo]) -> World {
         let mut offs: HashMap<&str, (i64, i64)> = HashMap::new();
         let list = layout.get("devices").or_else(|| layout.get("rects")).and_then(|v| v.as_array());
@@ -225,6 +240,7 @@ impl World {
                 }
             }
         }
+        let away: HashSet<String> = away_list(layout).into_iter().collect();
         let mut rects = Vec::new();
         for d in devices {
             let off = offs.get(d.id.as_str()).copied();
@@ -253,6 +269,7 @@ impl World {
                     ny: s.y as i64,
                     nw: s.width.max(1) as i64,
                     nh: s.height.max(1) as i64,
+                    away: away.contains(&format!("{}/{}", d.id, s.id)),
                 });
             }
         }
@@ -277,7 +294,7 @@ impl World {
     /// 从 a 的 side 边出去，贴着的别的电脑的屏，以及共享的那一段（排列坐标，沿边方向）
     fn neighbours<'a>(&'a self, a: &'a Rect, side: Side) -> impl Iterator<Item = (&'a Rect, i64, i64)> + 'a {
         self.rects.iter().filter_map(move |b| {
-            if b.dev == a.dev || self.blocked(a, b) {
+            if b.dev == a.dev || a.away || b.away || self.blocked(a, b) {
                 return None;
             }
             let touch = match side {
@@ -441,6 +458,23 @@ mod tests {
         let w = World::new(&json!({"version":3,"devices":[{"id":"pc","x":100,"y":0}]}), &devs);
         assert_eq!(w.rects.len(), 2);
         assert_eq!(w.rects[0].x, 100);
+    }
+
+    #[test]
+    fn away_display_has_no_routes() {
+        // PC 的竖屏左边贴着 Mac；竖屏切到了 Mac 的输入（标成 away）：PC 和 Mac 之间不再相通
+        let layout = json!({"devices":[{"id":"pc","x":0,"y":0},{"id":"mac","x":-2592,"y":0}],"away":["pc/side"]});
+        let w = World::new(&layout, &devices());
+        assert!(w.zones("pc", &|_| true).is_empty());
+        assert!(w.zones("mac", &|_| true).is_empty());
+        assert!(w.cross("mac", "builtin", Side::Right, 1511, 10, &|_| true).is_none());
+        // 屏还在排列里（占着位置），只是不通
+        assert_eq!(w.rects.len(), 3);
+        assert_eq!(away_displays(&layout, "pc"), HashSet::from(["side".to_string()]));
+        assert!(away_displays(&layout, "mac").is_empty());
+        // 主屏右边的 Mac 不受影响
+        let layout = json!({"devices":[{"id":"pc","x":0,"y":0},{"id":"mac","x":2560,"y":0}],"away":["pc/side"]});
+        assert_eq!(World::new(&layout, &devices()).zones("pc", &|_| true).len(), 1);
     }
 
     #[test]

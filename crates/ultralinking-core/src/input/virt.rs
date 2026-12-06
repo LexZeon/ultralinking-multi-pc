@@ -24,6 +24,8 @@ pub struct Virtual {
     pub trusted: std::sync::atomic::AtomicBool,
     /// 钩子装了没有、现在是否启用（测试「协同关着不耗性能」）
     pub hooks_active: std::sync::atomic::AtomicBool,
+    /// 模拟「从桌面上摘掉」的屏
+    detached: Mutex<Vec<Display>>,
     os: &'static str,
 }
 
@@ -50,6 +52,7 @@ impl Virtual {
             trusted: std::sync::atomic::AtomicBool::new(true),
             hooks_active: std::sync::atomic::AtomicBool::new(false),
             grabbed: Mutex::new(false),
+            detached: Mutex::new(Vec::new()),
         }
     }
 
@@ -112,6 +115,27 @@ impl Platform for Virtual {
     }
     fn cursor(&self) -> (i32, i32) {
         *self.cursor.lock().unwrap()
+    }
+    fn warp(&self, x: i32, y: i32) {
+        self.set_cursor(x, y);
+    }
+    fn can_detach(&self) -> bool {
+        true
+    }
+    fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
+        let mut ds = self.displays.lock().unwrap();
+        if ds.iter().all(|d| ids.contains(&d.id)) {
+            return Err("lastDisplay".into());
+        }
+        let (gone, keep): (Vec<Display>, Vec<Display>) = ds.drain(..).partition(|d| ids.contains(&d.id));
+        *ds = keep;
+        self.detached.lock().unwrap().extend(gone);
+        Ok(())
+    }
+    fn restore_displays(&self) -> Result<(), String> {
+        let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
+        self.displays.lock().unwrap().extend(back);
+        Ok(())
     }
     fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
         self.set_cursor(x, y);

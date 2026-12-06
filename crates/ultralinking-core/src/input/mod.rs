@@ -16,6 +16,8 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
+mod win_display;
+#[cfg(target_os = "windows")]
 mod windows;
 pub mod virt;
 
@@ -58,6 +60,20 @@ pub trait Platform: Send + Sync + 'static {
     fn show_cursor(&self) {}
     /// 协同模式关着时停用钩子（不再经过本程序，零开销），打开时恢复。start 之后才有意义
     fn set_active(&self, _on: bool) {}
+    /// 把本机光标移到 (x, y)（不交出控制）。用来把光标挡在「给别的电脑用」的屏外
+    fn warp(&self, _x: i32, _y: i32) {}
+    /// 能不能把屏从桌面上暂时摘掉（Windows 可以；Mac 没有公开的接口，只挡光标）
+    fn can_detach(&self) -> bool {
+        false
+    }
+    /// 把这些屏从桌面上摘掉（「给别的电脑用」）。会阻塞一两秒，不要在钩子或引擎线程里调
+    fn detach_displays(&self, _ids: &[String]) -> Result<(), String> {
+        Err("unsupported".into())
+    }
+    /// 把摘掉的屏全部恢复到原来的排列
+    fn restore_displays(&self) -> Result<(), String> {
+        Err("unsupported".into())
+    }
 }
 
 /// 当前平台的实现；不支持的平台（Linux 等）用虚拟实现，只能当被测对象
@@ -84,6 +100,8 @@ pub struct Hub {
     grabbed: AtomicBool,
     zones: RwLock<Vec<Zone>>,
     displays: RwLock<Vec<Display>>,
+    /// 标成「给别的电脑用」的本机屏：系统以为它还接着（显示器切到了别的电脑），光标不该进去
+    away: RwLock<HashSet<String>>,
     /// 交出控制时所在屏的缩放，用来把原生位移换成逻辑点
     scale: Mutex<f64>,
     held: Mutex<Held>,
@@ -97,6 +115,7 @@ impl Hub {
             grabbed: AtomicBool::new(false),
             zones: RwLock::new(Vec::new()),
             displays: RwLock::new(platform.displays()),
+            away: RwLock::new(HashSet::new()),
             scale: Mutex::new(1.0),
             held: Mutex::new(Held::default()),
             tx,
@@ -126,6 +145,35 @@ impl Hub {
 
     pub fn set_displays(&self, d: Vec<Display>) {
         *self.displays.write().unwrap() = d;
+    }
+
+    pub fn set_away(&self, a: HashSet<String>) {
+        *self.away.write().unwrap() = a;
+    }
+
+    /// 光标能去的本机屏（去掉标成「给别的电脑用」的）
+    pub fn usable_displays(&self) -> Vec<Display> {
+        let away = self.away.read().unwrap();
+        self.displays.read().unwrap().iter().filter(|d| !away.contains(&d.id)).cloned().collect()
+    }
+
+    /// (x, y) 落在「给别的电脑用」的屏上时，挡回光标原来所在的那块屏的边上；不需要挡时返回 None。
+    /// 只在有屏被标记时才多做一次查找，平时零开销
+    fn confine(&self, x: i32, y: i32, dx: f64, dy: f64) -> Option<(i32, i32)> {
+        let away = self.away.read().unwrap();
+        if away.is_empty() {
+            return None;
+        }
+        let ds = self.displays.read().unwrap();
+        ds.iter().find(|d| d.contains(x, y) && away.contains(&d.id))?;
+        let (px, py) = ((x as f64 - dx).round() as i32, (y as f64 - dy).round() as i32);
+        let dist = |d: &Display, x: i32, y: i32| {
+            let ex = (d.x - x).max(x - (d.x + d.width as i32 - 1)).max(0) as i64;
+            let ey = (d.y - y).max(y - (d.y + d.height as i32 - 1)).max(0) as i64;
+            ex * ex + ey * ey
+        };
+        let home = ds.iter().filter(|d| !away.contains(&d.id)).min_by_key(|d| dist(d, px, py))?;
+        Some((x.clamp(home.x, home.x + home.width as i32 - 1), y.clamp(home.y, home.y + home.height as i32 - 1)))
     }
 
     fn begin_grab(&self, x: i32, y: i32, display: Option<&str>) -> bool {
@@ -164,6 +212,9 @@ impl Hub {
             let _ = self.tx.send(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
             return true;
         }
+        // 进了「给别的电脑用」的屏：当成顶在原来那块屏的边上（那条边通往别的电脑就照常交出去）
+        let confined = self.confine(x, y, dx, dy);
+        let (x, y) = confined.unwrap_or((x, y));
         let zones = self.zones.read().unwrap();
         // 光标已经顶在边上时，系统可能报告一次「没动」的移动（鼠标在动、光标被屏边挡住），也算往外推
         let still = dx == 0.0 && dy == 0.0;
@@ -176,7 +227,14 @@ impl Hub {
             };
             push && along >= z.from && along < z.to
         });
-        let Some(z) = hit.cloned() else { return false };
+        let Some(z) = hit.cloned() else {
+            drop(zones);
+            if let Some((cx, cy)) = confined {
+                self.platform.warp(cx, cy);
+                return true;
+            }
+            return false;
+        };
         drop(zones);
         // 落点按边上的位置算（Windows 钩子里的坐标可能已经越过边一点）
         let (cx, cy) = match z.side {
@@ -412,6 +470,30 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    #[test]
+    fn cursor_stays_out_of_away_display() {
+        // 主屏右边接着一块屏，但它切到了别的电脑；主屏左边通往 Mac
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0), disp("ext", 2560, 1440, 1920, 0, 1.0)]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "mac".into() }]);
+        // 没标记时照常进右边的屏
+        assert!(!hub.on_motion(1925, 500, 10.0, 0.0));
+        hub.set_away(HashSet::from(["ext".to_string()]));
+        assert_eq!(hub.usable_displays().len(), 1);
+        // 标了之后被挡在主屏右边
+        assert!(hub.on_motion(1925, 500, 10.0, 0.0));
+        assert_eq!(v.cursor(), (1919, 500));
+        assert!(!hub.grabbed());
+        // 主屏内照常
+        assert!(!hub.on_motion(1000, 500, 5.0, 0.0));
+        // 主屏右边要是通往别的电脑，挡住的那一下就交出去
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "pc2".into() }]);
+        assert!(hub.on_motion(1930, 300, 12.0, 0.0));
+        assert!(hub.grabbed());
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "main".into(), side: Side::Right, x: 1919, y: 300 });
     }
 
     #[test]

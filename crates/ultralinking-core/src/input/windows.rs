@@ -192,6 +192,8 @@ impl Platform for Win {
         unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_monitor), &mut found as *mut _ as LPARAM) };
         // 主屏放第一个
         found.sort_by_key(|(_, mi)| mi.monitorInfo.dwFlags & 1 == 0);
+        // 显示器自己的型号名（AW2726DL、ASUS PA279…），比「Display 2」好认，也用来认出接在两台电脑上的同一块屏
+        let names = super::win_display::friendly_names();
         found
             .into_iter()
             .map(|(h, mi)| {
@@ -215,7 +217,7 @@ impl Platform for Win {
                 };
                 let mm = |px: u32| (px as f64 / dx.max(1) as f64 * 25.4).round() as u32;
                 Display {
-                    name: id.replace("DISPLAY", "Display "),
+                    name: names.iter().find(|(g, _)| *g == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.replace("DISPLAY", "Display ")),
                     id,
                     width: w,
                     height: hgt,
@@ -302,6 +304,22 @@ impl Platform for Win {
         PARK.store(pack(cx, cy), Ordering::Release);
         unsafe { SetCursorPos(cx, cy) };
         set_hidden(true);
+    }
+
+    fn warp(&self, x: i32, y: i32) {
+        unsafe { SetCursorPos(x, y) };
+    }
+
+    fn can_detach(&self) -> bool {
+        true
+    }
+
+    fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
+        super::win_display::detach(ids)
+    }
+
+    fn restore_displays(&self) -> Result<(), String> {
+        super::win_display::restore()
     }
 
     fn ungrab(&self, warp: Option<(i32, i32)>) {

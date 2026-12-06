@@ -641,3 +641,24 @@ async fn hooks_only_while_collab_on() {
     until("再打开又启用", || a.v.hooks_active.load(Ordering::Relaxed)).await;
     a.h.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn away_display_is_detached_and_restored() {
+    // 外接屏切到了别的电脑：在排列里标「给别的电脑用」，本机把它从桌面上摘掉；取消标记就恢复
+    let a = node("A", tmpdir("away"), vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 2560, 1440, 1920, 0, 1.0)]).await;
+    let id = a.h.status().id;
+    let layout = |away: Vec<String>| serde_json::json!({"version":3,"devices":[{"id":id,"x":0,"y":0}],"away":away});
+    a.h.set_layout(layout(vec![format!("{id}/2")]));
+    until("外接屏被摘掉", || a.v.displays().len() == 1).await;
+    // 排列里照常看得到它（别的电脑也一样）
+    until("排列里还在", || a.h.devices()[0].displays.len() == 2).await;
+    assert!(a.dir.join("parked.json").exists());
+    a.h.set_layout(layout(vec![]));
+    until("恢复", || a.v.displays().len() == 2).await;
+    until("记录清掉", || !a.dir.join("parked.json").exists()).await;
+    // 两块都标：不能把最后一块屏也摘掉
+    a.h.set_layout(layout(vec![format!("{id}/1"), format!("{id}/2")]));
+    until("提示失败", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ParkFailed))).await;
+    assert_eq!(a.v.displays().len(), 2);
+    a.h.shutdown();
+}

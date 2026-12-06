@@ -452,3 +452,22 @@ body.viewing .map-tools, body.viewing .map-hint { visibility: hidden; }
 body.viewing .heading h1, body.viewing .heading p { display: none; }
 .live-btn[aria-pressed=true] { background: var(--fill-2); }
 .monitor.live-err .num { opacity: .2 !important; }
+
+/* —— 给别的电脑用的屏：显示器切到了另一台电脑。占着位置，画面变淡、斜线纹，不和任何屏相通 —— */
+.monitor .away-btn {
+  position: absolute; left: 6px; top: 6px; z-index: 3; display: none; width: 24px; height: 24px; padding: 3px;
+  border: 0; border-radius: 7px; background: rgba(0,0,0,.32); color: #fff; cursor: pointer; backdrop-filter: blur(8px);
+}
+.monitor .away-btn svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+.monitor .away-btn:focus-visible { outline: 2px solid var(--accent); display: block; }
+body.view-arrange .monitor.selected .away-btn, body.view-arrange .monitor.away .away-btn { display: block; }
+body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px; top: 3px; padding: 2px; }
+.monitor.away .art { filter: grayscale(1); opacity: .35; }
+.monitor.away::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: repeating-linear-gradient(135deg, transparent 0 9px, light-dark(rgba(0,0,0,.06), rgba(255,255,255,.07)) 9px 10px);
+}
+.monitor.away .away-btn { background: var(--accent); }
+.shared-note { margin-top: 10px; }
+.shared-note .hint { margin-bottom: 6px; }
+.shared-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }

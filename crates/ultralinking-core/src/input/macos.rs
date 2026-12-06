@@ -447,6 +447,14 @@ impl Platform for Mac {
         hide();
     }
 
+    fn warp(&self, x: i32, y: i32) {
+        unsafe {
+            CGWarpMouseCursorPosition(CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 });
+            // 取消 warp 之后 0.25 秒的本地事件抑制，不然光标会卡一下
+            CGAssociateMouseAndMouseCursorPosition(1);
+        }
+    }
+
     fn ungrab(&self, warp: Option<(i32, i32)>) {
         unsafe {
             if let Some((x, y)) = warp {

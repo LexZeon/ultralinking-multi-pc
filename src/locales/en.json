@@ -148,5 +148,13 @@
   "permAskRemote": "Ask There",
   "permAskRemoteTip": "Show the {what} prompt on {name}; someone at that computer needs to allow it",
   "permAsked": "The {what} prompt is open on {name}. Allow it at that computer.",
-  "permRequestedBy": "{name} asked to turn on {what} on this computer. Choose Allow in the system window."
+  "permRequestedBy": "{name} asked to turn on {what} on this computer. Choose Allow in the system window.",
+  "awayTag": "In use by another computer",
+  "awayOnTip": "{screen} is showing another computer: mark it so {name}'s pointer and windows stay out of it",
+  "awayOffTip": "{screen} is back on {name}: restore it",
+  "awayLast": "Each computer needs at least one screen.",
+  "awayWin": "{name} will take this screen off its desktop for now and move its windows to the other screens. Unmark it to bring the old arrangement back.",
+  "sharedMonitor": "{screen} is connected to both {a} and {b}. Which one is using it now?",
+  "sharedUseOn": "Use on {name}",
+  "parkFailed": "Couldn't take this screen off the desktop. The pointer still stays out of it; you can also press Win+P on that computer and pick the other screens."
 }

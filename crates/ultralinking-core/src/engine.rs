@@ -63,6 +63,8 @@ impl Config {
 pub enum Notice {
     /// 电脑列表或在线状态变了
     Devices,
+    /// 没能把「给别的电脑用」的屏从桌面上摘掉（比如只剩这一块屏）
+    ParkFailed,
     /// 附近未配对的电脑变了
     Found,
     /// 别的电脑请求配对：把这个码显示在本机屏幕上
@@ -164,6 +166,8 @@ struct Shared {
 }
 
 enum Cmd {
+    /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
+    ParkDone { failed: Option<Vec<String>> },
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -401,6 +405,8 @@ struct Engine {
 
     layout: serde_json::Value,
     rev: u64,
+    /// 「给别的电脑用」、已经从本机桌面上摘掉的屏（记住它们原来的样子，排列里照常显示）
+    parked: Parked,
     collab: bool,
     permission: bool,
     input_ok: bool,
@@ -475,7 +481,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let store = Store::new(cfg.dir.clone());
     let (private, public) = store.identity();
     let id = device_id(&public);
-    let me = DeviceInfo { id: id.clone(), name: cfg.name.clone(), os: cfg.platform.os().into(), displays: cfg.platform.displays() };
+    let parked = Parked::load(&cfg.dir);
+    let me = DeviceInfo { id: id.clone(), name: cfg.name.clone(), os: cfg.platform.os().into(), displays: parked.merge(cfg.platform.displays()) };
 
     let listener = match TcpListener::bind(("0.0.0.0", cfg.port)).await {
         Ok(l) => l,
@@ -533,6 +540,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         next_conn: 1,
         layout,
         rev,
+        parked,
         collab,
         permission: false,
         input_ok: false,
@@ -806,6 +814,9 @@ impl Engine {
 
     /// 重新计算本机通往别的电脑的边，交给钩子
     fn refresh_zones(&self) {
+        let away = crate::geometry::away_displays(&self.layout, &self.me.id);
+        self.parked.sync(&self.cfg.platform, &self.cfg.dir, &away, &self.ev_tx);
+        self.hub.set_away(away);
         if !self.collab || !self.input_ok || !self.permission {
             self.shared.lock().unwrap().edges.clear();
             self.hub.set_zones(vec![]);
@@ -818,6 +829,23 @@ impl Engine {
             .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev }))
             .collect();
         self.hub.set_zones(z);
+    }
+
+    /// 显示器变化（插拔、改分辨率、改缩放、摘掉 / 恢复）
+    fn refresh_displays(&mut self) {
+        let real = self.cfg.platform.displays();
+        let d = self.parked.merge(real.clone());
+        if d != self.me.displays && !real.is_empty() {
+            self.me.displays = d.clone();
+            self.hub.set_displays(real);
+            for &cid in self.sessions.values() {
+                if let Some(c) = self.conns.get(&cid) {
+                    let _ = c.tx.send(Msg::Displays(d.clone()));
+                }
+            }
+            self.refresh_zones();
+            self.notify(Notice::Devices);
+        }
     }
 
     fn save_settings(&self) {
@@ -1020,18 +1048,7 @@ impl Engine {
             self.refresh_perms();
         }
         if n % 8 == 0 {
-            let d = self.cfg.platform.displays();
-            if d != self.me.displays && !d.is_empty() {
-                self.me.displays = d.clone();
-                self.hub.set_displays(d.clone());
-                for &cid in self.sessions.values() {
-                    if let Some(c) = self.conns.get(&cid) {
-                        let _ = c.tx.send(Msg::Displays(d.clone()));
-                    }
-                }
-                self.refresh_zones();
-                self.notify(Notice::Devices);
-            }
+            self.refresh_displays();
             // 附近的电脑过期
             let before = self.found.len();
             self.found.retain(|id, f| f.seen.elapsed() < FOUND_TTL * 10 || self.trusted.contains_key(id));
@@ -1142,6 +1159,14 @@ impl Engine {
                 self.refresh_perms();
             }
             Cmd::RefreshPerms => self.refresh_perms(),
+            Cmd::ParkDone { failed } => {
+                let bad = failed.is_some();
+                *self.parked.failed.lock().unwrap() = failed;
+                self.refresh_displays();
+                if bad {
+                    self.notify(Notice::ParkFailed);
+                }
+            }
             Cmd::RequestPerm { dev, kind } => {
                 if dev == self.me.id {
                     self.request_local(&kind, None);
@@ -1400,7 +1425,7 @@ impl Engine {
                 if self.controlled_by.as_deref() != Some(&peer) {
                     return;
                 }
-                if let Some(push) = self.injector.motion(&self.me.displays, dx, dy) {
+                if let Some(push) = self.injector.motion(&self.hub.usable_displays(), dx, dy) {
                     let sessions = &self.sessions;
                     let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
                     match landing {
@@ -2086,5 +2111,96 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: 
                 return;
             }
         }
+    }
+}
+
+/// 从本机桌面上摘掉的屏。摘 / 恢复要调系统的显示配置，会卡一两秒，放到单独的线程里做；
+/// 做完后屏幕列表的变化由 tick 照常发现。记在 parked.json 里，软件重开后排列里还看得到它们
+struct Parked {
+    list: Arc<Mutex<Vec<Display>>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    /// 失败过（比如只剩这一块屏）：这一组「给别的电脑用」的屏没变之前不再重试
+    failed: Mutex<Option<Vec<String>>>,
+}
+
+impl Parked {
+    fn load(dir: &std::path::Path) -> Parked {
+        let list = std::fs::read(dir.join("parked.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None) }
+    }
+
+    fn save(dir: &std::path::Path, list: &[Display]) {
+        let p = dir.join("parked.json");
+        if list.is_empty() {
+            let _ = std::fs::remove_file(p);
+        } else if let Ok(b) = serde_json::to_vec(list) {
+            let _ = std::fs::write(p, b);
+        }
+    }
+
+    /// 系统现在的屏 + 摘掉的屏（排列和别的电脑照常看到它们）
+    fn merge(&self, mut real: Vec<Display>) -> Vec<Display> {
+        for d in self.list.lock().unwrap().iter() {
+            if !real.iter().any(|r| r.id == d.id) {
+                real.push(d.clone());
+            }
+        }
+        real
+    }
+
+    /// 让「摘掉的屏」和排列里标的一致：新标的摘掉，取消标记的恢复
+    fn sync(&self, platform: &Arc<dyn Platform>, dir: &std::path::Path, away: &HashSet<String>, ev: &UnboundedSender<Ev>) {
+        use std::sync::atomic::Ordering;
+        if !platform.can_detach() || self.busy.load(Ordering::Acquire) {
+            return;
+        }
+        let mut want: Vec<String> = away.iter().cloned().collect();
+        want.sort();
+        {
+            let mut f = self.failed.lock().unwrap();
+            if f.as_ref() == Some(&want) {
+                return;
+            }
+            *f = None;
+        }
+        let real = platform.displays();
+        let parked = self.list.lock().unwrap().clone();
+        let detach: Vec<Display> = real.iter().filter(|d| away.contains(&d.id)).cloned().collect();
+        let restore = parked.iter().any(|d| !away.contains(&d.id));
+        if detach.is_empty() && !restore {
+            return;
+        }
+        self.busy.store(true, Ordering::Release);
+        let (list, busy, p, dir, ev) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone());
+        let failed_want = want.clone();
+        std::thread::spawn(move || {
+            let mut keep: Vec<Display> = parked.into_iter().filter(|d| want.contains(&d.id)).collect();
+            let mut ok = true;
+            if restore {
+                // 恢复会把摘掉的屏一起放回来，还要摘的再摘一次
+                if let Err(e) = p.restore_displays() {
+                    log::warn!("恢复显示器失败：{e}");
+                    ok = false;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            for d in detach {
+                if !keep.iter().any(|k| k.id == d.id) {
+                    keep.push(d);
+                }
+            }
+            if !keep.is_empty() {
+                let ids: Vec<String> = keep.iter().map(|d| d.id.clone()).collect();
+                if let Err(e) = p.detach_displays(&ids) {
+                    log::warn!("摘掉显示器失败：{e}");
+                    keep.clear();
+                    ok = false;
+                }
+            }
+            Parked::save(&dir, &keep);
+            *list.lock().unwrap() = keep;
+            busy.store(false, Ordering::Release);
+            let _ = ev.send(Ev::Cmd(Cmd::ParkDone { failed: (!ok).then_some(failed_want) }));
+        });
     }
 }
