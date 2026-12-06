@@ -123,6 +123,15 @@ pub static ESC_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// 最近一次按下 Esc 时按着的修饰键：bit0 Ctrl、bit1 Alt、bit2 Shift、bit3 Win
 pub static ESC_MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static ESC_WATCH: AtomicBool = AtomicBool::new(false);
+/// 最近按下的三个键的原始值（Windows：虚拟键码<<24 | 扫描码<<8 | 标志），诊断用
+pub static LAST_RAW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub fn note_raw(v: u64) {
+    let a = LAST_RAW[1].load(Ordering::Relaxed);
+    LAST_RAW[2].store(a, Ordering::Relaxed);
+    let b = LAST_RAW[0].load(Ordering::Relaxed);
+    LAST_RAW[1].store(b, Ordering::Relaxed);
+    LAST_RAW[0].store(v, Ordering::Relaxed);
+}
 
 pub struct Hub {
     grabbed: AtomicBool,

@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CopyIcon, PostThreadMessageW, UnhookWindowsHookEx, WM_APP, CreateCursor, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
-    TranslateMessage, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    TranslateMessage, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_SETCURSORS, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
@@ -88,13 +88,18 @@ unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let k = &*(l as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != MAGIC {
                 let down = k.flags & LLKHF_UP == 0;
+                if down {
+                    super::note_raw(((k.vkCode as u64) << 24) | ((k.scanCode as u64 & 0xFFFF) << 8) | (k.flags as u64 & 0xFF));
+                }
                 let hid = match k.vkCode {
                     0x13 => Some(0x48),              // Pause
                     0x90 => keymap::hid_from_win(0x45), // Num Lock 报告为扩展键，其实是 0x45
                     0x2C => Some(0x46),              // Print Screen
+                    0xE7 => None, // VK_PACKET：注入的 Unicode 字符，scanCode 里是字符不是扫描码
                     vk => {
                         let mut sc = k.scanCode as u16;
-                        if sc == 0 {
+                        // 别的程序注入的键（自动化工具、远程桌面）扫描码常常不可靠：按虚拟键码重新查
+                        if sc == 0 || k.flags & LLKHF_INJECTED != 0 {
                             sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) as u16;
                         } else if k.flags & LLKHF_EXTENDED != 0 {
                             sc |= 0xE000;

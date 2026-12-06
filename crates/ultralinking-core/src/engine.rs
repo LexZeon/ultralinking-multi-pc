@@ -232,6 +232,7 @@ impl Handle {
             "esc": crate::input::ESC_SEEN.load(Relaxed),
             "escMods": crate::input::ESC_MODS.load(Relaxed),
             "escWatch": crate::input::ESC_WATCH.load(Relaxed),
+            "lastRaw": crate::input::LAST_RAW.iter().map(|v| format!("{:x}", v.load(Relaxed))).collect::<Vec<_>>(),
         }));
         s
     }
