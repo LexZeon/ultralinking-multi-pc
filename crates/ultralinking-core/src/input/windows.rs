@@ -50,6 +50,14 @@ fn cursor_pos() -> (i32, i32) {
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // 回调里出错不能往外抛（会直接让整个程序崩溃）：吞掉，事件照常交给系统
+    match std::panic::catch_unwind(|| mouse_proc_inner(code, w, l)) {
+        Ok(r) => r,
+        Err(_) => CallNextHookEx(std::ptr::null_mut(), code, w, l),
+    }
+}
+
+unsafe fn mouse_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         if let Some(hub) = HUB.get() {
             let m = &*(l as *const MSLLHOOKSTRUCT);
@@ -83,6 +91,14 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // 回调里出错不能往外抛（会直接让整个程序崩溃）：吞掉，事件照常交给系统
+    match std::panic::catch_unwind(|| key_proc_inner(code, w, l)) {
+        Ok(r) => r,
+        Err(_) => CallNextHookEx(std::ptr::null_mut(), code, w, l),
+    }
+}
+
+unsafe fn key_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         if let Some(hub) = HUB.get() {
             let k = &*(l as *const KBDLLHOOKSTRUCT);

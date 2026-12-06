@@ -224,7 +224,8 @@ impl Hub {
             ex * ex + ey * ey
         };
         let home = ds.iter().filter(|d| !away.contains(&d.id)).min_by_key(|d| dist(d, px, py))?;
-        Some((x.clamp(home.x, home.x + home.width as i32 - 1), y.clamp(home.y, home.y + home.height as i32 - 1)))
+        // 屏在变（转屏、拔插）的那一瞬间宽高可能是 0：别让 clamp 的上限小于下限
+        Some((x.clamp(home.x, home.x + (home.width as i32 - 1).max(0)), y.clamp(home.y, home.y + (home.height as i32 - 1).max(0))))
     }
 
     fn begin_grab(&self, x: i32, y: i32, display: Option<&str>) -> bool {
@@ -450,7 +451,7 @@ impl Injector {
             self.leaving = false;
         } else {
             let (x0, y0) = (d.x as f64, d.y as f64);
-            let (x1, y1) = ((d.x + d.width as i32 - 1) as f64, (d.y + d.height as i32 - 1) as f64);
+            let (x1, y1) = (((d.x + d.width as i32 - 1) as f64).max(x0), ((d.y + d.height as i32 - 1) as f64).max(y0));
             let over = [(Side::Right, nx - x1), (Side::Left, x0 - nx), (Side::Bottom, ny - y1), (Side::Top, y0 - ny)];
             let side = over.iter().filter(|o| o.1 > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|o| o.0);
             self.pos = (nx.clamp(x0, x1), ny.clamp(y0, y1));

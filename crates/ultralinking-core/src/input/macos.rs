@@ -216,6 +216,14 @@ fn device_bit(vk: u16) -> Option<u64> {
 }
 
 extern "C" fn tap_cb(_proxy: CGEventTapProxy, ty: u32, ev: CGEventRef, _user: *mut c_void) -> CGEventRef {
+    // 回调里出错不能往外抛（会让整个程序崩溃）：吞掉，事件原样放行
+    match std::panic::catch_unwind(|| tap_cb_inner(ty, ev)) {
+        Ok(r) => r,
+        Err(_) => ev,
+    }
+}
+
+fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
     unsafe {
         if ty == TAP_DISABLED_TIMEOUT || ty == TAP_DISABLED_USER {
             let t = TAP.load(Ordering::Acquire);
