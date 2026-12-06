@@ -149,6 +149,8 @@ pub struct Hub {
     esc_watch: AtomicBool,
     /// 上次查全屏的时间和结果：光标顶在边上时每次移动都会问，查一次管 0.5 秒
     fs_cache: Mutex<Option<(std::time::Instant, bool)>>,
+    /// 屏幕刚变过（插拔、显示器唤醒、改分辨率）：系统会把光标挪到别处，可能正好压在屏边上，这一小会儿不从屏边交出键鼠
+    displays_at: Mutex<Option<std::time::Instant>>,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
@@ -164,6 +166,7 @@ impl Hub {
             held: Mutex::new(Held::default()),
             esc_watch: AtomicBool::new(false),
             fs_cache: Mutex::new(None),
+            displays_at: Mutex::new(None),
             tx,
             platform,
         })
@@ -211,7 +214,15 @@ impl Hub {
     }
 
     pub fn set_displays(&self, d: Vec<Display>) {
-        *self.displays.write().unwrap() = d;
+        let mut cur = self.displays.write().unwrap();
+        if !cur.is_empty() && *cur != d {
+            *self.displays_at.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        *cur = d;
+    }
+
+    fn displays_settling(&self) -> bool {
+        self.displays_at.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
     }
 
     pub fn set_away(&self, a: HashSet<String>) {
@@ -309,7 +320,7 @@ impl Hub {
             push && along >= z.from && along < z.to
         });
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
-        let hit = hit.cloned().filter(|_| !self.platform.edge_blocked() && !self.fullscreen(x, y));
+        let hit = hit.cloned().filter(|_| !self.displays_settling() && !self.platform.edge_blocked() && !self.fullscreen(x, y));
         let Some(z) = hit else {
             drop(zones);
             if let Some((cx, cy)) = confined {
@@ -604,6 +615,21 @@ mod tests {
         v.cursor_locked.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(hub.on_motion(1919, 500, 8.0, 0.0));
         assert!(hub.grabbed());
+    }
+
+    #[test]
+    fn no_handoff_right_after_the_screens_change() {
+        // 显示器插拔 / 唤醒时系统把光标挪到屏边：不能顺势把键鼠交出去
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_displays(vec![disp("main", 1920, 1080, 0, 0, 1.0)]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        hub.set_displays(vec![disp("main", 1920, 1080, 0, 0, 1.0), disp("pa279", 3840, 2160, 1920, 0, 1.5)]);
+        assert!(!hub.on_motion(1919, 500, 8.0, 0.0));
+        assert!(!hub.grabbed());
+        *hub.displays_at.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        assert!(hub.on_motion(1919, 500, 8.0, 0.0));
     }
 
     #[test]
