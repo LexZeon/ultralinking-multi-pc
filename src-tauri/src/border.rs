@@ -18,6 +18,11 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// 新窗口的网页还没加载好时 eval 会丢：第一次的文字放在地址的 # 里，网页自己读
+fn pct(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
@@ -36,7 +41,10 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
     let t = |k: &str| crate::i18n::t(&lang, k);
     let keys = if cfg!(target_os = "macos") { "Ctrl+Option+Esc" } else { "Ctrl+Alt+Esc" };
     // away：只亮顶上那枚说明，不亮整圈（本机没有被别人操作）
-    let (text, hint, away) = match (&st.controlled, &st.away, st.watched.is_empty()) {
+    // 蓝框是可选的（默认关）：关着时被看、被操控都不建窗口；键鼠去了别的电脑的那枚灰色说明始终显示
+    let ring = crate::border_on(app);
+    let (controlled, watched_any) = if ring { (st.controlled.clone(), !st.watched.is_empty()) } else { (None, false) };
+    let (text, hint, away) = match (&controlled, &st.away, !watched_any) {
         (Some(c), _, _) => (t("borderControlled").replace("{name}", c), t("borderHint"), false),
         (None, Some(a), _) => (t("borderAway").replace("{name}", a), t("borderAwayHint").replace("{keys}", keys), true),
         (None, None, false) => (t("borderWatched").replace("{names}", &st.watched.join("、")), t("borderHint"), false),
@@ -63,7 +71,7 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
         let w = match app.get_webview_window(label) {
             Some(w) => w,
             None => {
-                let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App("border.html".into()))
+                let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App(format!("border.html#{}", pct(&serde_json::json!([text, hint, away]).to_string())).into()))
                     .title("UltraLinking")
                     .decorations(false)
                     .transparent(true)

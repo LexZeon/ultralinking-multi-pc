@@ -220,6 +220,18 @@ export async function screenPermission(prompt) {
   if (inTauri) return tauri.core.invoke("screen_permission", { prompt });
   return true;
 }
+// 被看、被操控时屏幕四周的蓝色边框（默认关）
+export async function getBorderPref() {
+  if (inTauri) return tauri.core.invoke("get_border_pref");
+  return store.get("ul.border") === "1";
+}
+export async function setBorderPref(on) {
+  if (inTauri) return tauri.core.invoke("set_border_pref", { on });
+  store.set("ul.border", on ? "1" : "0");
+}
+export async function relaunch() {
+  if (inTauri) return tauri.core.invoke("relaunch");
+}
 export async function openScreenSettings() {
   if (inTauri) return tauri.core.invoke("open_screen_settings");
 }

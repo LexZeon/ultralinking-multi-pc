@@ -6,6 +6,7 @@
 <style>
   /* 被看 / 被操控时的提示：四周一圈柔和的亮边，顶上一枚说明。整窗不接收鼠标。 */
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; cursor: default; }
+  body:not(.ready) { visibility: hidden; }
   .ring {
     position: fixed; inset: 0; border-radius: 0;
     box-shadow: inset 0 0 0 3px rgb(10 132 255 / .95), inset 0 0 28px 4px rgb(10 132 255 / .38);
@@ -35,9 +36,14 @@
   <script>
     window.setBorder = (text, hint, away) => {
       document.body.classList.toggle("away", !!away);
+      document.body.classList.add("ready");
       document.getElementById("text").textContent = text;
       document.getElementById("hint").textContent = hint;
     };
+    try {
+      const [text, hint, away] = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+      setBorder(text, hint, away);
+    } catch {}
   </script>
 </body>
 </html>

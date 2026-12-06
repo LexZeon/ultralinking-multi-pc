@@ -34,6 +34,8 @@ struct AppState {
     engine: Mutex<Option<Handle>>,
     /// Windows 防火墙状态（后台查一次，查的时候要起 PowerShell，约 1 秒）
     firewall: Arc<Mutex<Option<firewall::State>>>,
+    /// 被看、被操控时亮蓝色边框（默认关；关着时根本不建边框窗口）
+    border: std::sync::atomic::AtomicBool,
 }
 
 /// 把 Windows 防火墙接进核心库的权限列表：别的电脑也能看到这台没放行，并请这台弹管理员确认
@@ -141,6 +143,29 @@ fn request_permissions(app: AppHandle) {
     if let Some(e) = engine(&app) {
         e.request_permissions();
     }
+}
+
+fn border_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("border-on"))
+}
+
+pub(crate) fn border_on(app: &AppHandle) -> bool {
+    app.state::<AppState>().border.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn get_border_pref(app: AppHandle) -> bool {
+    border_on(&app)
+}
+
+#[tauri::command]
+fn set_border_pref(app: AppHandle, on: bool) {
+    app.state::<AppState>().border.store(on, std::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = border_marker(&app) {
+        let _ = if on { std::fs::write(&m, b"1") } else { std::fs::remove_file(&m) };
+    }
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || border::update(&h, None));
 }
 
 fn onboarded_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
@@ -258,6 +283,20 @@ fn screen_permission(app: AppHandle, prompt: bool) -> bool {
 fn open_screen_settings() {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
+}
+
+/// 重新打开本软件（Mac 刚允许屏幕录制后要重开才生效）。先起一个等旧进程退出的小脚本再打开，避开单实例锁
+#[tauri::command]
+fn relaunch(app: AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = std::env::current_exe().ok().and_then(|p| p.ancestors().nth(3).map(|b| b.to_path_buf())).filter(|b| b.extension().is_some_and(|e| e == "app")) {
+        let pid = std::process::id();
+        let script = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; open \"$0\"");
+        let _ = std::process::Command::new("/bin/sh").arg("-c").arg(script).arg(&bundle).spawn();
+        app.exit(0);
+        return;
+    }
+    app.restart();
 }
 
 /// Mac：打开「辅助功能」设置页
@@ -400,6 +439,7 @@ pub fn run() {
             items: Mutex::new(None),
             engine: Mutex::new(None),
             firewall: Arc::new(Mutex::new(None)),
+            border: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             list_devices,
@@ -427,12 +467,18 @@ pub fn run() {
             view_input,
             screen_permission,
             open_screen_settings,
+            relaunch,
+            get_border_pref,
+            set_border_pref,
             firewall_status,
             fix_firewall,
             request_perm,
             refresh_perms
         ])
         .setup(|app| {
+            if border_marker(app.handle()).is_some_and(|m| m.exists()) {
+                app.state::<AppState>().border.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // Mac 上做成纯菜单栏应用，不占 Dock
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);

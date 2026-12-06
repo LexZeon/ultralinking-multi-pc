@@ -44,6 +44,7 @@ export function init(c) {
   }
   // 被拒绝的（对方没开协同、没给权限）隔一会儿再试，那边改好了这边自己就出来了
   setInterval(() => {
+    if (!enabled) return; // 实时画面关着：什么都不做
     for (const tl of tiles.values()) if (tl.err && tl.err !== "offline" && Date.now() - tl.errAt > 8000) (tl.err = null), (tl.want = null);
     sync();
   }, 4000);
@@ -63,10 +64,22 @@ async function setEnabled(on, ask) {
   store.set("ul.live", on ? "1" : "0");
   reflect();
   if (on && ask && !(await api.screenPermission(true))) {
-    ctx.toast(t("screenPermLocal"), 7000, { label: t("permissionOpen"), run: api.openScreenSettings });
+    ctx.toast(t("screenPermLocal"), 7000, { label: t("permissionOpen"), run: openSettingsThenOfferRelaunch });
   }
   if (!on) for (const tl of tiles.values()) stop(tl), (tl.base = tl.region = null), paintTile(tl);
   sync();
+}
+
+// Mac 的屏幕录制允许后要重开软件才生效：打开系统设置，等人回到面板时给一个「重新打开」
+function openSettingsThenOfferRelaunch() {
+  api.openScreenSettings();
+  const back = () => {
+    window.removeEventListener("focus", back);
+    api.screenPermission(false).then((ok) => {
+      if (!ok) ctx.toast(t("screenPermRelaunch"), 15000, { label: t("relaunch"), run: api.relaunch });
+    });
+  };
+  setTimeout(() => window.addEventListener("focus", back), 800);
 }
 
 // build() 每次重建屏幕元素时调用：给屏加上画布
@@ -217,7 +230,7 @@ export function onEngine(n) {
       }
       return;
     case "screenPermissionNeeded":
-      return ctx.toast(t("screenPermAsked", { name: n.by }), 9000, { label: t("permissionOpen"), run: api.openScreenSettings });
+      return ctx.toast(t("screenPermAsked", { name: n.by }), 9000, { label: t("permissionOpen"), run: openSettingsThenOfferRelaunch });
     case "watched":
       document.body.classList.toggle("watched", n.names.length > 0);
       if (n.names.length) ctx.toast(t("watchedBy", { name: n.names.join(t("listSep")) }), 3500);
@@ -255,8 +268,8 @@ function buildViewer() {
     <p class="vmsg glass" id="v-msg" role="status" hidden></p>`;
   ctx.stage.append(v);
   $("v-close").addEventListener("click", close);
-  $("v-op").addEventListener("click", () => setMode("operate"));
-  $("v-look").addEventListener("click", () => setMode("look"));
+  $("v-op").addEventListener("click", () => (store.set("ul.viewMode", "operate"), setMode("operate")));
+  $("v-look").addEventListener("click", () => (store.set("ul.viewMode", "look"), setMode("look")));
   $("v-in").addEventListener("click", () => zoomAt(1.25));
   $("v-out").addEventListener("click", () => zoomAt(1 / 1.25));
   $("v-fit").addEventListener("click", fit);
@@ -312,7 +325,8 @@ export async function open(r) {
   const tl = tiles.get(viewer.key);
   if (tl?.err) setViewerMsg(t(ERR_TEXT[tl.err] ?? "liveErr", { name: d.name }));
   if (tl) (tl.err = null), (tl.want = null);
-  setMode(d.local ? "look" : "operate");
+  // 默认先「查看」：鼠标一进画面就发过去容易误操作；点过「操作」以后记住这个选择
+  setMode(d.local ? "look" : store.get("ul.viewMode") === "operate" ? "operate" : "look");
   layout();
   fit();
   $("vcanvas").focus();
