@@ -39,9 +39,9 @@ fn home() -> PathBuf {
 /// Mac ~/Library/Application Support，Windows %APPDATA%，其他 ~/.config
 fn app_data() -> PathBuf {
     if cfg!(target_os = "macos") {
-        home().join("Library/Application Support")
+        home().join("Library").join("Application Support")
     } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData/Roaming"))
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData").join("Roaming"))
     } else {
         std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"))
     }
@@ -54,7 +54,7 @@ fn claude_desktop_config() -> PathBuf {
         if let Ok(rd) = fs::read_dir(PathBuf::from(local).join("Packages")) {
             for e in rd.flatten() {
                 if e.file_name().to_string_lossy().starts_with("Claude_") {
-                    let p = e.path().join("LocalCache/Roaming/Claude");
+                    let p = e.path().join("LocalCache").join("Roaming").join("Claude");
                     if p.is_dir() {
                         return p.join("claude_desktop_config.json");
                     }
@@ -62,7 +62,7 @@ fn claude_desktop_config() -> PathBuf {
             }
         }
     }
-    app_data().join("Claude/claude_desktop_config.json")
+    app_data().join("Claude").join("claude_desktop_config.json")
 }
 
 fn clients() -> Vec<Client> {
@@ -70,11 +70,11 @@ fn clients() -> Vec<Client> {
     vec![
         Client { id: "claude-desktop", name: "Claude Desktop", kind: Kind::McpServers, path: claude_desktop_config() },
         Client { id: "claude-code", name: "Claude Code", kind: Kind::ClaudeCode, path: h.join(".claude.json") },
-        Client { id: "cursor", name: "Cursor", kind: Kind::McpServers, path: h.join(".cursor/mcp.json") },
-        Client { id: "windsurf", name: "Windsurf", kind: Kind::McpServers, path: h.join(".codeium/windsurf/mcp_config.json") },
-        Client { id: "codex", name: "Codex", kind: Kind::CodexToml, path: h.join(".codex/config.toml") },
-        Client { id: "gemini", name: "Gemini CLI", kind: Kind::McpServers, path: h.join(".gemini/settings.json") },
-        Client { id: "vscode", name: "VS Code (Copilot)", kind: Kind::VsCode, path: app_data().join("Code/User/mcp.json") },
+        Client { id: "cursor", name: "Cursor", kind: Kind::McpServers, path: h.join(".cursor").join("mcp.json") },
+        Client { id: "windsurf", name: "Windsurf", kind: Kind::McpServers, path: h.join(".codeium").join("windsurf").join("mcp_config.json") },
+        Client { id: "codex", name: "Codex", kind: Kind::CodexToml, path: h.join(".codex").join("config.toml") },
+        Client { id: "gemini", name: "Gemini CLI", kind: Kind::McpServers, path: h.join(".gemini").join("settings.json") },
+        Client { id: "vscode", name: "VS Code (Copilot)", kind: Kind::VsCode, path: app_data().join("Code").join("User").join("mcp.json") },
     ]
 }
 
