@@ -691,3 +691,21 @@ async fn away_display_switches_monitor_input() {
     assert!(saved.contains("\"here\":17") && saved.contains("\"away\":15"), "{saved}");
     a.h.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collab_switch_is_shared() {
+    // 一台开 / 关协同，所有配对的电脑一起变；离线时错过的改动连上后补上
+    let a = node("A", tmpdir("ca"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("cb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    until("连上", || a.h.devices().iter().all(|d| d.online) && b.h.devices().iter().all(|d| d.online)).await;
+    a.h.set_collab(false);
+    until("B 跟着关掉", || !b.h.status().collab).await;
+    a.h.set_collab(true);
+    until("B 跟着打开", || b.h.status().collab).await;
+    b.h.set_collab(false);
+    until("A 跟着关掉", || !a.h.status().collab).await;
+    until("A 收到通知", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::Collab { on: false }))).await;
+    a.h.shutdown();
+    b.h.shutdown();
+}

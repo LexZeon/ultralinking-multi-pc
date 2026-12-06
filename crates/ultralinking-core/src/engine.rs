@@ -10,7 +10,7 @@ use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
 use crate::net::{self, Link};
 use crate::perms::{self, PermState};
-use crate::proto::{Msg, VERSION, VERSION_PERMS, VERSION_WATCH};
+use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_PERMS, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -63,6 +63,8 @@ impl Config {
 pub enum Notice {
     /// 电脑列表或在线状态变了
     Devices,
+    /// 别的电脑开 / 关了协同，本机跟着变了（托盘和界面要更新）
+    Collab { on: bool },
     /// 没能把「给别的电脑用」的屏从桌面上摘掉（比如只剩这一块屏）
     ParkFailed,
     /// 显示器还不知道本机是哪一路输入：请用户按一下显示器的输入按钮切过来（done=false）；记住了（done=true）
@@ -414,6 +416,8 @@ struct Engine {
     /// 「给别的电脑用」、已经从本机桌面上摘掉的屏（记住它们原来的样子，排列里照常显示）
     parked: Parked,
     collab: bool,
+    /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
+    collab_rev: u64,
     permission: bool,
     input_ok: bool,
 
@@ -525,6 +529,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let settings: serde_json::Value =
         std::fs::read_to_string(cfg.dir.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let collab = settings.get("collab").and_then(|v| v.as_bool()).unwrap_or(false);
+    let collab_rev = settings.get("collabRev").and_then(|v| v.as_u64()).unwrap_or(0);
     let trusted = store.peers().into_iter().map(|p| (p.id.clone(), p)).collect();
 
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -550,6 +555,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         rev,
         parked,
         collab,
+        collab_rev,
         permission: false,
         input_ok: false,
         hub,
@@ -870,7 +876,7 @@ impl Engine {
     }
 
     fn save_settings(&self) {
-        let _ = std::fs::write(self.cfg.dir.join("settings.json"), serde_json::json!({ "collab": self.collab }).to_string());
+        let _ = std::fs::write(self.cfg.dir.join("settings.json"), serde_json::json!({ "collab": self.collab, "collabRev": self.collab_rev }).to_string());
     }
 
     /// 检查权限，有权限就装钩子（协同模式关着时钩子不吞任何事件）。prompt=true 时弹系统授权框
@@ -1114,7 +1120,7 @@ impl Engine {
 
     fn on_cmd(&mut self, c: Cmd) {
         match c {
-            Cmd::SetCollab(on) => self.set_collab(on),
+            Cmd::SetCollab(on) => self.set_collab_everywhere(on),
             Cmd::SetLayout(mut v) => {
                 self.rev = now_ms().max(self.rev + 1);
                 if let Some(o) = v.as_object_mut() {
@@ -1250,6 +1256,20 @@ impl Engine {
         }
     }
 
+    /// 用户在这台电脑上开 / 关协同：所有连着的电脑一起开关，离线的连上时补上
+    fn set_collab_everywhere(&mut self, on: bool) {
+        // 低 10 位放本机 id 的一段：两台在同一毫秒里改，也分得出先后，所有电脑结论一致
+        let salt = u64::from_str_radix(self.me.id.get(..4).unwrap_or("0"), 16).unwrap_or(0) & 0x3ff;
+        self.collab_rev = ((now_ms() << 10) | salt).max(self.collab_rev + 1);
+        self.set_collab(on);
+        let m = Msg::Collab { on, rev: self.collab_rev };
+        for &cid in self.sessions.values() {
+            if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= VERSION_COLLAB) {
+                let _ = c.tx.send(m.clone());
+            }
+        }
+    }
+
     fn set_collab(&mut self, on: bool) {
         self.collab = on;
         self.save_settings();
@@ -1356,6 +1376,9 @@ impl Engine {
         if conn.version >= VERSION_PERMS {
             let _ = conn.tx.send(Msg::Perms(self.my_perms.clone()));
         }
+        if conn.version >= VERSION_COLLAB && self.collab_rev > 0 {
+            let _ = conn.tx.send(Msg::Collab { on: self.collab, rev: self.collab_rev });
+        }
         self.conns.insert(up.conn, conn);
         self.sessions.insert(peer.clone(), up.conn);
         self.next_try.remove(&peer);
@@ -1395,6 +1418,17 @@ impl Engine {
             Msg::Pong { t } => {
                 let now = self.epoch.elapsed().as_micros() as u64;
                 c.rtt = Some(now.saturating_sub(t) as f32 / 1000.0);
+            }
+            Msg::Collab { on, rev } => {
+                if rev > self.collab_rev {
+                    self.collab_rev = rev;
+                    if on != self.collab {
+                        self.set_collab(on);
+                        self.notify(Notice::Collab { on });
+                    } else {
+                        self.save_settings();
+                    }
+                }
             }
             Msg::Layout { rev, json } => {
                 if rev > self.rev {
@@ -1959,7 +1993,7 @@ impl Engine {
             task.abort();
         });
         if !self.collab {
-            self.set_collab(true);
+            self.set_collab_everywhere(true);
         }
         self.notify(Notice::PairDone { ok: true, peer: ps.peer_name, reason: None });
         self.notify(Notice::Devices);

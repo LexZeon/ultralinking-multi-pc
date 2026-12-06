@@ -5,10 +5,12 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
+/// 从这一版起协同开关在所有电脑间同步
+pub const VERSION_COLLAB: u16 = 4;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -71,6 +73,10 @@ pub enum Msg {
     Perms(Vec<crate::perms::PermState>),
     /// 请对方在它那台电脑上弹出这一项的系统授权框 / 打开设置页（允许仍由那台前的人点）
     PermRequest { kind: String },
+
+    // —— 协同开关（所有配对的电脑一起开关）——
+    /// rev：改动时间（毫秒），大的为准；连上时也互发一次，离线时错过的改动会补上
+    Collab { on: bool, rev: u64 },
 }
 
 impl Msg {
