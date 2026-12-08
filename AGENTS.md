@@ -38,11 +38,11 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 
 | Command | What it does |
 |---|---|
-| `ultralinking devices` | List this computer and the paired ones |
+| `ultralinking devices` | List this computer and the paired ones; `link` says whether each is reached over `lan` or `bluetooth`, `backup` whether the other path is standing by |
 | `ultralinking layout` | Print the saved arrangement, or `null` |
 | `ultralinking layout path` | Print where the arrangement file lives |
 | `ultralinking layout set <file>` (or `-` for stdin) | Replace the arrangement; the panel picks it up next time it opens |
-| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are |
+| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are, Bluetooth state (`on` / `centralOnly` / `off` / `unsupported` / `denied`) |
 | `ultralinking found` | Computers nearby that are not paired yet |
 | `ultralinking stats` | Live pictures this computer is sending: frames per second, capture and encode time, how long the viewer takes to confirm each frame |
 | `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |

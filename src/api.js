@@ -10,11 +10,11 @@ const MOCK_DEVICES = [
     { id: "main", name: "DELL U2723QE", width: 2560, height: 1440, x: 0, y: 0, physicalMm: [597, 336] },
     { id: "side", name: "竖屏", width: 1080, height: 1920, x: -1080, y: -240, physicalMm: [336, 597] },
   ] },
-  { id: "macbook", name: "MacBook Pro", os: "macos", online: true, local: false, displays: [
+  { id: "macbook", name: "MacBook Pro", os: "macos", online: true, local: false, link: "bluetooth", displays: [
     { id: "builtin", name: "内建显示器", width: 1512, height: 982, x: 0, y: 0, physicalMm: [302, 196] },
     { id: "studio", name: "Studio Display", width: 2560, height: 1440, x: -524, y: -1440, physicalMm: [597, 336] },
   ] },
-  { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, displays: [
+  { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, link: "lan", backup: true, displays: [
     { id: "builtin", name: "内建显示器", width: 2240, height: 1260, x: 0, y: 0, physicalMm: [522, 294] },
   ] },
   { id: "travel", name: "出差笔记本", os: "windows", online: false, local: false, lastSeen: Date.now() - 3 * 3600e3, displays: [
@@ -121,7 +121,7 @@ export function onPrefsChanged(cb) {
 // —— 真实连接（核心库）——
 // 浏览器预览里用一台假的「附近的电脑」演示配对流程
 
-const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }];
+const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }, { id: "car", name: "车上的 Surface", os: "windows", bluetooth: true }];
 const engineListeners = [];
 const emitPreview = (n) => setTimeout(() => engineListeners.forEach((cb) => cb(n)), 500);
 

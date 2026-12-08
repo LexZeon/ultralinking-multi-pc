@@ -732,6 +732,16 @@ function screenName(rectId) {
   return d.displays.length > 1 ? `${d.name} · ${d.displays[r.di].name}` : d.name;
 }
 
+const BT_PATH = "M6.5 7l7 6-3.5 3V4l3.5 3-7 6";
+function btGlyph(tipKey) {
+  const s = document.createElement("span");
+  s.className = "bt";
+  s.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${BT_PATH}"/></svg>`;
+  s.title = t(tipKey);
+  s.setAttribute("aria-label", s.title);
+  return s;
+}
+
 function deviceRow(d) {
   const i = devIndex(d.id);
   const li = document.createElement("li");
@@ -742,6 +752,15 @@ function deviceRow(d) {
   li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${t(d.online ? "online" : "offline")}"></span>`;
   li.querySelector(".dn").textContent = d.name + (d.local ? t("local") : "");
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
+  // 走蓝牙：在线圆点换成同样绿色的蓝牙记号（不占地方）；局域网带蓝牙热备用只在提示里说
+  if (d.online && d.link === "bluetooth") {
+    const dot = li.querySelector(".dot");
+    const bt = btGlyph("viaBluetooth");
+    bt.title += dot.title.replace(t("online"), "");
+    dot.replaceWith(bt);
+  } else if (d.online && d.backup) {
+    li.querySelector(".dot").title += ` · ${t("bluetoothBackup")}`;
+  }
   if (d.displays.length > 1) {
     const c = document.createElement("span");
     c.className = "count";
@@ -1140,6 +1159,7 @@ async function renderFound() {
       li.innerHTML = `<span class="os"></span><span class="fn"></span><button class="btn small prominent"></button>`;
       li.querySelector(".os").textContent = OS_LABEL[f.os] ?? f.os;
       li.querySelector(".fn").textContent = f.name;
+      if (f.bluetooth) li.querySelector(".fn").after(btGlyph("foundBluetooth"));
       const b = li.querySelector("button");
       b.textContent = t("connect");
       b.addEventListener("click", () => {

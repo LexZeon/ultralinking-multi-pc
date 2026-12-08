@@ -67,7 +67,7 @@
   "controlLocal": "「{name}」就是你正在用的这台电脑。",
   "addComputer": "添加电脑",
   "addTitle": "添加电脑",
-  "addHint": "同一局域网里、也装了 UltraLinking 的电脑会出现在这里。",
+  "addHint": "附近装了 UltraLinking 的电脑会出现在这里：同一个网络里的，或者蓝牙够得着的。",
   "searching": "正在寻找附近的电脑…",
   "connect": "连接",
   "close": "关闭",
@@ -159,5 +159,9 @@
   "parkFailed": "没能把这块屏从桌面上摘掉。光标照样不会进去；也可以在那台电脑上按 Win+P 选择只用其他屏。",
   "inputLearn": "按一下 {screen} 上的输入按钮，切到这台电脑。记住以后，下次一键就能切过来。",
   "inputLearned": "记住了 {screen} 的输入，以后一键切换。",
-  "linkIdle": "{name} 离线了，这条边暂时不通；它上线后会自动接上。"
+  "linkIdle": "{name} 离线了，这条边暂时不通；它上线后会自动接上。",
+  "viaBluetooth": "通过蓝牙连接（不在同一个网络里）",
+  "bluetoothBackup": "蓝牙随时备用",
+  "foundBluetooth": "在蓝牙上找到（不在同一个网络里）",
+  "liveErrBt": "「{name}」现在通过蓝牙连接，蓝牙传不了实时画面"
 }

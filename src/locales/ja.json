@@ -67,7 +67,7 @@
   "controlLocal": "「{name}」は今使っているコンピュータです。",
   "addComputer": "コンピュータを追加",
   "addTitle": "コンピュータを追加",
-  "addHint": "同じネットワークで UltraLinking を実行しているコンピュータがここに表示されます。",
+  "addHint": "近くで UltraLinking を実行しているコンピュータ（同じネットワーク上、または Bluetooth で届くもの）がここに表示されます。",
   "searching": "近くのコンピュータを探しています…",
   "connect": "接続",
   "close": "閉じる",
@@ -159,5 +159,9 @@
   "parkFailed": "この画面をデスクトップから外せませんでした。ポインタは入りません。そのコンピュータで Win+P を押して他の画面だけを選ぶこともできます。",
   "inputLearn": "{screen} の入力ボタンを押して、このコンピュータに切り替えてください。覚えた後は 1 クリックで切り替えられます。",
   "inputLearned": "{screen} の入力を覚えました。次から 1 クリックで切り替えます。",
-  "linkIdle": "{name} はオフラインのため、この境界は戻るまで使えません。"
+  "linkIdle": "{name} はオフラインのため、この境界は戻るまで使えません。",
+  "viaBluetooth": "Bluetooth で接続中（同じネットワークにいません）",
+  "bluetoothBackup": "Bluetooth が予備で待機",
+  "foundBluetooth": "Bluetooth で見つかりました（同じネットワークにいません）",
+  "liveErrBt": "「{name}」は Bluetooth で接続中のため、ライブ画面は表示できません"
 }

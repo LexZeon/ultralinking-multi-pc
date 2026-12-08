@@ -4,11 +4,12 @@
 //! 控制方 = 键鼠真正插着的那台。光标推出本机通往别的电脑的边 → 本机冻结隐藏光标、把键鼠转发过去；
 //! 被控方光标推出它的边 → 告诉控制方落到哪（回控制方自己，或者继续交给第三台）。
 
+use crate::bluetooth::{self, BtEvent, BtState};
 use crate::discovery::{self, Beacon, Seen};
 use crate::geometry::{DeviceInfo, Display, World};
 use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
-use crate::net::{self, Link};
+use crate::net::{self, Link, Via, Wire};
 use crate::perms::{self, PermState};
 use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_PERMS, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
@@ -29,6 +30,10 @@ const DEAD_AFTER: Duration = Duration::from_millis(3500);
 const FOUND_TTL: Duration = Duration::from_secs(12);
 const PAIR_TTL: Duration = Duration::from_secs(120);
 const DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 蓝牙上这么久没再看到就不拿它去连
+const BT_FRESH: Duration = Duration::from_secs(30);
+/// 走蓝牙时剪贴板文字最多这么大（蓝牙一秒几十 KB，太大会把键鼠堵住）
+const BT_CLIP_MAX: usize = 64 * 1024;
 
 pub struct Config {
     pub dir: PathBuf,
@@ -49,11 +54,13 @@ pub struct Config {
     pub extra_perms: Arc<dyn perms::Extra>,
     /// 控制接口的地址再写一份到用户目录 ~/.ultralinking/（正式程序打开；见 control::home_file）
     pub control_home: bool,
+    /// 蓝牙通道（和局域网同时用；没有蓝牙的电脑自动跳过）
+    pub bluetooth: bool,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra) }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true }
     }
 }
 
@@ -137,6 +144,10 @@ pub struct DeviceView {
     pub displays: Vec<Display>,
     pub rtt_ms: Option<f32>,
     pub addr: Option<String>,
+    /// 现在走哪条路：lan（局域网 / Wi-Fi）或 bluetooth；离线为 None
+    pub link: Option<&'static str>,
+    /// 另一条路也连着、随时顶上（局域网为主时蓝牙热备用）
+    pub backup: bool,
     /// 离线电脑上次在线的时间（毫秒时间戳），界面显示「上次在线 X 分钟前」；在线或不知道时为 None
     pub last_seen: Option<u64>,
     /// 这台电脑的系统权限（本机实时；别的电脑是它最后一次同步过来的，离线或旧版本为空）
@@ -148,6 +159,8 @@ pub struct FoundView {
     pub id: String,
     pub name: String,
     pub os: String,
+    /// 只在蓝牙上看到（不在同一个网络里）
+    pub bluetooth: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -163,6 +176,8 @@ pub struct Status {
     pub pairing: Option<String>,
     /// 钩子诊断：收到的键数、Esc 次数、最近一次 Esc 的修饰键（1 Ctrl 2 Alt 4 Shift 8 Win）、急停是否在拦
     pub hook: Option<serde_json::Value>,
+    /// 本机蓝牙：starting / on / centralOnly / off / unsupported / denied
+    pub bluetooth: Option<BtState>,
 }
 
 #[derive(Default)]
@@ -346,9 +361,10 @@ enum Ev {
     Cmd(Cmd),
     Seen(Seen),
     Input(Captured),
-    Accepted(TcpStream),
+    Accepted(Wire),
+    Bt(BtEvent),
     Up(Box<Up>),
-    Failed { conn: u64, peer: Option<String>, reason: String },
+    Failed { conn: u64, peer: Option<String>, reason: String, bt: bool },
     Msg { conn: u64, msg: Msg },
     Down { conn: u64 },
     Clip { peer: String, text: String },
@@ -361,7 +377,7 @@ struct Up {
     hello: Msg,
     tx: UnboundedSender<Msg>,
     dialed: bool,
-    addr: SocketAddr,
+    via: Via,
     pair: bool,
 }
 
@@ -373,7 +389,7 @@ struct Conn {
     pair: bool,
     last_rx: Instant,
     rtt: Option<f32>,
-    addr: SocketAddr,
+    via: Via,
     hh: Vec<u8>,
     public: Vec<u8>,
     name: String,
@@ -393,6 +409,22 @@ struct Found {
     beacon: Beacon,
     addrs: Vec<SocketAddr>,
     seen: Instant,
+    /// 局域网上最后一次看到
+    lan_seen: Option<Instant>,
+    /// 本机蓝牙给它的编号，和蓝牙上第一次 / 最后一次看到的时间
+    bt: Option<(String, Instant, Instant)>,
+}
+
+impl Found {
+    fn bt_dev(&self) -> Option<&str> {
+        self.bt.as_ref().filter(|b| b.2.elapsed() < BT_FRESH).map(|b| b.0.as_str())
+    }
+}
+
+/// 怎么去连
+enum Dial {
+    Tcp(Vec<SocketAddr>),
+    Bt(String),
 }
 
 enum Focus {
@@ -414,6 +446,8 @@ struct PairState {
     started: Instant,
     /// 被动方先生成的 SPAKE2 状态
     spake: Option<spake2::Spake2<spake2::Ed25519Group>>,
+    /// 已经试过用蓝牙连
+    tried_bt: bool,
 }
 
 enum ClipReq {
@@ -433,7 +467,13 @@ struct Engine {
     trusted: HashMap<String, PeerRecord>,
     conns: HashMap<u64, Conn>,
     sessions: HashMap<String, u64>,
+    /// 另一条路上的连接（热备用）：主连接断了立刻顶上，不用重连
+    standby: HashMap<String, u64>,
     dialing: HashSet<String>,
+    bt_dialing: HashSet<String>,
+    /// 下次什么时候试另一条路（主连接在走蓝牙时试局域网，在走局域网时补一条蓝牙备用）
+    alt_try: HashMap<String, (Instant, Duration)>,
+    bt: Option<bluetooth::Bluetooth>,
     /// 还没握手完成的连接任务
     tasks: HashMap<u64, tokio::task::AbortHandle>,
     next_try: HashMap<String, (Instant, Duration)>,
@@ -539,7 +579,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let accept_tx = ev_tx.clone();
     tokio::spawn(async move {
         while let Ok((s, _)) = listener.accept().await {
-            if accept_tx.send(Ev::Accepted(s)).is_err() {
+            if accept_tx.send(Ev::Accepted(Wire::Tcp(s))).is_err() {
                 break;
             }
         }
@@ -582,7 +622,11 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         trusted,
         conns: HashMap::new(),
         sessions: HashMap::new(),
+        standby: HashMap::new(),
         dialing: HashSet::new(),
+        bt_dialing: HashSet::new(),
+        alt_try: HashMap::new(),
+        bt: None,
         tasks: HashMap::new(),
         next_try: HashMap::new(),
         found: HashMap::new(),
@@ -624,6 +668,19 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         tokio::spawn(async move {
             while let Some(s) = seen_rx.recv().await {
                 if fwd.send(Ev::Seen(s)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if e.cfg.bluetooth {
+        let (bt_tx, mut bt_rx) = unbounded_channel();
+        let b = Beacon { id: e.me.id.clone(), name: e.me.name.clone(), os: e.me.os.clone(), port };
+        e.bt = Some(bluetooth::start(b, bt_tx));
+        let fwd = ev_tx.clone();
+        tokio::spawn(async move {
+            while let Some(x) = bt_rx.recv().await {
+                if fwd.send(Ev::Bt(x)).is_err() {
                     break;
                 }
             }
@@ -809,6 +866,8 @@ impl Engine {
             displays: self.me.displays.clone(),
             rtt_ms: None,
             addr: None,
+            link: None,
+            backup: false,
             last_seen: None,
             perms: self.my_perms.clone(),
         }];
@@ -824,7 +883,12 @@ impl Engine {
                 local: false,
                 displays: p.displays.clone(),
                 rtt_ms: c.and_then(|c| c.rtt),
-                addr: c.map(|c| c.addr.ip().to_string()),
+                addr: c.and_then(|c| match c.via {
+                    Via::Lan(a) => Some(a.ip().to_string()),
+                    Via::Bluetooth => None,
+                }),
+                link: c.map(|c| if c.via.is_bluetooth() { "bluetooth" } else { "lan" }),
+                backup: c.is_some() && self.standby.get(&p.id).is_some_and(|s| self.conns.contains_key(s)),
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
             });
@@ -833,7 +897,12 @@ impl Engine {
             .found
             .values()
             .filter(|f| !self.trusted.contains_key(&f.beacon.id) && f.seen.elapsed() < FOUND_TTL)
-            .map(|f| FoundView { id: f.beacon.id.clone(), name: f.beacon.name.clone(), os: f.beacon.os.clone() })
+            .map(|f| FoundView {
+                id: f.beacon.id.clone(),
+                name: f.beacon.name.clone(),
+                os: f.beacon.os.clone(),
+                bluetooth: f.bt_dev().is_some() && f.lan_seen.is_none_or(|t| t.elapsed() > FOUND_TTL),
+            })
             .collect();
         found.sort_by(|a, b| a.name.cmp(&b.name));
         let status = Status {
@@ -849,6 +918,7 @@ impl Engine {
             port: self.port,
             pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
             hook: None,
+            bluetooth: self.bt.as_ref().map(|b| b.state()),
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;
@@ -952,20 +1022,36 @@ impl Engine {
             Ev::Msg { conn, msg } => self.on_msg(conn, msg),
             Ev::Cmd(c) => self.on_cmd(c),
             Ev::Seen(s) => self.on_seen(s),
-            Ev::Accepted(s) => self.spawn_conn(Some(s), vec![], false, None, false),
+            Ev::Accepted(s) => self.spawn_conn(Some(s), None, false, None, false),
+            Ev::Bt(b) => self.on_bt(b),
             Ev::Up(up) => self.on_up(*up),
-            Ev::Failed { conn, peer, reason } => {
+            Ev::Failed { conn, peer, reason, bt } => {
                 self.tasks.remove(&conn);
-                log::debug!("连接 {conn} 失败：{reason}");
+                log::debug!("连接 {conn}{} 失败：{reason}", if bt { "（蓝牙）" } else { "" });
                 if let Some(p) = peer {
-                    self.dialing.remove(&p);
+                    if bt {
+                        self.bt_dialing.remove(&p);
+                    } else {
+                        self.dialing.remove(&p);
+                    }
                     if self.pairing.as_ref().is_some_and(|ps| ps.peer == p && ps.conn.is_none()) {
-                        self.pair_fail(Some(reason));
+                        // 局域网连不上：还能在蓝牙上看到它就用蓝牙再试一次
+                        let dev = self.found.get(&p).and_then(|f| f.bt_dev()).map(str::to_string);
+                        match (&mut self.pairing, dev) {
+                            (Some(ps), Some(dev)) if !ps.tried_bt => {
+                                ps.tried_bt = true;
+                                self.spawn_conn(None, Some(Dial::Bt(dev)), true, Some(p), true);
+                            }
+                            _ => self.pair_fail(Some(reason)),
+                        }
                     }
                 }
             }
             Ev::Down { conn } => self.on_down(conn),
             Ev::Clip { peer, text } => {
+                if text.len() > BT_CLIP_MAX && self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
+                    return;
+                }
                 let h = text_hash(&text);
                 if self.clip_known.get(&peer) != Some(&h) && self.send(&peer, Msg::Clipboard { text }) {
                     self.clip_known.insert(peer, h);
@@ -979,22 +1065,32 @@ impl Engine {
         Msg::Hello { id: self.me.id.clone(), name: self.me.name.clone(), os: self.me.os.clone(), displays: self.me.displays.clone(), version: VERSION, pair }
     }
 
-    fn spawn_conn(&mut self, stream: Option<TcpStream>, addrs: Vec<SocketAddr>, initiator: bool, expect: Option<String>, pair: bool) {
+    fn spawn_conn(&mut self, stream: Option<Wire>, dial: Option<Dial>, initiator: bool, expect: Option<String>, pair: bool) {
         let id = self.next_conn;
         self.next_conn += 1;
         let ev = self.ev_tx.clone();
         let private = self.private.clone();
         let hello = self.hello(pair);
+        let bt = matches!(dial, Some(Dial::Bt(_))) || matches!(stream, Some(Wire::Bluetooth(_)));
+        let radio = if matches!(dial, Some(Dial::Bt(_))) { self.bt.as_ref().map(|b| b.handle()) } else { None };
         let h = tokio::spawn(async move {
-            let stream = match stream {
-                Some(s) => s,
-                None => match connect_any(addrs).await {
-                    Some(s) => s,
-                    None => {
-                        let _ = ev.send(Ev::Failed { conn: id, peer: expect, reason: "unreachable".into() });
-                        return;
-                    }
+            let fail = |reason: &str| {
+                let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason: reason.into(), bt });
+            };
+            let stream = match (stream, dial) {
+                (Some(s), _) => s,
+                (None, Some(Dial::Tcp(addrs))) => match connect_any(addrs).await {
+                    Some(s) => Wire::Tcp(s),
+                    None => return fail("unreachable"),
                 },
+                (None, Some(Dial::Bt(dev))) => match radio {
+                    Some(r) => match r.connect(&dev).await {
+                        Ok(s) => Wire::Bluetooth(s),
+                        Err(e) => return fail(&e),
+                    },
+                    None => return fail("bluetoothUnavailable"),
+                },
+                (None, None) => return fail("unreachable"),
             };
             run_conn(ev, id, stream, private, initiator, expect, hello, pair).await
         });
@@ -1005,13 +1101,78 @@ impl Engine {
         if addrs.is_empty() || !self.dialing.insert(peer.clone()) {
             return;
         }
-        self.spawn_conn(None, addrs, true, Some(peer), false);
+        self.spawn_conn(None, Some(Dial::Tcp(addrs)), true, Some(peer), false);
+    }
+
+    fn dial_bt(&mut self, peer: String, dev: String) {
+        if self.bt.is_none() || !self.bt_dialing.insert(peer.clone()) {
+            return;
+        }
+        log::info!("用蓝牙连 {}", self.name_of(&peer));
+        self.spawn_conn(None, Some(Dial::Bt(dev)), true, Some(peer), false);
+    }
+
+    /// 和这台电脑现在走哪条路
+    fn via(&self, peer: &str) -> Option<Via> {
+        self.sessions.get(peer).and_then(|c| self.conns.get(c)).map(|c| c.via)
+    }
+
+    /// 和 peer 之间改走蓝牙了：实时画面停掉（蓝牙传不动），告诉看着的界面原因
+    fn went_bluetooth(&mut self, peer: &str) {
+        let before = self.streams.len();
+        self.streams.retain(|(v, _), _| v != peer);
+        if self.streams.len() != before {
+            self.refresh_watched();
+        }
+        let ds: Vec<String> = self.watching.keys().filter(|(d, _)| d == peer).map(|(_, x)| x.clone()).collect();
+        for display in ds {
+            self.notify(Notice::WatchError { dev: peer.into(), display, reason: "bluetooth".into() });
+        }
+    }
+
+    fn on_bt(&mut self, b: BtEvent) {
+        match b {
+            BtEvent::Seen { beacon, dev } => {
+                let id = beacon.id.clone();
+                self.on_seen(Seen { beacon, addrs: vec![] });
+                if let Some(f) = self.found.get_mut(&id) {
+                    let now = Instant::now();
+                    let first = match &f.bt {
+                        Some((d, first, last)) if *d == dev && last.elapsed() < BT_FRESH => *first,
+                        _ => now,
+                    };
+                    f.bt = Some((dev, first, now));
+                }
+            }
+            BtEvent::Incoming(s) => self.spawn_conn(Some(Wire::Bluetooth(s)), None, false, None, false),
+            BtEvent::State(st) => {
+                log::info!("蓝牙：{st:?}");
+                self.notify(Notice::Devices);
+            }
+        }
     }
 
     fn close(&mut self, conn: u64) {
         if let Some(c) = self.conns.remove(&conn) {
             c.task.abort();
+            if self.standby.get(&c.peer) == Some(&conn) {
+                self.standby.remove(&c.peer);
+                self.notify(Notice::Devices);
+                return;
+            }
             if self.sessions.get(&c.peer) == Some(&conn) {
+                // 另一条路还连着：立刻换过去，键鼠不断
+                if let Some(alt) = self.standby.remove(&c.peer).filter(|a| self.conns.contains_key(a)) {
+                    self.sessions.insert(c.peer.clone(), alt);
+                    let via = self.conns[&alt].via;
+                    log::info!("{} 换到{}", self.name_of(&c.peer), if via.is_bluetooth() { "蓝牙" } else { "局域网" });
+                    if via.is_bluetooth() {
+                        self.went_bluetooth(&c.peer);
+                    }
+                    self.alt_try.insert(c.peer.clone(), (Instant::now() + Duration::from_secs(1), Duration::from_secs(2)));
+                    self.notify(Notice::Devices);
+                    return;
+                }
                 self.sessions.remove(&c.peer);
                 self.peer_perms.remove(&c.peer);
                 if let Some(p) = self.trusted.get_mut(&c.peer) {
@@ -1062,9 +1223,12 @@ impl Engine {
             return;
         }
         let fresh = !self.found.contains_key(&id);
-        let f = self.found.entry(id.clone()).or_insert(Found { beacon: s.beacon.clone(), addrs: vec![], seen: Instant::now() });
+        let f = self.found.entry(id.clone()).or_insert(Found { beacon: s.beacon.clone(), addrs: vec![], seen: Instant::now(), lan_seen: None, bt: None });
         f.beacon = s.beacon;
         f.seen = Instant::now();
+        if !s.addrs.is_empty() {
+            f.lan_seen = Some(Instant::now());
+        }
         for a in s.addrs {
             if !f.addrs.contains(&a) {
                 f.addrs.insert(0, a);
@@ -1096,7 +1260,7 @@ impl Engine {
                 self.close(id);
             }
             for (&cid, c) in &self.conns {
-                if self.sessions.get(&c.peer) == Some(&cid) {
+                if self.sessions.get(&c.peer) == Some(&cid) || self.standby.get(&c.peer) == Some(&cid) {
                     let _ = c.tx.send(Msg::Ping { t });
                 }
             }
@@ -1115,7 +1279,50 @@ impl Engine {
                 }
             }
             self.next_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(4))));
-            self.dial(id, addrs);
+            // 蓝牙上看得到：两边都会去连，id 小的马上连，id 大的等一会儿（对方可能不能被连）再连，免得撞车
+            let bt = self.found.get(&id).and_then(|f| {
+                let dev = f.bt_dev()?;
+                let since = f.bt.as_ref()?.1;
+                (self.me.id < id || since.elapsed() > Duration::from_secs(8)).then(|| dev.to_string())
+            });
+            let lan_fresh = self.found.get(&id).and_then(|f| f.lan_seen).is_some_and(|t| t.elapsed() < FOUND_TTL);
+            self.dial(id.clone(), addrs);
+            // 局域网上刚看到它就先等局域网的结果
+            if let Some(dev) = bt.filter(|_| !lan_fresh && !self.bt_dialing.contains(&id)) {
+                self.dial_bt(id, dev);
+            }
+        }
+        // 已经连着的：补上另一条路。走蓝牙的试局域网（换回更快的路），走局域网的补一条蓝牙热备用
+        if n.is_multiple_of(4) {
+            let peers: Vec<String> = self.sessions.keys().filter(|p| !self.standby.contains_key(*p)).cloned().collect();
+            for id in peers {
+                let Some(via) = self.via(&id) else { continue };
+                let (at, backoff) = self.alt_try.get(&id).copied().unwrap_or((now, Duration::from_secs(2)));
+                if now < at {
+                    continue;
+                }
+                if via.is_bluetooth() {
+                    if self.dialing.contains(&id) {
+                        continue;
+                    }
+                    let mut addrs: Vec<SocketAddr> = self.found.get(&id).map(|f| f.addrs.clone()).unwrap_or_default();
+                    if let Some(p) = self.trusted.get(&id) {
+                        addrs.extend(p.addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()).filter(|a| !addrs.contains(a)).collect::<Vec<_>>());
+                    }
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    self.alt_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(15))));
+                    self.dial(id, addrs);
+                } else {
+                    let Some(dev) = self.found.get(&id).and_then(|f| f.bt_dev()).map(str::to_string) else { continue };
+                    if self.bt_dialing.contains(&id) || !(self.me.id < id || self.found.get(&id).and_then(|f| f.bt.as_ref()).is_some_and(|b| b.1.elapsed() > Duration::from_secs(20))) {
+                        continue;
+                    }
+                    self.alt_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(30))));
+                    self.dial_bt(id, dev);
+                }
+            }
         }
         // 显示器变化（插拔、改分辨率、改缩放）
         // 协同开着每 5 秒看一次权限；关着时 30 秒一次（界面打开时会主动刷新）
@@ -1201,6 +1408,8 @@ impl Engine {
                     return;
                 };
                 let addrs = f.addrs.clone();
+                let bt_dev = f.bt_dev().map(str::to_string);
+                let lan_fresh = f.lan_seen.is_some_and(|t| t.elapsed() < FOUND_TTL);
                 let name = f.beacon.name.clone();
                 self.pairing = Some(PairState {
                     conn: None,
@@ -1214,8 +1423,18 @@ impl Engine {
                     verified: false,
                     started: Instant::now(),
                     spake: None,
+                    tried_bt: false,
                 });
-                self.dial_pair(id, addrs);
+                match bt_dev {
+                    // 只在蓝牙上看得到（不在同一个网络里）：直接走蓝牙
+                    Some(dev) if !lan_fresh || addrs.is_empty() => {
+                        if let Some(ps) = &mut self.pairing {
+                            ps.tried_bt = true;
+                        }
+                        self.spawn_conn(None, Some(Dial::Bt(dev)), true, Some(id), true);
+                    }
+                    _ => self.dial_pair(id, addrs),
+                }
             }
             Cmd::PairCode(code) => self.pair_enter_code(code),
             Cmd::PairCancel => self.pair_cancel_inner(),
@@ -1454,7 +1673,11 @@ impl Engine {
             log::warn!("{name} 的版本不同（{version}），先连上试试");
         }
         if up.dialed {
-            self.dialing.remove(&peer);
+            if up.via.is_bluetooth() {
+                self.bt_dialing.remove(&peer);
+            } else {
+                self.dialing.remove(&peer);
+            }
         }
         let Some(task) = self.tasks.remove(&up.conn) else { return };
         if id != peer {
@@ -1469,7 +1692,7 @@ impl Engine {
             pair: up.pair,
             last_rx: Instant::now(),
             rtt: None,
-            addr: up.addr,
+            via: up.via,
             hh: up.hh,
             public: up.public.clone(),
             name: name.clone(),
@@ -1482,7 +1705,7 @@ impl Engine {
             self.pair_up(up.conn, peer, name, displays);
             return;
         }
-        let Some(rec) = self.trusted.get_mut(&peer) else {
+        let Some(rec) = self.trusted.get(&peer) else {
             log::info!("拒绝未配对的 {name}");
             return; // conn 被丢掉，发送端关闭，连接断开
         };
@@ -1491,6 +1714,32 @@ impl Engine {
         }
         // 两边同时互拨时只留一条：留「id 小的一方拨出」的那条，两边算出来一样
         let preferred = |dialed: bool| dialed == (self.me.id < peer);
+        let bt = up.via.is_bluetooth();
+        let same_kind = |e: &Self, c: u64| e.conns.get(&c).is_some_and(|c| c.via.is_bluetooth() == bt);
+        // 已经有另一条路的主连接：局域网当主、蓝牙当热备用
+        if let Some(&old) = self.sessions.get(&peer).filter(|&&o| self.conns.contains_key(&o) && !same_kind(self, o)) {
+            if bt {
+                // 新来的蓝牙当备用（已有的同类备用按同样的规则留一条）
+                if let Some(&sb) = self.standby.get(&peer) {
+                    if self.conns.get(&sb).is_some_and(|c| preferred(c.dialed)) && !preferred(up.dialed) {
+                        return;
+                    }
+                    self.conns.remove(&sb);
+                }
+                log::info!("{} 的蓝牙备用连上了", name);
+                self.conns.insert(up.conn, conn);
+                self.standby.insert(peer.clone(), up.conn);
+                self.alt_try.remove(&peer);
+                self.notify(Notice::Devices);
+                return;
+            }
+            // 新来的局域网当主，原来走蓝牙的降为备用
+            if let Some(sb) = self.standby.insert(peer.clone(), old) {
+                self.conns.remove(&sb);
+            }
+            self.sessions.remove(&peer);
+            log::info!("{} 换回局域网，蓝牙留作备用", name);
+        }
         if let Some(&old) = self.sessions.get(&peer) {
             let old_pref = self.conns.get(&old).map(|c| preferred(c.dialed)).unwrap_or(false);
             if old_pref && !preferred(up.dialed) {
@@ -1498,11 +1747,12 @@ impl Engine {
             }
             self.conns.remove(&old);
         }
+        let rec = self.trusted.get_mut(&peer).expect("上面查过");
         rec.name = name;
         rec.os = os;
         rec.displays = displays;
-        if up.dialed {
-            let a = up.addr.to_string();
+        if let (true, Via::Lan(addr)) = (up.dialed, up.via) {
+            let a = addr.to_string();
             rec.addrs.retain(|x| *x != a);
             rec.addrs.insert(0, a);
             rec.addrs.truncate(3);
@@ -1532,7 +1782,8 @@ impl Engine {
         self.conns.insert(up.conn, conn);
         self.sessions.insert(peer.clone(), up.conn);
         self.next_try.remove(&peer);
-        log::info!("已连上 {}", self.name_of(&peer));
+        self.alt_try.remove(&peer);
+        log::info!("已连上 {}（{}）", self.name_of(&peer), if bt { "蓝牙" } else { "局域网" });
         // 早就配对过但排列里没有的电脑（比如当时排列被旧数据挡住）：补放进去。
         // 刚配对的由发起方负责放，这里不插手，免得两边同时放、位置来回跳
         if self.trusted.get(&peer).is_some_and(|p| now_ms().saturating_sub(p.paired_at) > 30_000) {
@@ -1782,10 +2033,16 @@ impl Engine {
             self.streams.insert(key, s);
             return;
         }
-        let Some(ver) = self.sessions.get(&dev).and_then(|c| self.conns.get(c)).map(|c| c.version) else {
+        let Some((ver, via)) = self.sessions.get(&dev).and_then(|c| self.conns.get(c)).map(|c| (c.version, c.via)) else {
             self.notify(Notice::WatchError { dev, display, reason: "offline".into() });
             return;
         };
+        if via.is_bluetooth() {
+            // 蓝牙传不动画面：记下来，换回局域网时自动接着看
+            self.watching.insert((dev.clone(), display.clone()), want);
+            self.notify(Notice::WatchError { dev, display, reason: "bluetooth".into() });
+            return;
+        }
         if ver < VERSION_WATCH {
             // 对方还是不支持看屏的旧版：不发（旧版收到不认识的消息会断线），请用户更新那台
             self.notify(Notice::WatchError { dev, display, reason: "oldVersion".into() });
@@ -1818,6 +2075,9 @@ impl Engine {
         };
         if !self.collab {
             return deny(self, "collabOff");
+        }
+        if self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
+            return deny(self, "bluetooth");
         }
         if !self.me.displays.iter().any(|d| d.id == display) {
             return deny(self, "noDisplay");
@@ -2004,7 +2264,7 @@ impl Engine {
     // 码只能试一次，错了要重新发起。
 
     fn dial_pair(&mut self, peer: String, addrs: Vec<SocketAddr>) {
-        self.spawn_conn(None, addrs, true, Some(peer), true);
+        self.spawn_conn(None, Some(Dial::Tcp(addrs)), true, Some(peer), true);
     }
 
     fn pair_up(&mut self, conn: u64, peer: String, name: String, _displays: Vec<Display>) {
@@ -2042,6 +2302,7 @@ impl Engine {
             verified: false,
             started: Instant::now(),
             spake: Some(spake),
+            tried_bt: false,
         });
         self.notify(Notice::PairCode { code, peer: name });
     }
@@ -2144,7 +2405,10 @@ impl Engine {
             os: c.os.clone(),
             public: hex(&c.public),
             displays: c.displays.clone(),
-            addrs: if c.dialed { vec![c.addr.to_string()] } else { old.map(|o| o.addrs.clone()).unwrap_or_default() },
+            addrs: match (c.dialed, c.via) {
+                (true, Via::Lan(a)) => vec![a.to_string()],
+                _ => old.map(|o| o.addrs.clone()).unwrap_or_default(),
+            },
             paired_at: old.map(|o| o.paired_at).unwrap_or_else(now_ms),
             last_seen: now_ms(),
         };
@@ -2317,9 +2581,10 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Option<TcpStream> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: Arc<Vec<u8>>, initiator: bool, expect: Option<String>, hello: Msg, pair: bool) {
+async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<Vec<u8>>, initiator: bool, expect: Option<String>, hello: Msg, pair: bool) {
+    let bt = matches!(stream, Wire::Bluetooth(_));
     let fail = |reason: String| {
-        let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason });
+        let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason, bt });
     };
     let link: Link = match net::handshake(stream, &private, initiator).await {
         Ok(l) => l,
@@ -2333,7 +2598,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: 
     if let Err(e) = w.send(&hello).await {
         return fail(e);
     }
-    let their = match tokio::time::timeout(Duration::from_secs(3), r.recv()).await {
+    let their = match tokio::time::timeout(Duration::from_secs(if bt { 8 } else { 3 }), r.recv()).await {
         Ok(Ok(m @ Msg::Hello { .. })) => m,
         _ => return fail("没有收到问候".into()),
     };
@@ -2356,7 +2621,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: 
         }
         w.shutdown().await;
     });
-    let up = Up { conn: id, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, addr: link.peer_addr, pair: pair || their_pair };
+    let up = Up { conn: id, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
     if ev.send(Ev::Up(Box::new(up))).is_err() {
         return;
     }

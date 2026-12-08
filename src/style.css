@@ -73,6 +73,10 @@ body.native .sidebar.glass { background: transparent; backdrop-filter: none; -we
 .dn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--label-3); flex: none; }
 .dot.on { background: var(--green); }
+/* 走蓝牙的小记号：在侧栏里代替绿色的在线圆点，颜色也一样 */
+.bt { display: inline-flex; flex: none; color: var(--green); margin: 0 -3px; }
+.bt svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.found .bt { color: var(--accent); margin: 0 8px 0 -2px; }
 .edges li { font-size: 12px; color: var(--label-2); padding: 4px 8px; }
 .edges li b { color: var(--label); font-weight: 500; }
 .note { font-size: 11px; color: var(--label-3); margin: 18px 8px 0; line-height: 1.55; }

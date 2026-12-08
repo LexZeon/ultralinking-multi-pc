@@ -67,7 +67,7 @@
   "controlLocal": "“{name}” is the computer you're using now.",
   "addComputer": "Add Computer",
   "addTitle": "Add a Computer",
-  "addHint": "Computers on the same network that run UltraLinking appear here.",
+  "addHint": "Computers nearby that run UltraLinking appear here, on the same network or over Bluetooth.",
   "searching": "Looking for nearby computers…",
   "connect": "Connect",
   "close": "Close",
@@ -159,5 +159,9 @@
   "parkFailed": "Couldn't take this screen off the desktop. The pointer still stays out of it; you can also press Win+P on that computer and pick the other screens.",
   "inputLearn": "Press the input button on {screen} to switch it to this computer. Once it's remembered, switching takes one click.",
   "inputLearned": "Remembered {screen}'s input. Switching now takes one click.",
-  "linkIdle": "{name} is offline, so this edge is idle until it comes back."
+  "linkIdle": "{name} is offline, so this edge is idle until it comes back.",
+  "viaBluetooth": "Connected over Bluetooth (not on the same network)",
+  "bluetoothBackup": "Bluetooth standing by",
+  "foundBluetooth": "Found over Bluetooth (not on the same network)",
+  "liveErrBt": "“{name}” is connected over Bluetooth, which is too slow for a live picture"
 }
