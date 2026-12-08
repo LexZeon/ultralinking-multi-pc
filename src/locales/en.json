@@ -67,7 +67,7 @@
   "controlLocal": "“{name}” is the computer you're using now.",
   "addComputer": "Add Computer",
   "addTitle": "Add a Computer",
-  "addHint": "Computers on the same network that run UltraLinking appear here.",
+  "addHint": "Computers nearby that run UltraLinking appear here, on the same network or over Bluetooth.",
   "searching": "Looking for nearby computers…",
   "connect": "Connect",
   "close": "Close",
@@ -234,5 +234,9 @@
   "borderAgentHere": "An AI assistant on “{name}” is operating this computer",
   "borderAgentLocal": "An AI assistant is operating this computer",
   "borderAgentDriving": "An AI assistant is operating “{name}”",
-  "borderAgentStop": "Press {keys} to stop"
+  "borderAgentStop": "Press {keys} to stop",
+  "viaBluetooth": "Connected over Bluetooth (not on the same network)",
+  "bluetoothBackup": "Bluetooth standing by",
+  "foundBluetooth": "Found over Bluetooth (not on the same network)",
+  "liveErrBt": "“{name}” is connected over Bluetooth, which is too slow for a live picture"
 }

@@ -67,7 +67,7 @@
   "controlLocal": "「{name}」は今使っているコンピュータです。",
   "addComputer": "コンピュータを追加",
   "addTitle": "コンピュータを追加",
-  "addHint": "同じネットワークで UltraLinking を実行しているコンピュータがここに表示されます。",
+  "addHint": "近くで UltraLinking を実行しているコンピュータ（同じネットワーク上、または Bluetooth で届くもの）がここに表示されます。",
   "searching": "近くのコンピュータを探しています…",
   "connect": "接続",
   "close": "閉じる",
@@ -234,5 +234,9 @@
   "borderAgentHere": "「{name}」の AI アシスタントがこのコンピュータを操作しています",
   "borderAgentLocal": "AI アシスタントがこのコンピュータを操作しています",
   "borderAgentDriving": "AI アシスタントが「{name}」を操作しています",
-  "borderAgentStop": "{keys} で停止"
+  "borderAgentStop": "{keys} で停止",
+  "viaBluetooth": "Bluetooth で接続中（同じネットワークにいません）",
+  "bluetoothBackup": "Bluetooth が予備で待機",
+  "foundBluetooth": "Bluetooth で見つかりました（同じネットワークにいません）",
+  "liveErrBt": "「{name}」は Bluetooth で接続中のため、ライブ画面は表示できません"
 }

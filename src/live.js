@@ -203,7 +203,7 @@ function showErr(tl) {
   tl.el.classList.toggle("live-err", !!text);
 }
 
-const ERR_TEXT = { collabOff: "liveErrCollab", permission: "liveErrPerm", offline: "liveErrOffline", noDisplay: "liveErr", oldVersion: "liveErrOld" };
+const ERR_TEXT = { collabOff: "liveErrCollab", permission: "liveErrPerm", offline: "liveErrOffline", noDisplay: "liveErr", oldVersion: "liveErrOld", bluetooth: "liveErrBt" };
 const deviceName = (id) => ctx.devices().find((d) => d.id === id)?.name ?? id;
 
 // 核心库的通知

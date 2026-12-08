@@ -21,8 +21,18 @@ arboard = { version = "3", default-features = false }
 log = "0.4"
 jpeg-encoder = "0.7"
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# 蓝牙：连别人（central）用 bluest；被别人连（peripheral）各平台自己写，见 bluetooth/
+bluest = "0.7"
+futures-lite = "2"
+uuid = "1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSUUID", "NSObject", "NSValue"] }
+objc2-core-bluetooth = "0.3"
+dispatch2 = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -44,7 +54,16 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Foundation",
+  "Foundation_Collections",
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_GenericAttributeProfile",
+  "Devices_Bluetooth_Advertisement",
+  "Devices_Radios",
+  "Storage_Streams",
 ] }
+windows-future = "0.3"
+windows-core = "0.62"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

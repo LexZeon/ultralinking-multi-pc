@@ -67,7 +67,7 @@
   "controlLocal": "「{name}」就是你正在用的这台电脑。",
   "addComputer": "添加电脑",
   "addTitle": "添加电脑",
-  "addHint": "同一局域网里、也装了 UltraLinking 的电脑会出现在这里。",
+  "addHint": "附近装了 UltraLinking 的电脑会出现在这里：同一个网络里的，或者蓝牙够得着的。",
   "searching": "正在寻找附近的电脑…",
   "connect": "连接",
   "close": "关闭",
@@ -234,5 +234,9 @@
   "borderAgentHere": "「{name}」上的 AI 助手正在操作本机",
   "borderAgentLocal": "AI 助手正在操作本机",
   "borderAgentDriving": "AI 助手正在操作「{name}」",
-  "borderAgentStop": "按 {keys} 停止"
+  "borderAgentStop": "按 {keys} 停止",
+  "viaBluetooth": "通过蓝牙连接（不在同一个网络里）",
+  "bluetoothBackup": "蓝牙随时备用",
+  "foundBluetooth": "在蓝牙上找到（不在同一个网络里）",
+  "liveErrBt": "「{name}」现在通过蓝牙连接，蓝牙传不了实时画面"
 }

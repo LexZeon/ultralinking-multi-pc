@@ -2,6 +2,7 @@
 //! 界面（Tauri）和命令行都只通过 [`engine::Handle`] 使用它。
 
 pub mod agent;
+pub mod bluetooth;
 pub mod control;
 pub mod discovery;
 pub mod engine;
