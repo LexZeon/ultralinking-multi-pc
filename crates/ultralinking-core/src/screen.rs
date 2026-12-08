@@ -45,7 +45,7 @@ pub struct Want {
 }
 
 impl Want {
-    fn sane(mut self) -> Want {
+    pub(crate) fn sane(mut self) -> Want {
         self.max_w = self.max_w.clamp(16, 7680);
         self.max_h = self.max_h.clamp(16, 4320);
         self.fps = self.fps.clamp(1, 60);

@@ -35,6 +35,17 @@ irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts
 
 手动配置也可以：在助手的 MCP 设置里加一个 stdio 服务，命令是程序路径（Windows `%LOCALAPPDATA%\UltraLinking Multi PC\ultralinking.exe`，Mac `/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking`），参数 `mcp`。只改 `ultralinking` 这一项，原来的设置都保留，第一次改之前会留一份 `.ultralinking-backup`。
 
+### 经由一台电脑看、操作所有电脑
+
+助手只要接在一台电脑上，就能截任何一台连上的电脑的屏、在上面点按、拖动、滚动、按快捷键、打字（中文也行，走粘贴，输入法不捣乱，用完把剪贴板换回去）、读写剪贴板，和地图总览一样不受排列里挨不挨着的限制。比如在 Windows 上跟 Claude 说「在 Mac 上打开设置，切成深色模式」。
+
+- **授权只有你能给**：「连接 AI 助手」里的「助手能做什么」，所有电脑一键设，或逐台设：关 / 只看（截屏）/ 操作（键鼠、剪贴板），有效期可选一直、1 小时、8 小时。默认全关；助手没有给自己授权的工具。命令行 `ultralinking agent allow <电脑|all> off|view|control [小时]` 也行（给人用的）。
+- **看得见**：助手在操作哪台，那台四周亮框、顶上写「“X”上的 AI 助手正在操作本机」，不管蓝框开关开没开；助手所在的电脑顶上也写着它在操作哪台。10 秒没动作就把键鼠还回去。
+- **急停**：在助手所在的电脑或被操作的那台按 Ctrl+Alt+Esc（Mac ⌃⌥⎋），立刻停下，所有「操作」授权降为「只看」，要你重新打开。
+- **日志**：每次截屏和操作都记在本机 `agent-log.jsonl`（打字只记字数，不记内容），面板里能看最近几条，`ultralinking agent log` 看更多。
+- MCP 工具：`screenshot`、`click`、`move_pointer`、`drag`、`scroll`、`press_keys`、`type_text`、`read_clipboard`、`write_clipboard`、`done_operating`、`agent_access`。坐标是那块屏最近一张截图里的像素（长边最多 1400）。
+- 读剪贴板、粘贴文字、「AI 正在操作」提示和对方急停需要两边都是这一版；旧版的电脑只能截屏、点按、打英文。
+
 ## 排列和总览
 
 - **排列**：每块屏按实际物理大小显示（系统报的毫米数），可以单独拖动，一台电脑的几块屏也能分开摆；按住 Option/Alt 拖动整台电脑。选中后拖右下角调大小，双击把手回到实际大小。只有挨着的屏之间鼠标会穿过去，跨电脑时按比例换算位置。

@@ -10,6 +10,10 @@ use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
 use crate::net::{self, Link};
 use crate::perms::{self, PermState};
+#[path = "engine_agent.rs"]
+mod agent_impl;
+pub use agent_impl::{AgentCmd, AgentOp};
+
 use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_PERMS, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
@@ -102,6 +106,14 @@ pub enum Notice {
     Perms { dev: String },
     /// 别的电脑请本机弹出某项授权：系统授权框/设置页已经打开，界面要说明是谁请求的、要做什么
     PermRequested { by: String, kind: String },
+    /// 本机的 AI 助手正在操作哪台电脑（None = 没有；local = 本机自己）
+    AgentDriving { dev: Option<String>, name: Option<String>, local: bool },
+    /// AI 助手正经由 by 那台电脑操作本机（None = 停了）
+    AgentHere { by: Option<String> },
+    /// 给助手的授权变了（面板、命令行、急停、到期）
+    AgentAccess,
+    /// 急停把助手的「操作」授权降成了「只看」
+    AgentStopped,
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -208,6 +220,7 @@ enum Cmd {
     Unwatch(String, String),
     FrameAck(String, String),
     View(String, ViewInput),
+    Agent(AgentCmd, Option<agent_impl::Reply>),
     Shutdown,
 }
 
@@ -343,6 +356,12 @@ impl Handle {
     pub fn view_input(&self, dev: &str, input: ViewInput) {
         self.cmd(Cmd::View(dev.into(), input))
     }
+    /// AI 助手的请求（授权、截屏、键鼠、剪贴板）。回复是 JSON：{"ok":true,...} 或 {"ok":false,"error","hint"}
+    pub fn agent(&self, c: AgentCmd) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::Agent(c, Some(tx)));
+        rx
+    }
     /// 本机能不能截屏（Mac：屏幕录制权限）。prompt=true 时请求（用户在总览里打开「实时画面」时）
     pub fn screen_permission(&self, prompt: bool) -> bool {
         self.screen.permitted(prompt)
@@ -368,6 +387,9 @@ enum Ev {
     Msg { conn: u64, msg: Msg },
     Down { conn: u64 },
     Clip { peer: String, text: String },
+    Fetched { peer: String, text: String },
+    /// 剪贴板已经换好：按粘贴键
+    PasteKeys { mac: bool },
 }
 
 struct Up {
@@ -435,6 +457,10 @@ struct PairState {
 enum ClipReq {
     Read { peer: String },
     Set(String),
+    /// 读给 AI 助手（peer 为空 = 本机的助手要）
+    Fetch { peer: String },
+    /// 粘贴一段文字：临时换剪贴板、按粘贴键、再换回原来的
+    Paste { text: String, mac: bool },
 }
 
 struct Engine {
@@ -499,6 +525,8 @@ struct Engine {
     perm_asked: HashMap<String, Instant>,
     /// 别的电脑来配对、码却不对的时间：短时间内错太多次就暂停接受配对（防止有人在局域网里一遍遍猜码）
     pair_fails: Vec<Instant>,
+    /// AI 助手：授权、正在操作哪台、等着的截图
+    agent: agent_impl::AgentState,
 }
 
 fn text_hash(s: &str) -> u64 {
@@ -641,6 +669,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         peer_perms: HashMap::new(),
         perm_asked: HashMap::new(),
         pair_fails: Vec::new(),
+        agent: agent_impl::AgentState::new(crate::agent::Access::load(&cfg.dir)),
         cfg,
     };
     if e.cfg.beacon_port != 0 || e.cfg.mdns {
@@ -689,6 +718,36 @@ fn clipboard_thread(ev: UnboundedSender<Ev>) -> std::sync::mpsc::Sender<ClipReq>
                 ClipReq::Set(t) => {
                     if c.set_text(t).is_err() {
                         cb = None; // 下次重建（Windows 上剪贴板偶尔被别的程序占着）
+                    }
+                }
+                ClipReq::Fetch { peer } => {
+                    let mut text = c.get_text().unwrap_or_default();
+                    if text.len() > net::MAX_MSG / 2 {
+                        let mut cut = net::MAX_MSG / 2;
+                        while !text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        text.truncate(cut);
+                    }
+                    if ev.send(Ev::Fetched { peer, text }).is_err() {
+                        break;
+                    }
+                }
+                ClipReq::Paste { text, mac } => {
+                    let old = c.get_text().ok();
+                    if c.set_text(text.clone()).is_err() {
+                        cb = None;
+                        continue;
+                    }
+                    if ev.send(Ev::PasteKeys { mac }).is_err() {
+                        break;
+                    }
+                    // 等目标程序读完再换回原来的内容（有的程序粘贴时才异步去读）
+                    std::thread::sleep(Duration::from_millis(1500));
+                    if let Some(old) = old {
+                        if c.get_text().ok().as_deref() == Some(text.as_str()) {
+                            let _ = c.set_text(old);
+                        }
                     }
                 }
             }
@@ -993,6 +1052,20 @@ impl Engine {
                 }
             }
             Ev::Down { conn } => self.on_down(conn),
+            Ev::Fetched { peer, text } => {
+                if peer.is_empty() {
+                    self.agent_clip_text("", text);
+                } else {
+                    self.send(&peer, Msg::ClipboardText { text });
+                }
+            }
+            Ev::PasteKeys { mac } => {
+                let m = if mac { keymap::L_GUI } else { keymap::L_CTRL };
+                self.injector.key(m, true);
+                self.injector.key(0x19, true);
+                self.injector.key(0x19, false);
+                self.injector.key(m, false);
+            }
             Ev::Clip { peer, text } => {
                 let h = text_hash(&text);
                 if self.clip_known.get(&peer) != Some(&h) && self.send(&peer, Msg::Clipboard { text }) {
@@ -1071,9 +1144,31 @@ impl Engine {
             self.hub.set_esc_watch(false);
             self.notify(Notice::ViewEnded { dev: peer.into(), reason: "offline".into() });
         }
+        self.agent_lost_peer(peer);
         self.next_try.insert(peer.into(), (Instant::now(), Duration::from_millis(250)));
         self.refresh_zones();
         self.notify(Notice::Devices);
+    }
+
+    /// 被控方：别的电脑来接管本机键鼠，光标放到 (x, y)
+    fn accept_control(&mut self, peer: &str, x: i32, y: i32) {
+        if !self.collab || !self.input_ok {
+            self.send(peer, Msg::Reject);
+            return;
+        }
+        if let Some(old) = self.controlled_by.replace(peer.to_string()) {
+            if old != peer {
+                self.injector.release_all();
+                self.send(&old, Msg::Reject);
+            }
+        }
+        // 自己正在控制别人时被接管：先把自己的键鼠收回来
+        if !matches!(self.focus, Focus::Local) {
+            self.release_local(None);
+        }
+        self.injector.enter(x, y);
+        let name = self.name_of(peer);
+        self.notify(Notice::ControlledBy { dev: Some(peer.to_string()), name: Some(name) });
     }
 
     fn release_local(&mut self, warp: Option<(i32, i32)>) {
@@ -1115,6 +1210,7 @@ impl Engine {
 
     fn tick(&mut self, n: u64) {
         let now = Instant::now();
+        self.agent_tick();
         // 断线检测和测延迟
         if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
@@ -1323,6 +1419,7 @@ impl Engine {
                 }
             }
             Cmd::View(dev, input) => self.view_input(dev, input),
+            Cmd::Agent(c, reply) => self.agent_cmd(c, reply),
             Cmd::TestPush(side) => {
                 if let Some(z) = self.hub.zones().into_iter().find(|z| z.side == side) {
                     let along = (z.from + z.to) / 2;
@@ -1663,25 +1760,7 @@ impl Engine {
                 }
             }
             // —— 被控方 ——
-            Msg::Enter { display: _, x, y } => {
-                if !self.collab || !self.input_ok {
-                    let _ = c.tx.send(Msg::Reject);
-                    return;
-                }
-                if let Some(old) = self.controlled_by.replace(peer.clone()) {
-                    if old != peer {
-                        self.injector.release_all();
-                        self.send(&old, Msg::Reject);
-                    }
-                }
-                // 自己正在控制别人时被接管：先把自己的键鼠收回来
-                if !matches!(self.focus, Focus::Local) {
-                    self.release_local(None);
-                }
-                self.injector.enter(x, y);
-                let name = self.name_of(&peer);
-                self.notify(Notice::ControlledBy { dev: Some(peer), name: Some(name) });
-            }
+            Msg::Enter { display: _, x, y } => self.accept_control(&peer, x, y),
             Msg::Motion { dx, dy } => {
                 if self.controlled_by.as_deref() != Some(&peer) {
                     return;
@@ -1739,6 +1818,7 @@ impl Engine {
                 }
             }
             Msg::Reject => {
+                self.agent_rejected(&peer);
                 if self.view_ctl.as_deref() == Some(&peer) {
                     self.view_ctl = None;
                     self.hub.set_esc_watch(false);
@@ -1774,18 +1854,26 @@ impl Engine {
                 if !self.watching.contains_key(&(peer.clone(), display.clone())) {
                     return; // 已经不看了，迟到的帧
                 }
+                let frame = Frame { seq, w, h, region, cursor, jpeg };
+                if self.agent_frame(&peer, &display, &frame) {
+                    return;
+                }
                 let sink = self.shared.lock().unwrap().sink.clone();
                 match sink {
-                    Some(f) => f(FrameOut { dev: &peer, display: &display, frame: &Frame { seq, w, h, region, cursor, jpeg } }),
+                    Some(f) => f(FrameOut { dev: &peer, display: &display, frame: &frame }),
                     None => {
                         self.send(&peer, Msg::FrameAck { display });
                     }
                 }
             }
             Msg::WatchDenied { display, reason } => {
+                if self.agent_watch_denied(&peer, &display, &reason) {
+                    return;
+                }
                 self.watching.remove(&(peer.clone(), display.clone()));
                 self.notify(Notice::WatchError { dev: peer, display, reason });
             }
+            m @ (Msg::Agent { .. } | Msg::AgentStop | Msg::EnterHere | Msg::Paste { .. } | Msg::ClipboardGet | Msg::ClipboardText { .. }) => self.agent_msg(peer, m),
             Msg::Hello { .. } | Msg::PairShowing | Msg::PairSpake(_) | Msg::PairConfirm(_) | Msg::PairResult { .. } => {}
         }
     }
@@ -1962,7 +2050,8 @@ impl Engine {
     }
 
     fn end_view(&mut self, reason: &str) {
-        self.hub.set_esc_watch(false);
+        // AI 助手还在操作（本机或别的电脑）时急停照样要认
+        self.hub.set_esc_watch(self.agent.ctl.is_some() || self.agent.here.is_some());
         let armed = self.view_armed.take();
         if let Some(dev) = self.view_ctl.take() {
             self.send(&dev, Msg::Release);
@@ -2009,6 +2098,7 @@ impl Engine {
             Captured::Escape => {
                 self.release_local(None);
                 self.end_view("released");
+                self.agent_escape();
             }
             other => {
                 let Focus::Remote { peer, .. } = &self.focus else {

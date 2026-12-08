@@ -248,6 +248,27 @@ async fn fix_firewall(app: AppHandle) -> firewall::State {
     firewall_status(app).await
 }
 
+/// 给 AI 助手的授权：每台电脑 off / view / control（面板「连接 AI 助手」里的「助手能做什么」）
+#[tauri::command]
+async fn agent_access(app: AppHandle) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Access).await.unwrap_or_default()
+}
+
+/// 人在面板里改授权。id = 电脑 id 或 "all"；hours：0 = 一直有效
+#[tauri::command]
+async fn agent_allow(app: AppHandle, id: String, level: String, hours: Option<f64>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    let Some(level) = ultralinking_core::agent::Level::parse(&level) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Allow { dev: id, level, hours, by: "panel".into() }).await.unwrap_or_default()
+}
+
+#[tauri::command]
+async fn agent_log(app: AppHandle, n: Option<usize>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Log { n: n.unwrap_or(20) }).await.unwrap_or_default()
+}
+
 /// 本机的 AI 助手和接入状态（面板「连接 AI 助手」）
 #[tauri::command]
 async fn ai_clients() -> serde_json::Value {
@@ -419,7 +440,7 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PairDone { ok: true, .. } => reflect_collab(&h, true),
             // 被看、被操控时在本机屏幕四周亮一圈边框
             // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
-            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } => border::update(&h, Some(n2)),
+            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } | Notice::AgentDriving { .. } | Notice::AgentHere { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             // 别的电脑请本机弹授权：把面板叫出来，说明是谁请求的、要打开什么
@@ -518,6 +539,9 @@ pub fn run() {
             border: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
+            agent_access,
+            agent_allow,
+            agent_log,
             list_devices,
             load_layout,
             save_layout,

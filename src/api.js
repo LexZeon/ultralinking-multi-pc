@@ -214,6 +214,33 @@ export async function aiConnect(ids, on) {
   for (const c of MOCK_AI.clients) if (ids.includes(c.id)) c.connected = on;
   return { ok: true, results: ids.map((id) => ({ id, ok: true, changed: true })) };
 }
+// AI 助手经由本机看、操作别的电脑：授权（off / view / control）和记录
+const MOCK_AGENT = {
+  ok: true,
+  all: "off",
+  untilMs: null,
+  devices: [
+    { id: "me", name: "This PC", local: true, online: true, level: "off" },
+    { id: "mac", name: "Mac Studio", local: false, online: true, level: "off" },
+  ],
+};
+export async function agentAccess() {
+  if (inTauri) return tauri.core.invoke("agent_access");
+  return structuredClone(MOCK_AGENT);
+}
+export async function agentAllow(id, level, hours = null) {
+  if (inTauri) return tauri.core.invoke("agent_allow", { id, level, hours });
+  if (id === "all") {
+    MOCK_AGENT.all = level;
+    for (const d of MOCK_AGENT.devices) d.level = level;
+  } else MOCK_AGENT.devices.find((d) => d.id === id).level = level;
+  if (hours !== null) MOCK_AGENT.untilMs = hours > 0 ? Date.now() + hours * 3600e3 : null;
+  return structuredClone(MOCK_AGENT);
+}
+export async function agentLog(n = 6) {
+  if (inTauri) return tauri.core.invoke("agent_log", { n });
+  return { ok: true, log: [{ t: Date.now() - 60e3, act: "click", name: "Mac Studio" }, { t: Date.now() - 64e3, act: "screenshot", name: "Mac Studio" }] };
+}
 // 开机自动运行：null = 不支持（浏览器预览、开发版）
 export async function getAutostart() {
   if (inTauri) return tauri.core.invoke("get_autostart");

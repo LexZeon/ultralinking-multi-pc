@@ -1425,6 +1425,14 @@ async function onEngine(n) {
       return;
     case "permission":
       return refreshPermission();
+    case "agentAccess":
+    case "agentDriving":
+      if (!$("ai-sheet").hidden) renderAgent();
+      return;
+    case "agentStopped":
+      showToast(t("agentStopped"), 5000);
+      if (!$("ai-sheet").hidden) renderAgent();
+      return;
     case "watchError":
     case "viewEnded":
     case "screenPermissionNeeded":
@@ -1557,6 +1565,7 @@ const AI_MONO = { "claude-desktop": "C", "claude-code": "C>", cursor: "Cu", wind
 
 async function openAi() {
   $("ai-sheet").hidden = false;
+  renderAgent();
   await renderAi();
   $("ai-close").focus();
 }
@@ -1622,6 +1631,75 @@ async function renderAi() {
   }
   $("ai-none").hidden = cs.length > 0;
   $("ai-path").textContent = aiInfo?.command ?? "";
+}
+
+// —— 助手能做什么：所有电脑一起，或逐台；关 / 只看 / 操作 ——
+const AGENT_LEVELS = ["off", "view", "control"];
+function agentSeg(level, onPick, label) {
+  const seg = document.createElement("div");
+  seg.className = "seg agent-seg";
+  seg.setAttribute("role", "radiogroup");
+  seg.setAttribute("aria-label", label);
+  for (const l of AGENT_LEVELS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", String(l === level));
+    b.dataset.level = l;
+    b.textContent = t("agent_" + l);
+    b.addEventListener("click", () => l !== level && onPick(l));
+    seg.append(b);
+  }
+  return seg;
+}
+
+async function renderAgent(info) {
+  info ??= await api.agentAccess();
+  if (!info?.devices) return;
+  const list = $("agent-list");
+  list.replaceChildren();
+  const pick = async (id, level) => {
+    const hours = Number($("agent-hours").value);
+    // 第一次打开「操作」时说清楚怎么停
+    if (level === "control") showToast(t("agentStopHint", { keys: escKey() }), 5000);
+    renderAgent(await api.agentAllow(id, level, hours));
+  };
+  const row = (name, sub, level, id, cls) => {
+    const li = document.createElement("li");
+    if (cls) li.className = cls;
+    const text = document.createElement("span");
+    text.className = "perm-text";
+    const b = document.createElement("b");
+    b.textContent = name;
+    text.append(b);
+    if (sub) {
+      const sm = document.createElement("small");
+      sm.textContent = sub;
+      text.append(sm);
+    }
+    li.append(text, agentSeg(level, (l) => pick(id, l), name));
+    list.append(li);
+  };
+  // 「所有电脑」：逐台都一样时显示那一级，不一样时三个都不亮
+  const levels = new Set(info.devices.map((d) => d.level));
+  row(t("agentAll"), t("agentAllSub"), levels.size === 1 ? [...levels][0] : null, "all", "agent-all");
+  for (const d of info.devices) {
+    const sub = d.local ? t("agentThis") : d.online ? "" : t("agentOffline");
+    row(d.name, sub, d.level, d.id, info.operating === d.id ? "agent-active" : "");
+  }
+  $("agent-left").textContent = info.untilMs ? t("agentUntil", { time: new Date(info.untilMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : "";
+  const log = await api.agentLog(6);
+  const items = log?.log ?? [];
+  $("agent-log-box").hidden = !items.length;
+  $("agent-log").replaceChildren(
+    ...items.map((e) => {
+      const li = document.createElement("li");
+      const when = new Date(e.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const act = t("agentAct_" + e.act) === "agentAct_" + e.act ? e.act : t("agentAct_" + e.act);
+      li.textContent = `${when}  ${act}${e.name && e.name !== "all" ? " · " + e.name : ""}${e.level ? " → " + t("agent_" + e.level) : ""}`;
+      return li;
+    }),
+  );
 }
 
 function aiPrompt() {

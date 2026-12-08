@@ -22,6 +22,16 @@
 //!   ultralinking test push <side>        测试：假装光标从本机某条边推出去
 //!   ultralinking test move <dx> <dy>     测试：键鼠在别的电脑上时假装鼠标移动
 //!
+//!
+//! AI 助手经由本机看、操作任意一台连上的电脑（授权由人在面板里给，或亲手运行 agent allow）：
+//!   ultralinking agent access                         每台电脑现在给助手的授权（off / view / control）
+//!   ultralinking agent allow <id|名字|all> off|view|control [小时]   改授权（给人用的；0 或不写 = 一直有效）
+//!   ultralinking agent log [条数]                      最近的截屏和操作记录
+//!   ultralinking agent shot <id|名字> [屏] [--out 文件.jpg]   截一张图（默认打印 JSON，里面是 Base64）
+//!   ultralinking agent do <id|名字> <动作 JSON>         比如 '{"action":"click","x":700,"y":400}'
+//!   ultralinking agent clip <id|名字> [文字]            读（不给文字）/ 写那台的剪贴板
+//!   ultralinking agent end                             把那台的键鼠马上还回去
+//!
 //!   ultralinking version                 版本和发布编号（比如 v0.1.0-build.68）
 //!   ultralinking mcp                     MCP 服务（stdio）：给 Claude、Cursor 等 AI 助手用，能力同上
 //!   ultralinking mcp install [auto|all|<助手>]   把上面这个服务写进 AI 助手的配置（mcp clients 看有哪些、接没接；mcp prompt 打印给任何助手的提示词）
@@ -103,6 +113,50 @@ fn pair(id: &str, code: &str, addr: Option<&str>) -> i32 {
     }
     println!("{}", json!({ "ok": false, "error": "timeout" }));
     1
+}
+
+/// 截图：--out 时把图写成文件，只打印大小；否则打印整个 JSON
+fn agent_shot(id: &str, rest: &[&str]) -> i32 {
+    use serde_json::json;
+    let Some(dir) = config_dir() else { return 1 };
+    let mut out = None;
+    let mut display = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--out" && i + 1 < rest.len() {
+            out = Some(rest[i + 1]);
+            i += 2;
+        } else {
+            display = Some(rest[i]);
+            i += 1;
+        }
+    }
+    let mut args = json!({ "id": id });
+    if let Some(d) = display {
+        args["display"] = d.into();
+    }
+    match ultralinking_core::control::request(&dir, "agentShot", args) {
+        Ok(mut v) if v["ok"] == true => {
+            if let Some(path) = out {
+                let bytes = crate::mcp::unbase64(v["data"].as_str().unwrap_or(""));
+                if let Err(e) = fs::write(path, bytes) {
+                    eprintln!("写不了 {path}：{e}");
+                    return 1;
+                }
+                v["data"] = json!(path);
+            }
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            0
+        }
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            1
+        }
+        Err(e) => {
+            println!("{}", json!({ "ok": false, "error": e }));
+            1
+        }
+    }
 }
 
 pub fn main(args: &[String]) -> i32 {
@@ -251,6 +305,24 @@ pub fn main(args: &[String]) -> i32 {
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),
+        ["agent"] | ["agent", "access"] => live("agentAccess", serde_json::json!({})),
+        ["agent", "allow", id, level, rest @ ..] => {
+            let hours = rest.first().and_then(|h| h.parse::<f64>().ok()).unwrap_or(0.0);
+            live("agentAllow", serde_json::json!({ "id": id, "level": level, "hours": hours, "by": "cli" }))
+        }
+        ["agent", "log", rest @ ..] => live("agentLog", serde_json::json!({ "n": rest.first().and_then(|n| n.parse::<u64>().ok()).unwrap_or(30) })),
+        ["agent", "end"] => live("agentEnd", serde_json::json!({})),
+        ["agent", "clip", id] => live("agentClipboard", serde_json::json!({ "id": id })),
+        ["agent", "clip", id, text] => live("agentClipboard", serde_json::json!({ "id": id, "text": text })),
+        ["agent", "do", id, action] => {
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(action) else {
+                eprintln!("动作要是 JSON，比如 '{{\"action\":\"click\",\"x\":700,\"y\":400}}'");
+                return 2;
+            };
+            v["id"] = (*id).into();
+            live("agentAct", v)
+        }
+        ["agent", "shot", id, rest @ ..] => agent_shot(id, rest),
         ["forget", id] => live("forget", serde_json::json!({ "id": id })),
         ["test", "push", side] => live("testPush", serde_json::json!({ "side": side })),
         ["test", "move", dx, dy] => {
