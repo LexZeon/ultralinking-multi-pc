@@ -221,7 +221,8 @@ try_release || build_from_source
 
 pkill -x ultralinking 2>/dev/null || pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
 if [ "${ULTRALINKING_NO_LAUNCH:-0}" != "1" ]; then
-  open "$DEST/$APP_NAME.app"
+  # 刚结束旧进程时 open 偶尔报 -600（LaunchServices 还没反应过来）：等一下再试
+  open "$DEST/$APP_NAME.app" 2>/dev/null || { sleep 2; open "$DEST/$APP_NAME.app"; }
   say "已启动。看菜单栏右上角的图标：点一下打开排列面板，右键（或按住 Control 点）开关协同模式。"
 else
   say "已安装：$DEST/$APP_NAME.app"
