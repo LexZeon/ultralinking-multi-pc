@@ -112,6 +112,42 @@ extern "C" {
     fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
     fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
     fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+/// 前台应用是不是游戏：看它 Info.plist 的 LSApplicationCategoryType（App Store 分类）。
+/// 在事件回调线程里调用，自己开一个自动释放池，不漏对象
+fn front_app_is_game() -> bool {
+    unsafe {
+        type Id = *mut c_void;
+        let send0: extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let send1: extern "C" fn(Id, Id, Id) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let send_str: extern "C" fn(Id, Id) -> *const std::ffi::c_char = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let sel = |n: &[u8]| sel_registerName(n.as_ptr() as *const _);
+        let pool = objc_autoreleasePoolPush();
+        let mut game = false;
+        let ws = objc_getClass(b"NSWorkspace\0".as_ptr() as *const _);
+        let bundle_cls = objc_getClass(b"NSBundle\0".as_ptr() as *const _);
+        if !ws.is_null() && !bundle_cls.is_null() {
+            let shared = send0(ws, sel(b"sharedWorkspace\0"));
+            let app = if shared.is_null() { std::ptr::null_mut() } else { send0(shared, sel(b"frontmostApplication\0")) };
+            let url = if app.is_null() { std::ptr::null_mut() } else { send0(app, sel(b"bundleURL\0")) };
+            let bundle = if url.is_null() { std::ptr::null_mut() } else { send1(bundle_cls, sel(b"bundleWithURL:\0"), url) };
+            if !bundle.is_null() {
+                let key = CFString::from_static_string("LSApplicationCategoryType");
+                let v = send1(bundle, sel(b"objectForInfoDictionaryKey:\0"), key.as_concrete_TypeRef() as Id);
+                if !v.is_null() {
+                    let c = send_str(v, sel(b"UTF8String\0"));
+                    if !c.is_null() {
+                        game = std::ffi::CStr::from_ptr(c).to_string_lossy().ends_with("games");
+                    }
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        game
+    }
 }
 
 /// 显示器 id → 名字。取不到（太老的系统、出错）就是空表，用「Display N」
@@ -130,6 +166,14 @@ fn screen_names() -> std::collections::HashMap<CGDirectDisplayID, String> {
         if cls.is_null() {
             return out;
         }
+        // 每隔几秒都会来一次：自己开自动释放池，不然取名字时生成的对象一直不释放
+        struct Pool(*mut c_void);
+        impl Drop for Pool {
+            fn drop(&mut self) {
+                unsafe { objc_autoreleasePoolPop(self.0) }
+            }
+        }
+        let _pool = Pool(objc_autoreleasePoolPush());
         let responds = sel(b"respondsToSelector:\0");
         let localized = sel(b"localizedName\0");
         let screens = send0(cls, sel(b"screens\0"));
@@ -467,7 +511,10 @@ impl Platform for Mac {
     }
 
     fn fullscreen_at(&self, x: i32, y: i32) -> bool {
-        fullscreen_at(x as f64, y as f64)
+        // 只拦游戏：全屏的浏览器、视频、演示照常能把光标推到别的电脑上。
+        // 游戏在 Info.plist 里标了 LSApplicationCategoryType = public.app-category.*games
+        // （英雄联盟对局本体就是这样标的）；藏起或锁住光标的游戏另由 edge_blocked 拦
+        fullscreen_at(x as f64, y as f64) && front_app_is_game()
     }
 
     fn edge_blocked(&self) -> bool {

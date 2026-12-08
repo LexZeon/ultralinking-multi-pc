@@ -126,6 +126,18 @@ pub static ESC_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// 最近一次按下 Esc 时按着的修饰键：bit0 Ctrl、bit1 Alt、bit2 Shift、bit3 Win
 pub static ESC_MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static ESC_WATCH: AtomicBool = AtomicBool::new(false);
+/// 最近一次光标顶到通往别的电脑的边时怎么处理的（`status` 里的 edge）：0 没有、1 交出去了、
+/// 2 屏幕刚变过、3 光标被藏起或锁住、4 前台是全屏游戏。EDGE_AT 是那一刻（Unix 毫秒）
+pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn edge_reason(code: u8) -> &'static str {
+    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame"].get(code as usize).copied().unwrap_or("none")
+}
+fn note_edge(code: u8) {
+    EDGE_LAST.store(code, Ordering::Relaxed);
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    EDGE_AT.store(ms, Ordering::Relaxed);
+}
 /// 最近按下的三个键的原始值（Windows：虚拟键码<<24 | 扫描码<<8 | 标志），诊断用
 pub static LAST_RAW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 pub fn note_raw(v: u64) {
@@ -148,7 +160,7 @@ pub struct Hub {
     /// 在总览大图里「操作」别的电脑时（键鼠没交出去）也要认急停：Windows 会把 Ctrl+Alt+Esc 当 Alt+Esc 吞掉，面板收不到
     esc_watch: AtomicBool,
     /// 上次查全屏的时间和结果：光标顶在边上时每次移动都会问，查一次管 0.5 秒
-    fs_cache: Mutex<Option<(std::time::Instant, bool)>>,
+    fs_cache: Mutex<Option<(std::time::Instant, String, bool)>>,
     /// 屏幕刚变过（插拔、显示器唤醒、改分辨率）：系统会把光标挪到别处，可能正好压在屏边上，这一小会儿不从屏边交出键鼠
     displays_at: Mutex<Option<std::time::Instant>>,
     tx: UnboundedSender<Captured>,
@@ -284,16 +296,26 @@ impl Hub {
         }
     }
 
+    /// 光标所在那块屏上是不是全屏游戏。查一次要几毫秒（窗口列表），按屏缓存半秒：
+    /// 光标换到另一块屏就重新查，不会拿别的屏的结果
     fn fullscreen(&self, x: i32, y: i32) -> bool {
+        let screen = self
+            .displays
+            .read()
+            .unwrap()
+            .iter()
+            .find(|d| x >= d.x && y >= d.y && x < d.x + d.width as i32 && y < d.y + d.height as i32)
+            .map(|d| d.id.clone())
+            .unwrap_or_default();
         let now = std::time::Instant::now();
         let mut c = self.fs_cache.lock().unwrap();
-        if let Some((t, v)) = *c {
-            if now.duration_since(t) < std::time::Duration::from_millis(500) {
+        if let Some((t, ref id, v)) = *c {
+            if *id == screen && now.duration_since(t) < std::time::Duration::from_millis(500) {
                 return v;
             }
         }
         let v = self.platform.fullscreen_at(x, y);
-        *c = Some((now, v));
+        *c = Some((now, screen, v));
         v
     }
 
@@ -320,7 +342,19 @@ impl Hub {
             push && along >= z.from && along < z.to
         });
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
-        let hit = hit.cloned().filter(|_| !self.displays_settling() && !self.platform.edge_blocked() && !self.fullscreen(x, y));
+        let hit = hit.cloned().filter(|_| {
+            let why = if self.displays_settling() {
+                2
+            } else if self.platform.edge_blocked() {
+                3
+            } else if self.fullscreen(x, y) {
+                4
+            } else {
+                1
+            };
+            note_edge(why);
+            why == 1
+        });
         let Some(z) = hit else {
             drop(zones);
             if let Some((cx, cy)) = confined {
@@ -583,6 +617,26 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    #[test]
+    fn fullscreen_answer_is_per_screen_and_status_says_why() {
+        // 一块屏上是全屏游戏，另一块屏上不是：缓存不能把前一块屏的结果用到这一块
+        let v = Arc::new(Virtual::new(vec![disp("a", 1920, 1080, 0, 0, 1.0), disp("b", 1920, 1080, 1920, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_displays(vec![disp("a", 1920, 1080, 0, 0, 1.0), disp("b", 1920, 1080, 1920, 0, 1.0)]);
+        *hub.displays_at.lock().unwrap() = None;
+        hub.set_zones(vec![
+            Zone { display: "a".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "pc2".into() },
+            Zone { display: "b".into(), side: Side::Right, from: 0, to: 1080, at: 3839, target_dev: "pc3".into() },
+        ]);
+        v.fullscreen.store(true, Ordering::Relaxed);
+        assert!(!hub.on_motion(0, 500, -8.0, 0.0));
+        assert_eq!(edge_reason(EDGE_LAST.load(Ordering::Relaxed)), "fullscreenGame");
+        v.fullscreen.store(false, Ordering::Relaxed);
+        assert!(hub.on_motion(3839, 500, 8.0, 0.0), "另一块屏不是全屏，马上就能过去");
+        assert_eq!(edge_reason(EDGE_LAST.load(Ordering::Relaxed)), "handed");
     }
 
     #[test]

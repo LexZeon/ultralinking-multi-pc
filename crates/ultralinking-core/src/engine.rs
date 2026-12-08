@@ -165,6 +165,9 @@ pub struct Status {
     pub pairing: Option<String>,
     /// 钩子诊断：收到的键数、Esc 次数、最近一次 Esc 的修饰键（1 Ctrl 2 Alt 4 Shift 8 Win）、急停是否在拦
     pub hook: Option<serde_json::Value>,
+    /// 最近一次光标顶到通往别的电脑的边：交出去了，还是为什么没交（诊断用）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -236,6 +239,10 @@ impl Handle {
             "escMods": crate::input::ESC_MODS.load(Relaxed),
             "escWatch": crate::input::ESC_WATCH.load(Relaxed),
             "lastRaw": crate::input::LAST_RAW.iter().map(|v| format!("{:x}", v.load(Relaxed))).collect::<Vec<_>>(),
+        }));
+        s.edge = Some(serde_json::json!({
+            "last": crate::input::edge_reason(crate::input::EDGE_LAST.load(Relaxed)),
+            "at": crate::input::EDGE_AT.load(Relaxed),
         }));
         s
     }
@@ -856,6 +863,7 @@ impl Engine {
             port: self.port,
             pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
             hook: None,
+            edge: None,
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;
