@@ -238,5 +238,9 @@
   "viaBluetooth": "通过蓝牙连接（不在同一个网络里）",
   "bluetoothBackup": "蓝牙随时备用",
   "foundBluetooth": "在蓝牙上找到（不在同一个网络里）",
-  "liveErrBt": "「{name}」现在通过蓝牙连接，蓝牙传不了实时画面"
+  "liveErrBt": "「{name}」现在通过蓝牙连接，蓝牙传不了实时画面",
+  "agentAsks": "助手请求「{level}」「{name}」。",
+  "agentAsksAll": "助手请求「{level}」所有电脑。",
+  "agentWhy": "理由：{why}",
+  "agentAct_requestAccess": "请求授权"
 }

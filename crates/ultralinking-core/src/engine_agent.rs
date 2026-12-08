@@ -44,6 +44,8 @@ pub enum AgentCmd {
     ClipSet { dev: String, text: String },
     /// 助手说用完了：马上把那台的键鼠还回去
     End,
+    /// 助手请人给授权：把面板打开到「助手能做什么」，标出那台和想要的级别（授权仍要人点）
+    RequestAccess { dev: Option<String>, level: Level, why: String },
     /// 内部：本机截屏线程量好的图大小
     Space { dev: String, display: String, w: u32, h: u32 },
 }
@@ -136,6 +138,18 @@ impl Engine {
                 let v = self.agent_clip_set(&dev, text);
                 answer(reply, v);
             }
+            AgentCmd::RequestAccess { dev, level, why } => {
+                let id = dev.as_deref().and_then(|d| self.agent_resolve(d));
+                if dev.is_some() && id.is_none() {
+                    answer(reply, err("unknownComputer", "use list_computers for ids and names"));
+                    return;
+                }
+                let name = id.as_ref().map(|i| self.name_of(i));
+                let why: String = why.chars().take(200).collect();
+                agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": "requestAccess", "dev": id, "name": name, "level": level.as_str() }));
+                self.notify(Notice::AgentAccessRequested { dev: id, name, level: level.as_str().into(), why });
+                answer(reply, json!({ "ok": true, "hint": "The panel is open on the person's screen at 'What assistants may do'. Tell them what you need and wait; check agent_access again after they answer." }));
+            }
             AgentCmd::End => {
                 self.agent_release();
                 answer(reply, json!({ "ok": true }));
@@ -214,7 +228,7 @@ impl Engine {
         err(
             "notAllowed",
             format!(
-                "The person has not allowed AI assistants to {} {} (current: {}). Ask them to allow it in UltraLinking: sidebar › Connect an AI assistant › What assistants may do. Do not try to change this yourself.",
+                "The person has not allowed AI assistants to {} {} (current: {}). Call request_access (CLI: agent request) to open the panel for them, tell them what you need, and wait: only they can allow it there.",
                 if need == Level::Control { "operate" } else { "see" },
                 self.name_of(dev),
                 have.as_str()
@@ -222,7 +236,17 @@ impl Engine {
         )
     }
 
+    /// 一次动作开始；没成的也记日志（带原因）
     fn agent_begin(&mut self, dev: &str, display: Option<&str>, what: &str, detail: Value, need: Level, at: Option<(f64, f64)>) -> Value {
+        let v = self.agent_begin_inner(dev, display, what, detail, need, at);
+        if v["ok"] != true {
+            let id = self.agent_resolve(dev).unwrap_or_else(|| dev.to_string());
+            agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": what, "dev": id, "name": self.name_of(&id), "ok": false, "error": v["error"] }));
+        }
+        v
+    }
+
+    fn agent_begin_inner(&mut self, dev: &str, display: Option<&str>, what: &str, detail: Value, need: Level, at: Option<(f64, f64)>) -> Value {
         let Some(dev) = self.agent_resolve(dev) else { return err("unknownComputer", "use list_computers for ids and names") };
         if self.agent.access.level(&dev, now_ms()) < need {
             return self.agent_denied(&dev, need);
@@ -232,10 +256,11 @@ impl Engine {
             Err(e) => return e,
         };
         let local = dev == self.me.id;
+        if !local && !self.collab {
+            // 协同开关所有电脑同步：本机关着，对方也关着，看屏和操作都会被拒
+            return err("collabOff", "shared control is off; ask the person whether to turn it on (set_collaboration)");
+        }
         if need == Level::Control {
-            if !local && !self.collab {
-                return err("collabOff", "shared control is off; ask the person whether to turn it on (set_collaboration)");
-            }
             if !local && !self.sessions.contains_key(&dev) {
                 return err("offline", format!("{} is offline", self.name_of(&dev)));
             }
@@ -248,7 +273,7 @@ impl Engine {
                 }
             }
         }
-        agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": what, "dev": dev, "name": self.name_of(&dev), "display": d.id, "detail": detail }));
+        agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": what, "dev": dev, "name": self.name_of(&dev), "display": d.id, "detail": detail, "ok": true }));
         if need == Level::Control {
             let sys = at.map(|(x, y)| self.agent_to_sys(&dev, &d, x, y));
             self.agent_take(&dev, &d, sys);
@@ -514,6 +539,7 @@ impl Engine {
                     "permission" => "that Mac has not allowed screen recording for UltraLinking; request_permission screenRecording asks the person there",
                     _ => "",
                 };
+                agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": "screenshot", "dev": peer, "name": self.name_of(peer), "ok": false, "error": reason }));
                 let _ = p.reply.send(err(reason, hint));
                 hit = true;
                 if let Some(w) = p.prior {
@@ -722,6 +748,7 @@ impl Engine {
                         self.send(&p.dev, Msg::Unwatch { display: p.display.clone() });
                     }
                 }
+                agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": "screenshot", "dev": p.dev, "name": self.name_of(&p.dev), "ok": false, "error": "timeout" }));
                 let _ = p.reply.send(err("timeout", "no picture arrived; is the computer awake and is shared control on there?"));
             } else {
                 i += 1;

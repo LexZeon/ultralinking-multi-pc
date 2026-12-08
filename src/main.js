@@ -1449,6 +1449,8 @@ async function onEngine(n) {
     case "agentDriving":
       if (!$("ai-sheet").hidden) renderAgent();
       return;
+    case "agentAccessRequested":
+      return showAgentRequest(n);
     case "agentStopped":
       showToast(t("agentStopped"), 5000);
       if (!$("ai-sheet").hidden) renderAgent();
@@ -1583,11 +1585,11 @@ init();
 let aiInfo = null;
 const AI_MONO = { "claude-desktop": "C", "claude-code": "C>", cursor: "Cu", windsurf: "W", codex: "Cx", gemini: "G", vscode: "VS" };
 
-async function openAi() {
+async function openAi(asked = false) {
   $("ai-sheet").hidden = false;
-  renderAgent();
-  await renderAi();
-  $("ai-close").focus();
+  if (!asked) $("agent-ask").hidden = true;
+  await Promise.all([renderAgent(), renderAi()]);
+  if (!asked) $("ai-close").focus();
 }
 function closeAi() {
   $("ai-sheet").hidden = true;
@@ -1679,6 +1681,7 @@ async function renderAgent(info) {
   const list = $("agent-list");
   list.replaceChildren();
   const pick = async (id, level) => {
+    $("agent-ask").hidden = true;
     const hours = Number($("agent-hours").value);
     // 第一次打开「操作」时说清楚怎么停
     if (level === "control") showToast(t("agentStopHint", { keys: escKey() }), 5000);
@@ -1697,6 +1700,7 @@ async function renderAgent(info) {
       sm.textContent = sub;
       text.append(sm);
     }
+    li.dataset.id = id;
     li.append(text, agentSeg(level, (l) => pick(id, l), name));
     list.append(li);
   };
@@ -1720,6 +1724,19 @@ async function renderAgent(info) {
       return li;
     }),
   );
+}
+
+// 助手请求授权：打开「连接 AI 助手」滚到「助手能做什么」，把那一行标出来；点不点由人定
+async function showAgentRequest(n) {
+  await openAi(true);
+  const msg = t(n.dev ? "agentAsks" : "agentAsksAll", { name: n.name ?? "", level: t("agent_" + n.level) }) + (n.why ? ` ${t("agentWhy", { why: n.why })}` : "");
+  $("agent-ask").textContent = msg;
+  $("agent-ask").hidden = false;
+  const rows = [...$("agent-list").children];
+  const row = n.dev ? rows.find((li) => li.dataset.id === n.dev) : rows[0];
+  row?.classList.add("asked");
+  row?.querySelector(`button[data-level=${n.level}]`)?.focus();
+  $("agent-title").scrollIntoView({ block: "start", behavior: "smooth" });
 }
 
 function aiPrompt() {
@@ -1747,7 +1764,7 @@ async function copyText(text, btn) {
   setTimeout(() => (btn.textContent = old), 1400);
 }
 
-$("ai-btn").addEventListener("click", openAi);
+$("ai-btn").addEventListener("click", () => openAi());
 $("ai-close").addEventListener("click", closeAi);
 $("ai-sheet").addEventListener("pointerdown", (e) => e.target === $("ai-sheet") && closeAi());
 $("ai-copy-prompt").addEventListener("click", (e) => copyText(aiPrompt(), e.currentTarget));

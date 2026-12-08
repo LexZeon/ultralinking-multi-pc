@@ -25,10 +25,15 @@
 //!
 //! AI 助手经由本机看、操作任意一台连上的电脑（授权由人在面板里给，或亲手运行 agent allow）：
 //!   ultralinking agent access                         每台电脑现在给助手的授权（off / view / control）
-//!   ultralinking agent allow <id|名字|all> off|view|control [小时]   改授权（给人用的；0 或不写 = 一直有效）
+//!   ultralinking agent request [id|名字] [view|control]   请人给授权：面板打开到「助手能做什么」（授权只能在面板里点）
 //!   ultralinking agent log [条数]                      最近的截屏和操作记录
 //!   ultralinking agent shot <id|名字> [屏] [--out 文件.jpg]   截一张图（默认打印 JSON，里面是 Base64）
-//!   ultralinking agent do <id|名字> <动作 JSON>         比如 '{"action":"click","x":700,"y":400}'
+//!   ultralinking agent click|double|right|move <id|名字> <x> <y>   点按 / 移动指针（截图像素）
+//!   ultralinking agent drag <id|名字> <x> <y> <x2> <y2>
+//!   ultralinking agent scroll <id|名字> up|down|left|right [格数]
+//!   ultralinking agent key <id|名字> <组合键>           比如 ctrl+c、primary+s、enter
+//!   ultralinking agent type <id|名字> <文字>
+//!   ultralinking agent do <id|名字> <动作 JSON>         比如 '{"action":"click","x":700,"y":400}'（PowerShell 5 会吃掉引号，用上面的写法更省事）
 //!   ultralinking agent clip <id|名字> [文字]            读（不给文字）/ 写那台的剪贴板
 //!   ultralinking agent end                             把那台的键鼠马上还回去
 //!
@@ -306,10 +311,34 @@ pub fn main(args: &[String]) -> i32 {
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),
         ["agent"] | ["agent", "access"] => live("agentAccess", serde_json::json!({})),
-        ["agent", "allow", id, level, rest @ ..] => {
-            let hours = rest.first().and_then(|h| h.parse::<f64>().ok()).unwrap_or(0.0);
-            live("agentAllow", serde_json::json!({ "id": id, "level": level, "hours": hours, "by": "cli" }))
+        // 授权只能在面板里点（本机任何程序都能跑命令行，包括助手自己）：这里只把面板打开到那一栏
+        ["agent", "request", rest @ ..] | ["agent", "allow", rest @ ..] => {
+            let id = rest.first().copied().unwrap_or("all");
+            let level = rest.get(1).copied().unwrap_or("control");
+            live("agentRequest", serde_json::json!({ "id": id, "level": level }))
         }
+        ["agent", verb @ ("click" | "double" | "right" | "move"), id, x, y] => {
+            let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) else { return usage() };
+            let action = match *verb {
+                "double" => "double_click",
+                "right" => "right_click",
+                v => v,
+            };
+            live("agentAct", serde_json::json!({ "id": id, "action": action, "x": x, "y": y }))
+        }
+        ["agent", "drag", id, x, y, x2, y2] => {
+            let n: Vec<f64> = [x, y, x2, y2].iter().filter_map(|v| v.parse().ok()).collect();
+            if n.len() != 4 {
+                return usage();
+            }
+            live("agentAct", serde_json::json!({ "id": id, "action": "drag", "x": n[0], "y": n[1], "to_x": n[2], "to_y": n[3] }))
+        }
+        ["agent", "scroll", id, dir, rest @ ..] => {
+            let amount = rest.first().and_then(|n| n.parse::<u32>().ok()).unwrap_or(3);
+            live("agentAct", serde_json::json!({ "id": id, "action": "scroll", "direction": dir, "amount": amount }))
+        }
+        ["agent", "key", id, keys] => live("agentAct", serde_json::json!({ "id": id, "action": "key", "keys": keys })),
+        ["agent", "type", id, text @ ..] if !text.is_empty() => live("agentAct", serde_json::json!({ "id": id, "action": "type", "text": text.join(" ") })),
         ["agent", "log", rest @ ..] => live("agentLog", serde_json::json!({ "n": rest.first().and_then(|n| n.parse::<u64>().ok()).unwrap_or(30) })),
         ["agent", "end"] => live("agentEnd", serde_json::json!({})),
         ["agent", "clip", id] => live("agentClipboard", serde_json::json!({ "id": id })),

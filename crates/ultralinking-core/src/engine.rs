@@ -121,6 +121,8 @@ pub enum Notice {
     AgentAccess,
     /// 急停把助手的「操作」授权降成了「只看」
     AgentStopped,
+    /// 助手请人给授权：打开面板的「助手能做什么」，标出那台（None = 所有电脑）
+    AgentAccessRequested { dev: Option<String>, name: Option<String>, level: String, why: String },
 }
 
 /// 总览画面上的操作（界面 → 核心）

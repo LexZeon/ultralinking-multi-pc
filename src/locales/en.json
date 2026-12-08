@@ -238,5 +238,9 @@
   "viaBluetooth": "Connected over Bluetooth (not on the same network)",
   "bluetoothBackup": "Bluetooth standing by",
   "foundBluetooth": "Found over Bluetooth (not on the same network)",
-  "liveErrBt": "“{name}” is connected over Bluetooth, which is too slow for a live picture"
+  "liveErrBt": "“{name}” is connected over Bluetooth, which is too slow for a live picture",
+  "agentAsks": "Your assistant asks for “{level}” access to “{name}”.",
+  "agentAsksAll": "Your assistant asks for “{level}” access to all computers.",
+  "agentWhy": "“{why}”",
+  "agentAct_requestAccess": "Asked for access"
 }

@@ -238,5 +238,9 @@
   "viaBluetooth": "Bluetooth で接続中（同じネットワークにいません）",
   "bluetoothBackup": "Bluetooth が予備で待機",
   "foundBluetooth": "Bluetooth で見つかりました（同じネットワークにいません）",
-  "liveErrBt": "「{name}」は Bluetooth で接続中のため、ライブ画面は表示できません"
+  "liveErrBt": "「{name}」は Bluetooth で接続中のため、ライブ画面は表示できません",
+  "agentAsks": "アシスタントが「{name}」の「{level}」を求めています。",
+  "agentAsksAll": "アシスタントがすべてのコンピュータの「{level}」を求めています。",
+  "agentWhy": "理由：{why}",
+  "agentAct_requestAccess": "許可をリクエスト"
 }

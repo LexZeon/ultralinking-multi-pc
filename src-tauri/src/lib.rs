@@ -445,6 +445,8 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             // 别的电脑请本机弹授权：把面板叫出来，说明是谁请求的、要打开什么
             Notice::PermRequested { .. } => show_panel(&h),
+            // 助手请求授权：把面板叫出来，打开「助手能做什么」
+            Notice::AgentAccessRequested { .. } => show_panel(&h),
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),

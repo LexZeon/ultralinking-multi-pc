@@ -40,7 +40,8 @@ fn tools() -> Value {
         tool("request_permission", "Show the system prompt or settings page for a permission on that computer. Someone at that computer still has to allow it.", json!({ "id": id, "kind": { "type": "string", "enum": ["accessibility", "screenRecording", "firewall"] } }), &["id", "kind"]),
         tool("stream_stats", "Live screen pictures this computer is sending: frames per second, capture and encode time, confirmation delay.", json!({}), &[]),
         // —— 经由本机看、操作任意一台连上的电脑 ——
-        tool("agent_access", "What the person allows AI assistants to do on each computer: off, view (screenshots) or control (mouse, keyboard, clipboard). Only the person can change it, in the panel (sidebar › Connect an AI assistant). Check this first when a screenshot or action is refused.", json!({}), &[]),
+        tool("agent_access", "What the person allows AI assistants to do on each computer: off, view (screenshots) or control (mouse, keyboard, clipboard). Only the person can change it, in the panel (sidebar › Connect an AI assistant); request_access opens it for them. Check this first when a screenshot or action is refused.", json!({}), &[]),
+        tool("request_access", "Ask the person for access you don't have: opens UltraLinking's panel on their screen at 'What assistants may do', with that computer highlighted. Only the person can allow it there. Say in chat what you want to do and why, then wait and check agent_access.", json!({ "computer": { "type": "string", "description": "Computer id or name; leave out for all computers" }, "level": { "type": "string", "enum": ["view", "control"] }, "reason": { "type": "string", "description": "One short sentence shown to the person" } }), &["level"]),
         tool("screenshot", SHOT_DESC, json!({ "computer": computer.clone(), "screen": screen.clone(), "zoom": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "Optional [x, y, width, height] in the full screenshot's pixels: returns a sharper picture of just that part (for small text). Coordinates for actions stay in the full screenshot's pixels." } }), &["computer"]),
         tool("click", "Click on any connected computer at (x, y), in pixels of the latest full screenshot of that screen. Needs 'control' access. The computer shows a frame saying an AI is operating it; the person can press Ctrl+Alt+Esc (Ctrl+Option+Esc on a Mac) to stop you.", json!({ "computer": computer.clone(), "screen": screen.clone(), "x": num.clone(), "y": num.clone(), "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" }, "clicks": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "2 = double click, 3 = triple click" } }), &["computer", "x", "y"]),
         tool("move_pointer", "Move the mouse pointer on that computer to (x, y) (screenshot pixels), for hover menus and tooltips.", json!({ "computer": computer.clone(), "screen": screen.clone(), "x": num.clone(), "y": num.clone() }), &["computer", "x", "y"]),
@@ -132,6 +133,7 @@ fn route(name: &str, a: &Value) -> Result<(&'static str, Value), String> {
         "stream_stats" => ("stats", json!({})),
         "agent_access" => ("agentAccess", json!({})),
         "done_operating" => ("agentEnd", json!({})),
+        "request_access" => ("agentRequest", json!({ "id": a.get("computer").and_then(Value::as_str).unwrap_or(""), "level": a.get("level").and_then(Value::as_str).unwrap_or("control"), "why": a.get("reason").and_then(Value::as_str).unwrap_or("") })),
         "screenshot" => {
             let mut v = json!({ "id": computer(a)? });
             copy(a, &mut v, &["screen:display", "zoom"]);
@@ -206,7 +208,7 @@ fn handle(msg: &Value) -> Option<Value> {
                 "protocolVersion": if asked < "2024-11-05" { PROTOCOL } else { asked },
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "ultralinking", "title": "UltraLinking Multi PC", "version": crate::cli::build_tag() },
-                "instructions": "Controls UltraLinking Multi PC on this computer: list and pair computers, arrange their screens, turn shared keyboard and mouse on or off. Through this one computer you can also see and operate every connected computer (screenshot, click, drag, scroll, press_keys, type_text, clipboard), whatever their arrangement, if the person allowed it (agent_access; they change it in the panel, you cannot). Work in a loop: screenshot, act, screenshot again. Pairing codes appear only on the other computer's screen: ask the person to read them, never guess. Only pair or control computers the person asked for.",
+                "instructions": "Controls UltraLinking Multi PC on this computer: list and pair computers, arrange their screens, turn shared keyboard and mouse on or off. Through this one computer you can also see and operate every connected computer (screenshot, click, drag, scroll, press_keys, type_text, clipboard), whatever their arrangement, if the person allowed it (agent_access; only they can change it, in the panel; request_access opens it for them). Work in a loop: screenshot, act, screenshot again. Pairing codes appear only on the other computer's screen: ask the person to read them, never guess. Only pair or control computers the person asked for.",
             })
         }
         "ping" => json!({}),
@@ -266,5 +268,6 @@ mod tests {
         assert_eq!(unbase64("Zm8="), b"fo");
         // 没有给自己授权的工具
         assert!(tools().as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap().contains("allow")));
+        assert_eq!(route("request_access", &json!({ "level": "view" })).unwrap().0, "agentRequest");
     }
 }

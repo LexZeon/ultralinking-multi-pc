@@ -282,13 +282,11 @@ async fn agent_cmd(h: &Handle, cmd: &str, a: &Value) -> Value {
     let id = s("id").unwrap_or_default();
     match cmd {
         "agentAccess" => ask(h, AgentCmd::Access).await,
-        // 改授权：给人用的（面板、亲手敲的命令行）。MCP 里没有这个工具
-        "agentAllow" => {
-            let Some(level) = s("level").as_deref().and_then(Level::parse) else {
-                return json!({ "ok": false, "error": "level: off|view|control" });
-            };
-            let dev = if id.is_empty() { "all".to_string() } else { id };
-            ask(h, AgentCmd::Allow { dev, level, hours: num(a, "hours"), by: s("by").unwrap_or_else(|| "cli".into()) }).await
+        // 授权只能由人在面板里点：这个接口本机任何程序都能连，助手也能，所以这里只能「请求」，不能「给」
+        "agentRequest" => {
+            let level = s("level").as_deref().and_then(Level::parse).unwrap_or(Level::Control);
+            let dev = Some(id).filter(|d| !d.is_empty() && d != "all");
+            ask(h, AgentCmd::RequestAccess { dev, level, why: s("why").unwrap_or_default() }).await
         }
         "agentLog" => ask(h, AgentCmd::Log { n: num(a, "n").unwrap_or(50.0) as usize }).await,
         "agentEnd" => ask(h, AgentCmd::End).await,

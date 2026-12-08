@@ -879,6 +879,16 @@ async fn agent_sees_and_operates_another_computer() {
     let r = ask(AgentCmd::Log { n: 50 }).await;
     let acts: Vec<String> = r["log"].as_array().unwrap().iter().map(|e| e["act"].as_str().unwrap_or("").to_string()).collect();
     assert!(acts.contains(&"screenshot".into()) && acts.contains(&"click".into()) && acts.contains(&"emergencyStop".into()), "{acts:?}");
+    // 被拒的也记下来，带原因
+    assert!(r["log"].as_array().unwrap().iter().any(|e| e["ok"] == false && e["error"] == "notAllowed"), "{r}");
+    // 助手只能请求授权：面板被叫出来，授权不变
+    let r = ask(AgentCmd::RequestAccess { dev: Some("B".into()), level: Level::Control, why: "test".into() }).await;
+    assert_eq!(r["ok"], true);
+    assert!(a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::AgentAccessRequested { name: Some(nm), .. } if nm == "B")));
+    // 协同关掉：截屏直接说原因
+    a.h.set_collab(false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ask(AgentCmd::Shot { dev: bid.clone(), display: None, zoom: None }).await["error"], "collabOff");
     // 授权写在本机，重启后还在
     assert!(a.dir.join("agent-access.json").exists());
 }
