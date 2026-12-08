@@ -563,6 +563,8 @@ pub fn run() {
                 let file = dir.join("panic.log");
                 let prev = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
+                    // 交出键鼠时光标是透明、冻结的：先恢复，免得出错后本机看不见光标
+                    ultralinking_core::input::emergency_restore();
                     let bt = std::backtrace::Backtrace::force_capture();
                     let thread = std::thread::current().name().unwrap_or("?").to_string();
                     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);

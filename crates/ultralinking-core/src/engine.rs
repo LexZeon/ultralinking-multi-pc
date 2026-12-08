@@ -28,6 +28,8 @@ pub const DEFAULT_PORT: u16 = 47821;
 const DEAD_AFTER: Duration = Duration::from_millis(3500);
 const FOUND_TTL: Duration = Duration::from_secs(12);
 const PAIR_TTL: Duration = Duration::from_secs(120);
+const PAIR_LOCKOUT: Duration = Duration::from_secs(600);
+const PAIR_MAX_FAILS: usize = 5;
 const DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub struct Config {
@@ -495,6 +497,8 @@ struct Engine {
     peer_perms: HashMap<String, Vec<PermState>>,
     /// 别的电脑请求弹授权框：每项 10 秒内只弹一次，免得被连续弹框
     perm_asked: HashMap<String, Instant>,
+    /// 别的电脑来配对、码却不对的时间：短时间内错太多次就暂停接受配对（防止有人在局域网里一遍遍猜码）
+    pair_fails: Vec<Instant>,
 }
 
 fn text_hash(s: &str) -> u64 {
@@ -520,6 +524,14 @@ fn preset_code(dir: &std::path::Path) -> Option<String> {
     let code = v.get("code")?.as_str()?.to_string();
     let until = v.get("untilMs")?.as_u64()?;
     (until > now_ms() && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
+}
+
+/// 先写临时文件再改名：写到一半断电或崩溃，原文件还是完整的
+fn write_atomic(path: &std::path::Path, data: &[u8]) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, data).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 fn new_code() -> String {
@@ -628,6 +640,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         my_perms: Vec::new(),
         peer_perms: HashMap::new(),
         perm_asked: HashMap::new(),
+        pair_fails: Vec::new(),
         cfg,
     };
     if e.cfg.beacon_port != 0 || e.cfg.mdns {
@@ -938,7 +951,7 @@ impl Engine {
     }
 
     fn save_settings(&self) {
-        let _ = std::fs::write(self.cfg.dir.join("settings.json"), serde_json::json!({ "collab": self.collab, "collabRev": self.collab_rev }).to_string());
+        write_atomic(&self.cfg.dir.join("settings.json"), serde_json::json!({ "collab": self.collab, "collabRev": self.collab_rev }).to_string().as_bytes());
     }
 
     /// 检查权限，有权限就装钩子（协同模式关着时钩子不吞任何事件）。prompt=true 时弹系统授权框
@@ -1345,11 +1358,11 @@ impl Engine {
     }
 
     fn save_prefs(&self) {
-        let _ = std::fs::write(self.cfg.dir.join("prefs.json"), self.prefs.to_string());
+        write_atomic(&self.cfg.dir.join("prefs.json"), self.prefs.to_string().as_bytes());
     }
 
     fn save_forgotten(&self) {
-        let _ = std::fs::write(self.cfg.dir.join("forgotten.json"), serde_json::to_vec(&self.forgotten).unwrap_or_default());
+        write_atomic(&self.cfg.dir.join("forgotten.json"), &serde_json::to_vec(&self.forgotten).unwrap_or_default());
     }
 
     fn peers_msg(&self) -> Msg {
@@ -1640,6 +1653,10 @@ impl Engine {
             }
             Msg::PermRequest { kind } => self.request_local(&kind, Some(peer)),
             Msg::Clipboard { text } => {
+                // 协同关着时不让别的电脑改本机剪贴板
+                if !self.collab {
+                    return;
+                }
                 self.clip_known.insert(peer, text_hash(&text));
                 if let Some(c) = &self.clip {
                     let _ = c.send(ClipReq::Set(text));
@@ -2042,6 +2059,13 @@ impl Engine {
             self.conns.remove(&conn);
             return;
         }
+        // 10 分钟里别的电脑输错 5 次码：先停一停，不再弹码（每次猜中的机会只有百万分之一，但不能让人无限次地试）
+        self.pair_fails.retain(|t| t.elapsed() < PAIR_LOCKOUT);
+        if self.pair_fails.len() >= PAIR_MAX_FAILS {
+            log::warn!("配对码错得太多，暂停接受 {name} 的配对");
+            self.conns.remove(&conn);
+            return;
+        }
         let code = preset_code(&self.cfg.dir).unwrap_or_else(new_code);
         let hh = self.conns[&conn].hh.clone();
         let (spake, msg) = spake2::Spake2::<spake2::Ed25519Group>::start_symmetric(&spake2::Password::new(code.as_bytes()), &spake2::Identity::new(&hh));
@@ -2306,6 +2330,9 @@ impl Engine {
 
     fn pair_fail(&mut self, reason: Option<String>) {
         if let Some(ps) = self.pairing.take() {
+            if !ps.initiator && reason.as_deref() == Some("wrongCode") {
+                self.pair_fails.push(Instant::now());
+            }
             if let Some(conn) = ps.conn {
                 self.conns.remove(&conn);
             }
@@ -2431,7 +2458,7 @@ impl Parked {
         if list.is_empty() {
             let _ = std::fs::remove_file(p);
         } else if let Ok(b) = serde_json::to_vec(list) {
-            let _ = std::fs::write(p, b);
+            write_atomic(&p, &b);
         }
     }
 
@@ -2585,7 +2612,7 @@ fn find_aliases(parked: &[Display], real: &[Display]) -> HashMap<String, String>
 
 fn save_inputs(dir: &std::path::Path, inp: &HashMap<String, Inputs>) {
     if let Ok(b) = serde_json::to_vec(inp) {
-        let _ = std::fs::write(dir.join("monitor-inputs.json"), b);
+        write_atomic(&dir.join("monitor-inputs.json"), &b);
     }
 }
 

@@ -378,6 +378,11 @@ fn hide() {
     }
 }
 
+pub(super) fn emergency_restore() {
+    unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+    show();
+}
+
 fn show() {
     if HIDDEN.swap(false, Ordering::AcqRel) {
         unsafe { CGDisplayShowCursor(CGMainDisplayID()) };

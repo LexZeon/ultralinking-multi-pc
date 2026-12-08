@@ -113,6 +113,8 @@ unsafe fn key_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     0x13 => Some(0x48),              // Pause
                     0x90 => keymap::hid_from_win(0x45), // Num Lock 报告为扩展键，其实是 0x45
                     0x2C => Some(0x46),              // Print Screen
+                    // 右 Shift：低级钩子常把它报成扩展键（0xE036），按扩展键查会查不到，交出控制时右 Shift 就丢了
+                    0xA1 if k.scanCode & 0xFF == 0x36 => Some(keymap::R_SHIFT),
                     0xE7 => None, // VK_PACKET：注入的 Unicode 字符，scanCode 里是字符不是扫描码
                     vk => {
                         let mut sc = k.scanCode as u16;
@@ -162,6 +164,11 @@ fn cursor_thread() -> mpsc::Sender<bool> {
         }
     });
     tx
+}
+
+/// 直接在当前线程恢复用户的光标方案（panic 钩子里用：光标线程可能已经不在了）
+pub(super) fn emergency_restore() {
+    unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0) };
 }
 
 fn set_hidden(h: bool) {

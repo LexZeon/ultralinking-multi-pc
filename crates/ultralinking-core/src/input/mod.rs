@@ -100,6 +100,15 @@ pub trait Platform: Send + Sync + 'static {
     }
 }
 
+/// 出错退出前调用（panic 钩子里）：把透明的系统光标换回来、解开光标冻结。
+/// 不经过引擎，也不需要 Platform 实例；没交出控制时调用也无害
+pub fn emergency_restore() {
+    #[cfg(target_os = "macos")]
+    macos::emergency_restore();
+    #[cfg(target_os = "windows")]
+    windows::emergency_restore();
+}
+
 /// 当前平台的实现；不支持的平台（Linux 等）用虚拟实现，只能当被测对象
 pub fn native() -> Arc<dyn Platform> {
     #[cfg(target_os = "macos")]
@@ -323,8 +332,7 @@ impl Hub {
     pub fn on_motion(&self, x: i32, y: i32, dx: f64, dy: f64) -> bool {
         if self.grabbed() {
             let s = *self.scale.lock().unwrap();
-            let _ = self.tx.send(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
-            return true;
+            return self.forward(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
         }
         // 进了「给别的电脑用」的屏：当成顶在原来那块屏的边上（那条边通往别的电脑就照常交出去）
         let confined = self.confine(x, y, dx, dy);
@@ -425,16 +433,27 @@ impl Hub {
             }
         }
         drop(h);
-        let _ = self.tx.send(ev);
-        true
+        self.forward(ev)
     }
 
     pub fn on_wheel(&self, dx: i32, dy: i32) -> bool {
         if !self.grabbed() {
             return false;
         }
-        let _ = self.tx.send(Captured::Wheel { dx, dy });
-        true
+        self.forward(Captured::Wheel { dx, dy })
+    }
+
+    /// 交出控制期间把事件交给引擎。引擎已经不在了（出错退出）时，键鼠不能继续被吞掉：
+    /// 立刻收回、恢复光标，这个事件也还给本机，不然这台电脑就点不动、打不了字了
+    fn forward(&self, ev: Captured) -> bool {
+        if self.tx.send(ev).is_ok() {
+            return true;
+        }
+        self.held.lock().unwrap().pass_up.clear();
+        if self.grabbed.swap(false, Ordering::AcqRel) {
+            self.platform.ungrab(None);
+        }
+        false
     }
 }
 
@@ -637,6 +656,21 @@ mod tests {
         v.fullscreen.store(false, Ordering::Relaxed);
         assert!(hub.on_motion(3839, 500, 8.0, 0.0), "另一块屏不是全屏，马上就能过去");
         assert_eq!(edge_reason(EDGE_LAST.load(Ordering::Relaxed)), "handed");
+    }
+
+    #[test]
+    fn engine_gone_gives_keys_back() {
+        // 引擎出错退出后，钩子不能继续吞键鼠：立刻收回、恢复光标
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        assert!(hub.on_motion(1919, 500, 8.0, 0.0));
+        assert!(hub.grabbed());
+        drop(rx);
+        assert!(!hub.on_key(0x04, true), "按键要还给本机");
+        assert!(!hub.grabbed());
+        assert!(!hub.on_motion(1000, 500, 3.0, 0.0));
     }
 
     #[test]

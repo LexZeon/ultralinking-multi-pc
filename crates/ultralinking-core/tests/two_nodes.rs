@@ -258,7 +258,8 @@ async fn three_in_a_row_hands_over() {
     let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
     pair(&a, &b).await;
     pair(&a, &c).await;
-    pair(&b, &c).await;
+    // B 和 C 不用再配对：A 会把它们互相介绍（Peers），之后自己连上
+    introduce(&b, &c);
     for (n, ids) in [(&a, [&bid, &cid]), (&b, [&aid, &cid]), (&c, [&aid, &bid])] {
         until("全部连上", || ids.iter().all(|id| online(n, id))).await;
     }
@@ -776,4 +777,28 @@ async fn emergency_stop_armed_in_operate_mode() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(hub.on_key(keymap::ESC, true), "进了「操作」应该拦下");
     until("界面收到急停", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ViewEnded { reason, .. } if reason == "released"))).await;
+}
+
+/// 局域网里有人一遍遍猜码：错 5 次后暂停弹码，不能无限次地试
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_codes_pause_pairing() {
+    let a = node("A", tmpdir("wa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("wb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let bid = b.h.status().id;
+    introduce(&a, &b);
+    until("A 发现 B", || a.h.found().iter().any(|f| f.id == bid)).await;
+    for _ in 0..5 {
+        a.h.pair(&bid);
+        until("A 等输入", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairWaiting { .. }))).await;
+        let real = b.notes.lock().unwrap().iter().find_map(|n| if let Notice::PairCode { code, .. } = n { Some(code.clone()) } else { None }).unwrap();
+        a.h.pair_code(&format!("{:06}", (real.parse::<u32>().unwrap() + 1) % 1_000_000));
+        for n in [&a, &b] {
+            until("错码失败", || n.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairDone { ok: false, .. }))).await;
+        }
+        n_clear(&a);
+        n_clear(&b);
+    }
+    a.h.pair(&bid);
+    until("A 失败", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairDone { ok: false, .. }))).await;
+    assert!(!b.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairCode { .. })), "第 6 次不该再弹码");
 }
