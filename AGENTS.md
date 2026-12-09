@@ -61,6 +61,7 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are, Bluetooth state (`on` / `centralOnly` / `off` / `unsupported` / `denied`) |
 | `ultralinking found` | Computers nearby that are not paired yet |
 | `ultralinking stats` | Live pictures this computer is sending: frames per second, capture and encode time, how long the viewer takes to confirm each frame |
+| `ultralinking probe <id\|name> [seconds]` | Measure the link to that computer for a few seconds (default 10): round trip p50/p95/p99/max, jitter and loss for each path (`lan` TCP, `udp` fast lane, `bluetooth` backup), plus `loop` (main-loop stalls, `udpFirst`/`tcpFirst`) and `inject` (cursor snap-back counters) |
 | `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |
 | `ultralinking pair <id>` then `ultralinking pair code <code>` | The same in two steps: the first makes the code appear on the other computer, the second sends what the person reads to you |
 | `ultralinking pair preset <code> [minutes]` | Run on the computer that will be paired *to*, by its owner: pre-approves one pairing with this code (default 10 minutes, used once) |

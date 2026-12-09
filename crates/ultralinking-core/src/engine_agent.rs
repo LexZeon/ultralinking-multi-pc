@@ -171,7 +171,7 @@ impl Engine {
     }
 
     /// 电脑 id、名字（不分大小写）或 "this"/"local" → id
-    fn agent_resolve(&self, dev: &str) -> Option<String> {
+    pub(super) fn agent_resolve(&self, dev: &str) -> Option<String> {
         let d = dev.trim();
         if d.is_empty() || ["this", "local", "self", "here"].contains(&d.to_ascii_lowercase().as_str()) || d == self.me.id {
             return Some(self.me.id.clone());

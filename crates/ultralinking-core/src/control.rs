@@ -64,7 +64,14 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                     Ok(req) if req.get("token").and_then(Value::as_str) == Some(token.as_str()) => {
                         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
                         let args = req.get("args").cloned().unwrap_or(Value::Null);
-                        if cmd.starts_with("agent") {
+                        if cmd == "probe" {
+                            let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                            let ms = args.get("seconds").and_then(Value::as_f64).unwrap_or(10.0).clamp(1.0, 60.0) * 1000.0;
+                            match tokio::time::timeout(Duration::from_millis(ms as u64 + 5000), h.probe(&id, ms as u64)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
+                        } else if cmd.starts_with("agent") {
                             agent_cmd(&h, cmd, &args).await
                         } else {
                             handle(&h, &dir, cmd, args)
@@ -231,7 +238,7 @@ fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| "notRunning".to_string())?;
     // 截屏要等对方出图，最多 8 秒；其余命令很快
-    s.set_read_timeout(Some(Duration::from_secs(if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
     let req = json!({ "token": token, "cmd": cmd, "args": args });
     s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();

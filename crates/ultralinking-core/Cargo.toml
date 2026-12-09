@@ -47,6 +47,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Threading",
   "Win32_System_Registry",
   "Win32_UI_Shell",
+  "Win32_NetworkManagement_WiFi",
 ] }
 
 # 看屏：DXGI 桌面复制（GPU 直接给出整块屏，画面没变时几乎零开销）

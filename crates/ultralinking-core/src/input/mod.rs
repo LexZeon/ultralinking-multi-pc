@@ -486,7 +486,26 @@ pub struct Injector {
     leaving: bool,
     /// 相对位移取整后剩下的零头，攒到下一次：游戏里慢慢转视角不丢（缩放 1.25 时每次 1 像素会被吃掉两成）
     frac: (f64, f64),
+    /// 最近注入过的光标位置。系统光标比注入慢一拍（Mac 事件异步投递、Windows SendInput 还要过钩子），
+    /// 读到的是几帧前的位置时不能当成「本机的人动了鼠标」把位置拽回去，不然光标会往回跳（抽搐）
+    recent: std::collections::VecDeque<(i32, i32)>,
+    pub stats: InjectStats,
 }
+
+/// 被控方注入统计：`status.inject`，看抽搐是不是光标被拽回
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectStats {
+    /// 收到的位移
+    pub moves: u64,
+    /// 系统光标落后于注入、没有拽回（以前每次都会往回跳）
+    pub lag_skips: u64,
+    /// 以系统光标为准重新对齐（本机的人动了鼠标、或被别的程序挪了）
+    pub resyncs: u64,
+}
+
+/// 记住最近多少个注入位置（1000Hz 鼠标约 32ms）
+const RECENT: usize = 32;
 
 /// 推出边：从哪块屏的哪条边、边上的哪个点（系统坐标）
 #[derive(Debug, Clone, PartialEq)]
@@ -499,7 +518,17 @@ pub struct Push {
 
 impl Injector {
     pub fn new(p: Arc<dyn Platform>) -> Injector {
-        Injector { p, pos: (0.0, 0.0), buttons: 0, keys: HashSet::new(), wheel_acc: (0, 0), leaving: false, frac: (0.0, 0.0) }
+        Injector {
+            p,
+            pos: (0.0, 0.0),
+            buttons: 0,
+            keys: HashSet::new(),
+            wheel_acc: (0, 0),
+            leaving: false,
+            frac: (0.0, 0.0),
+            recent: std::collections::VecDeque::with_capacity(RECENT),
+            stats: InjectStats::default(),
+        }
     }
 
     pub fn pos(&self) -> (i32, i32) {
@@ -510,6 +539,7 @@ impl Injector {
         self.pos = (x as f64, y as f64);
         self.leaving = false;
         self.p.show_cursor();
+        self.remember(x, y);
         self.p.inject_move(x, y, 0, 0, self.buttons);
     }
 
@@ -518,6 +548,7 @@ impl Injector {
         let (ox, oy) = self.pos();
         self.pos = (x as f64, y as f64);
         self.leaving = false;
+        self.remember(x, y);
         self.p.inject_move(x, y, x - ox, y - oy, self.buttons);
     }
 
@@ -525,10 +556,19 @@ impl Injector {
         if displays.is_empty() {
             return None;
         }
-        // 这台电脑的人也可能动了自己的鼠标：以系统光标为准
+        self.stats.moves += 1;
+        // 这台电脑的人也可能动了自己的鼠标：以系统光标为准。
+        // 但系统光标常常还停在前几次注入的位置上（还没处理完），那不是人动的，不能拽回去
         let (sx, sy) = self.p.cursor();
         if (sx as f64 - self.pos.0).abs() > 2.0 || (sy as f64 - self.pos.1).abs() > 2.0 {
-            self.pos = (sx as f64, sy as f64);
+            let near = |p: &(i32, i32)| (p.0 - sx).abs() <= 2 && (p.1 - sy).abs() <= 2;
+            if self.recent.iter().any(near) {
+                self.stats.lag_skips += 1;
+            } else {
+                self.stats.resyncs += 1;
+                self.pos = (sx as f64, sy as f64);
+                self.recent.clear();
+            }
         }
         let (cx, cy) = self.pos();
         let d = displays.iter().find(|d| d.contains(cx, cy)).unwrap_or_else(|| {
@@ -566,11 +606,22 @@ impl Injector {
         let (rx, ry) = (ndx + self.frac.0, ndy + self.frac.1);
         let (ix, iy) = (rx.round(), ry.round());
         self.frac = (rx - ix, ry - iy);
+        self.remember(px, py);
         self.p.inject_move(px, py, ix as i32, iy as i32, self.buttons);
         if push.is_some() {
             self.leaving = true;
         }
         push
+    }
+
+    fn remember(&mut self, x: i32, y: i32) {
+        if self.recent.back() == Some(&(x, y)) {
+            return;
+        }
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((x, y));
     }
 
     /// 报告的边没有通往别处（或对方不接），允许下次再报告
@@ -630,6 +681,31 @@ mod tests {
 
     fn disp(id: &str, w: u32, h: u32, x: i32, y: i32, scale: f64) -> Display {
         Display { id: id.into(), name: id.into(), width: w, height: h, x, y, physical_mm: [0, 0], scale }
+    }
+
+    /// 系统光标落后几拍时光标不能往回跳（以前每次都被拽回旧位置 = 抽搐）；本机的人真动了鼠标时仍以系统光标为准
+    #[test]
+    fn lagging_cursor_does_not_snap_back() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let mut inj = Injector::new(v.clone());
+        inj.enter(100, 500);
+        v.cursor_lag.store(3, std::sync::atomic::Ordering::Relaxed);
+        let ds = v.displays();
+        let mut xs = vec![];
+        for _ in 0..50 {
+            inj.motion(&ds, 4.0, 0.0);
+            xs.push(inj.pos().0);
+        }
+        assert!(xs.windows(2).all(|w| w[1] > w[0]), "光标往回跳了：{xs:?}");
+        assert_eq!(*xs.last().unwrap(), 300);
+        assert_eq!(inj.stats.resyncs, 0);
+        assert!(inj.stats.lag_skips > 40);
+        // 本机的人把鼠标挪到别处
+        v.cursor_lag.store(0, std::sync::atomic::Ordering::Relaxed);
+        v.set_cursor(1500, 200);
+        inj.motion(&ds, 1.0, 0.0);
+        assert_eq!(inj.pos(), (1501, 200));
+        assert_eq!(inj.stats.resyncs, 1);
     }
 
     #[test]

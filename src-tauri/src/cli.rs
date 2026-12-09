@@ -282,6 +282,10 @@ pub fn main(args: &[String]) -> i32 {
         ["perm", "request", id, kind] => live("permRequest", serde_json::json!({ "id": id, "kind": kind })),
         ["found"] => live("found", serde_json::json!({})),
         ["stats"] => live("stats", serde_json::json!({})),
+        ["probe", id, rest @ ..] => {
+            let secs = rest.first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(10.0);
+            live("probe", serde_json::json!({ "id": id, "seconds": secs }))
+        }
         ["pair", "preset", code, rest @ ..] => {
             let Some(dir) = config_dir() else { return 1 };
             let minutes: u64 = rest.first().and_then(|m| m.parse().ok()).unwrap_or(10);

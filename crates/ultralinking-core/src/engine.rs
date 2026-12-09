@@ -15,7 +15,7 @@ use crate::perms::{self, PermState};
 mod agent_impl;
 pub use agent_impl::{AgentCmd, AgentOp};
 
-use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_PERMS, VERSION_WATCH};
+use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_PERMS, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -199,6 +199,13 @@ pub struct Status {
     pub edge: Option<serde_json::Value>,
     /// 本机蓝牙：starting / on / centralOnly / off / unsupported / denied
     pub bluetooth: Option<BtState>,
+    /// 被控时注入光标的统计（看抽搐是不是光标被拽回）
+    pub inject: crate::input::InjectStats,
+    /// 引擎主循环卡顿统计
+    #[serde(rename = "loop")]
+    pub loop_stats: LoopStats,
+    /// Windows：Wi-Fi 低延迟模式开着（几块无线网卡）
+    pub wifi_low_latency: Option<u32>,
 }
 
 #[derive(Default)]
@@ -240,6 +247,10 @@ enum Cmd {
     View(String, ViewInput),
     Agent(AgentCmd, Option<agent_impl::Reply>),
     Shutdown,
+    /// `ultralinking probe`：对某台电脑的每条路每 5ms 发一个 Ping，测往返时间和抖动
+    Probe { peer: String, ms: u64, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
+    ProbeTick,
+    ProbeEnd,
 }
 
 #[derive(Clone)]
@@ -382,6 +393,12 @@ impl Handle {
     pub fn view_input(&self, dev: &str, input: ViewInput) {
         self.cmd(Cmd::View(dev.into(), input))
     }
+    /// 测到某台电脑每条路的往返时间、抖动、丢包（ms 毫秒，每 5ms 一个）
+    pub fn probe(&self, peer: &str, ms: u64) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::Probe { peer: peer.into(), ms, reply: tx });
+        rx
+    }
     /// AI 助手的请求（授权、截屏、键鼠、剪贴板）。回复是 JSON：{"ok":true,...} 或 {"ok":false,"error","hint"}
     pub fn agent(&self, c: AgentCmd) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -417,10 +434,42 @@ enum Ev {
     Fetched { peer: String, text: String },
     /// 剪贴板已经换好：按粘贴键
     PasteKeys { mac: bool },
+    /// 局域网 UDP 快速通道收到的（已解密、只会是 Mv / Ping / Pong）
+    Udp { conn: u64, msg: Msg },
+}
+
+fn ev_kind(ev: &Ev) -> &'static str {
+    match ev {
+        Ev::Cmd(_) => "cmd",
+        Ev::Seen(_) => "seen",
+        Ev::Input(_) => "input",
+        Ev::Accepted(_) => "accepted",
+        Ev::Bt(_) => "bluetooth",
+        Ev::Up(_) => "up",
+        Ev::Failed { .. } => "failed",
+        Ev::Msg { msg, .. } => match msg {
+            Msg::Motion { .. } => "msg.motion",
+            Msg::Button { .. } | Msg::Key { .. } | Msg::Wheel { .. } => "msg.input",
+            Msg::Enter { .. } | Msg::EnterHere => "msg.enter",
+            Msg::Frame { .. } => "msg.frame",
+            Msg::Watch { .. } | Msg::Unwatch { .. } | Msg::FrameAck { .. } => "msg.watch",
+            Msg::Displays(_) => "msg.displays",
+            Msg::Layout { .. } => "msg.layout",
+            Msg::Clipboard { .. } => "msg.clipboard",
+            _ => "msg",
+        },
+        Ev::Down { .. } => "down",
+        Ev::Clip { .. } => "clip",
+        Ev::Fetched { .. } => "fetched",
+        Ev::PasteKeys { .. } => "paste",
+        Ev::Udp { .. } => "udp",
+    }
 }
 
 struct Up {
     conn: u64,
+    cipher: net::Cipher,
+    udp: UdpSlot,
     public: Vec<u8>,
     hh: Vec<u8>,
     hello: Msg,
@@ -446,11 +495,46 @@ struct Conn {
     displays: Vec<Display>,
     /// 对方的协议版本
     version: u16,
+    cipher: net::Cipher,
+    /// 往对方 UDP 快速通道发（对方发来 UdpHello 后才有）
+    udp: UdpSlot,
+    /// 本机给这条连接的 UDP 令牌（连接没了就注销）
+    udp_token: Option<(UdpTokens, u64)>,
+    /// 这条 TCP 连接上处理过的非 Mv 消息数（和对方的 Mv.b 对照）
+    rx_ord: u32,
+    /// 已经用过的位移：序号、累计 x、累计 y
+    mv: (u32, f64, f64),
 }
+
+type UdpSlot = Arc<Mutex<Option<Arc<UdpOut>>>>;
+
+/// 往对方的 UDP 快速通道发包
+struct UdpOut {
+    sock: Arc<tokio::net::UdpSocket>,
+    to: SocketAddr,
+    token: u64,
+    cipher: net::Cipher,
+    nonce: std::sync::atomic::AtomicU64,
+}
+
+impl UdpOut {
+    fn send(&self, m: &Msg) {
+        let n = net::UDP_NONCE_BASE + self.nonce.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(pkt) = self.cipher.seal(self.token, n, m) {
+            let _ = self.sock.try_send_to(&pkt, self.to);
+        }
+    }
+}
+
+/// 本机的 UDP 快速通道：令牌 → (连接, 密钥)
+type UdpTokens = Arc<Mutex<HashMap<u64, (u64, net::Cipher)>>>;
 
 impl Drop for Conn {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some((tokens, t)) = &self.udp_token {
+            tokens.lock().unwrap().remove(t);
+        }
     }
 }
 
@@ -578,6 +662,81 @@ struct Engine {
     pair_fails: Vec<Instant>,
     /// AI 助手：授权、正在操作哪台、等着的截图
     agent: agent_impl::AgentState,
+    /// `ultralinking probe`：正在测的那台和每条路收到的往返时间
+    probe: Option<ProbeRun>,
+    /// 局域网 UDP 快速通道（绑不上端口时没有，只走 TCP）
+    udp: Option<(Arc<tokio::net::UdpSocket>, u16)>,
+    udp_tokens: UdpTokens,
+    /// Windows：协同开着、有电脑连着时 Wi-Fi 低延迟（媒体流模式、暂停后台扫描）；试过一次失败就等条件变了再试
+    wifi: Option<crate::wifi::LowLatency>,
+    wifi_tried: bool,
+    /// 引擎主循环有没有被慢操作卡住（键鼠事件都要排在它后面）
+    loop_stats: LoopStats,
+}
+
+struct ProbeRun {
+    peer: String,
+    /// 连接 → (路径, 发出几个, 往返毫秒)
+    paths: HashMap<u64, (String, u32, Vec<f32>)>,
+    reply: tokio::sync::oneshot::Sender<serde_json::Value>,
+}
+
+/// 测量用的 Ping：最高位做记号，回来的 Pong 归到 probe 里（老版本照样原样回 Pong）
+const PROBE_BIT: u64 = 1 << 63;
+/// probe 结果里 UDP 那条路的键：连接号加上这个
+const UDP_KEY: u64 = 1 << 62;
+
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopStats {
+    /// 处理一个事件 / 一次定时任务超过 4ms 的次数
+    pub slow: u64,
+    /// 最慢的一次（毫秒）和是什么
+    pub max_ms: f32,
+    pub max_what: String,
+    /// 收到的鼠标位移之间隔了超过 40ms 的次数（被控时；对方在连续移动时说明路上卡了）
+    pub gaps: u64,
+    /// 鼠标位移先从哪条路到的（另一份到了就丢掉）
+    pub udp_first: u64,
+    pub tcp_first: u64,
+    /// UDP 先到、但前面的点击按键还没到，只好等 TCP 那份
+    pub udp_held: u64,
+    #[serde(skip)]
+    pub last_motion: Option<Instant>,
+}
+
+impl LoopStats {
+    fn record(&mut self, what: &str, t: Instant) {
+        let ms = t.elapsed().as_secs_f32() * 1000.0;
+        if ms > 4.0 {
+            self.slow += 1;
+            if ms > self.max_ms {
+                self.max_ms = ms;
+                self.max_what = what.to_string();
+            }
+            log::debug!("引擎卡了 {ms:.1}ms：{what}");
+        }
+    }
+}
+
+/// 一组毫秒数的分位数
+fn summary(v: &mut [f32], sent: u32) -> serde_json::Value {
+    if v.is_empty() {
+        return serde_json::json!({ "sent": sent, "received": 0 });
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let q = |p: f32| v[((v.len() - 1) as f32 * p).round() as usize];
+    let mean = v.iter().sum::<f32>() / v.len() as f32;
+    let sd = (v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / v.len() as f32).sqrt();
+    let r = |x: f32| (x * 100.0).round() / 100.0;
+    serde_json::json!({
+        "sent": sent,
+        "received": v.len(),
+        "lossPct": r(100.0 * (1.0 - v.len() as f32 / sent.max(1) as f32)),
+        "p50": r(q(0.5)), "p95": r(q(0.95)), "p99": r(q(0.99)), "max": r(v[v.len() - 1]),
+        "jitterSd": r(sd),
+        "over30ms": v.iter().filter(|&&x| x > 30.0).count(),
+    })
 }
 
 fn text_hash(s: &str) -> u64 {
@@ -720,6 +879,12 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         view_ctl: None,
         view_armed: None,
         watched_names: Vec::new(),
+        probe: None,
+        udp: None,
+        udp_tokens: Arc::default(),
+        wifi: None,
+        wifi_tried: false,
+        loop_stats: LoopStats::default(),
         screen_asked: false,
         my_perms: Vec::new(),
         peer_perms: HashMap::new(),
@@ -736,6 +901,34 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         tokio::spawn(async move {
             while let Some(s) = seen_rx.recv().await {
                 if fwd.send(Ev::Seen(s)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    // 局域网 UDP 快速通道：和 TCP 同一个端口号（防火墙按程序放行，TCP、UDP 都通）
+    let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
+        Ok(u) => Some(u),
+        Err(_) => tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.ok(),
+    };
+    if let Some(u) = udp {
+        let uport = u.local_addr().map(|a| a.port()).unwrap_or(0);
+        let u = Arc::new(u);
+        e.udp = Some((u.clone(), uport));
+        let (tokens, fwd) = (e.udp_tokens.clone(), e.ev_tx.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((n, _)) = u.recv_from(&mut buf).await else {
+                    // Windows 上对方端口不通时会收到 ICMP 导致的错误，忽略接着收
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                };
+                let pkt = &buf[..n];
+                let Some(token) = net::udp_token(pkt) else { continue };
+                let Some((conn, cipher)) = tokens.lock().unwrap().get(&token).cloned() else { continue };
+                let Some(msg) = cipher.open(pkt) else { continue };
+                if matches!(msg, Msg::Mv { .. } | Msg::Ping { .. } | Msg::Pong { .. }) && fwd.send(Ev::Udp { conn, msg }).is_err() {
                     break;
                 }
             }
@@ -838,14 +1031,14 @@ impl Engine {
                         self.shutdown();
                         break;
                     }
-                    self.handle(ev);
+                    self.timed(ev);
                     // 连续到达的事件一起处理完再更新快照
                     while let Ok(ev) = rx.try_recv() {
                         if matches!(ev, Ev::Cmd(Cmd::Shutdown)) {
                             self.shutdown();
                             return;
                         }
-                        self.handle(ev);
+                        self.timed(ev);
                     }
                 }
                 _ = tick.tick() => {
@@ -853,6 +1046,159 @@ impl Engine {
                     self.tick(n);
                 }
             }
+        }
+    }
+
+    /// 被控方：一次鼠标位移（老版本的 Motion，或者新版本 Mv 算出来的差）
+    fn motion_in(&mut self, peer: &str, dx: f32, dy: f32) {
+        if self.controlled_by.as_deref() != Some(peer) {
+            return;
+        }
+        let now = Instant::now();
+        if self.loop_stats.last_motion.is_some_and(|t| (now - t) > Duration::from_millis(40) && (now - t) < Duration::from_millis(300)) {
+            self.loop_stats.gaps += 1;
+        }
+        self.loop_stats.last_motion = Some(now);
+        if let Some(push) = self.injector.motion(&self.hub.usable_displays(), dx, dy) {
+            // 这台电脑上在玩游戏（全屏游戏、光标被藏起或锁住）：别的电脑的键鼠推到屏边也不走，
+            // 不然游戏里推屏边拖视角就回去了。要回去按急停键（设置里可以放开）
+            if !self.hub.may_leave(push.x, push.y) {
+                self.injector.stay();
+                return;
+            }
+            let sessions = &self.sessions;
+            let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
+            match landing {
+                Some(l) => {
+                    self.send(peer, Msg::Leave { dev: l.dev, display: l.display, x: l.x, y: l.y });
+                    if let Some(c) = &self.clip {
+                        let _ = c.send(ClipReq::Read { peer: peer.to_string() });
+                    }
+                }
+                None => self.injector.stay(),
+            }
+        }
+    }
+
+    /// Mv：TCP、UDP 各到一份，只用序号更新的那份；丢了几个由累计值补上
+    fn on_mv(&mut self, conn: u64, s: u32, x: f64, y: f64, udp: bool) {
+        let Some(c) = self.conns.get_mut(&conn) else { return };
+        if s <= c.mv.0 {
+            return;
+        }
+        let (dx, dy) = (x - c.mv.1, y - c.mv.2);
+        c.mv = (s, x, y);
+        let peer = c.peer.clone();
+        if udp {
+            self.loop_stats.udp_first += 1;
+        } else {
+            self.loop_stats.tcp_first += 1;
+        }
+        self.motion_in(&peer, dx as f32, dy as f32);
+    }
+
+    fn on_udp(&mut self, conn: u64, msg: Msg) {
+        let Some(c) = self.conns.get(&conn) else { return };
+        match msg {
+            Msg::Mv { s, b, x, y } => {
+                if self.sessions.get(&c.peer) != Some(&conn) {
+                    return;
+                }
+                // 它前面的点击、按键还没从 TCP 到：先不用，等 TCP 那份（次序不能乱）
+                if b > c.rx_ord {
+                    if s > c.mv.0 {
+                        self.loop_stats.udp_held += 1;
+                    }
+                    return;
+                }
+                self.on_mv(conn, s, x, y, true);
+            }
+            Msg::Ping { t } => {
+                if let Some(u) = c.udp.lock().unwrap().clone() {
+                    u.send(&Msg::Pong { t });
+                }
+            }
+            Msg::Pong { t } if t & PROBE_BIT != 0 => {
+                let now = self.epoch.elapsed().as_micros() as u64;
+                let ms = now.saturating_sub(t & !PROBE_BIT) as f32 / 1000.0;
+                if let Some(p) = self.probe.as_mut().and_then(|p| p.paths.get_mut(&(conn | UDP_KEY))) {
+                    p.2.push(ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+
+    fn probe_start(&mut self, peer: String, ms: u64, reply: tokio::sync::oneshot::Sender<serde_json::Value>) {
+        let peer = self.agent_resolve(&peer).unwrap_or(peer);
+        if !self.sessions.contains_key(&peer) {
+            let _ = reply.send(serde_json::json!({ "ok": false, "error": "notConnected" }));
+            return;
+        }
+        if self.probe.is_some() {
+            let _ = reply.send(serde_json::json!({ "ok": false, "error": "busy" }));
+            return;
+        }
+        self.loop_stats = LoopStats::default();
+        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), reply });
+        let ev = self.ev_tx.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(5));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                iv.tick().await;
+                if ev.send(Ev::Cmd(Cmd::ProbeTick)).is_err() {
+                    return;
+                }
+            }
+            // 等最后几个回来
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = ev.send(Ev::Cmd(Cmd::ProbeEnd));
+        });
+    }
+
+    fn probe_tick(&mut self) {
+        let Some(p) = self.probe.as_mut() else { return };
+        let t = self.epoch.elapsed().as_micros() as u64 | PROBE_BIT;
+        for cid in [self.sessions.get(&p.peer), self.standby.get(&p.peer)].into_iter().flatten() {
+            let Some(c) = self.conns.get(cid) else { continue };
+            let e = p.paths.entry(*cid).or_insert_with(|| (if c.via.is_bluetooth() { "bluetooth".into() } else { "lan".into() }, 0, Vec::new()));
+            e.1 += 1;
+            let _ = c.tx.send(Msg::Ping { t });
+            if let Some(u) = c.udp.lock().unwrap().clone() {
+                let e = p.paths.entry(*cid | UDP_KEY).or_insert_with(|| ("udp".into(), 0, Vec::new()));
+                e.1 += 1;
+                u.send(&Msg::Ping { t });
+            }
+        }
+    }
+
+    fn probe_end(&mut self) {
+        let Some(p) = self.probe.take() else { return };
+        let main = self.sessions.get(&p.peer).copied();
+        let paths: Vec<serde_json::Value> = p
+            .paths
+            .into_iter()
+            .map(|(cid, (via, sent, mut v))| {
+                let mut j = summary(&mut v, sent);
+                j["via"] = via.into();
+                j["main"] = (Some(cid) == main).into();
+                j["conn"] = (cid & !UDP_KEY).into();
+                j
+            })
+            .collect();
+        let _ = p.reply.send(serde_json::json!({ "ok": true, "peer": p.peer, "paths": paths, "loop": self.loop_stats, "inject": self.injector.stats }));
+    }
+
+    /// 处理一个事件，顺便记下慢的（只在超过 4ms 时才格式化名字）
+    fn timed(&mut self, ev: Ev) {
+        let t = Instant::now();
+        let kind = ev_kind(&ev);
+        self.handle(ev);
+        if t.elapsed() > Duration::from_millis(4) {
+            self.loop_stats.record(kind, t);
         }
     }
 
@@ -1018,6 +1364,9 @@ impl Engine {
             hook: None,
             edge: None,
             bluetooth: self.bt.as_ref().map(|b| b.state()),
+            inject: self.injector.stats,
+            loop_stats: self.loop_stats.clone(),
+            wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;
@@ -1119,6 +1468,7 @@ impl Engine {
         match ev {
             Ev::Input(c) => self.on_input(c),
             Ev::Msg { conn, msg } => self.on_msg(conn, msg),
+            Ev::Udp { conn, msg } => self.on_udp(conn, msg),
             Ev::Cmd(c) => self.on_cmd(c),
             Ev::Seen(s) => self.on_seen(s),
             Ev::Accepted(s) => self.spawn_conn(Some(s), None, false, None, false),
@@ -1386,7 +1736,9 @@ impl Engine {
 
     fn tick(&mut self, n: u64) {
         let now = Instant::now();
+        let t = Instant::now();
         self.agent_tick();
+        self.loop_stats.record("tick.agent", t);
         // 断线检测和测延迟
         if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
@@ -1463,11 +1815,15 @@ impl Engine {
         // 显示器变化（插拔、改分辨率、改缩放）
         // 协同开着每 5 秒看一次权限；关着时 30 秒一次（界面打开时会主动刷新）
         if (self.collab && n % 20 == 4) || n % 120 == 4 {
+            let t = Instant::now();
             self.refresh_perms();
+            self.loop_stats.record("tick.perms", t);
         }
         // 屏幕变化：协同开着每 2 秒看一次，关着 8 秒一次（枚举显示器在 Mac 上不算便宜）
         if (self.collab && n % 8 == 0) || n % 32 == 0 {
+            let t = Instant::now();
             self.refresh_displays();
+            self.loop_stats.record("tick.displays", t);
         }
         if n % 8 == 0 {
             // 附近的电脑过期
@@ -1502,15 +1858,30 @@ impl Engine {
                 }
             }
         }
+        if n % 8 == 2 {
+            let want = self.collab && !self.sessions.is_empty();
+            if !want {
+                self.wifi = None;
+                self.wifi_tried = false;
+            } else if self.wifi.is_none() && !self.wifi_tried {
+                self.wifi_tried = true;
+                self.wifi = crate::wifi::low_latency();
+            }
+        }
         // 状态快照（给命令行和界面读）：有变化时 notify 已经立刻更新，这里只是让延迟这类数字跟上
         if n % 8 == 0 {
+            let t = Instant::now();
             self.publish();
+            self.loop_stats.record("tick.publish", t);
         }
     }
 
     fn on_cmd(&mut self, c: Cmd) {
         match c {
             Cmd::SetCollab(on) => self.set_collab_everywhere(on),
+            Cmd::Probe { peer, ms, reply } => self.probe_start(peer, ms, reply),
+            Cmd::ProbeTick => self.probe_tick(),
+            Cmd::ProbeEnd => self.probe_end(),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
             Cmd::GameEdge(on) => {
                 crate::input::GAME_EDGE.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -1846,6 +2217,11 @@ impl Engine {
             os: os.clone(),
             displays: displays.clone(),
             version,
+            cipher: up.cipher,
+            udp: up.udp,
+            udp_token: None,
+            rx_ord: 0,
+            mv: (0, 0.0, 0.0),
         };
         if up.pair {
             self.conns.insert(up.conn, conn);
@@ -1926,6 +2302,16 @@ impl Engine {
             }
             let _ = conn.tx.send(self.peers_msg());
         }
+        let mut conn = conn;
+        if let (Some((_, port)), false, true) = (&self.udp, bt, conn.version >= VERSION_UDP) {
+            let mut b = [0u8; 8];
+            if getrandom::getrandom(&mut b).is_ok() {
+                let token = u64::from_le_bytes(b);
+                self.udp_tokens.lock().unwrap().insert(token, (up.conn, conn.cipher.clone()));
+                conn.udp_token = Some((self.udp_tokens.clone(), token));
+                let _ = conn.tx.send(Msg::UdpHello { token, port: *port });
+            }
+        }
         self.conns.insert(up.conn, conn);
         self.sessions.insert(peer.clone(), up.conn);
         self.next_try.remove(&peer);
@@ -1953,20 +2339,48 @@ impl Engine {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         c.last_rx = Instant::now();
         let peer = c.peer.clone();
+        if !matches!(msg, Msg::Mv { .. }) {
+            c.rx_ord = c.rx_ord.wrapping_add(1);
+        }
         if c.pair {
             return self.pair_msg(conn, msg);
+        }
+        // 热备用连接上也回 Pong：probe 要分别测每条路
+        match msg {
+            Msg::UdpHello { token, port } => {
+                if let (Via::Lan(a), Some((sock, _))) = (c.via, &self.udp) {
+                    let ip = match a.ip() {
+                        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4),
+                        v4 => Some(v4),
+                    };
+                    if let Some(ip) = ip.filter(|_| port != 0) {
+                        let out = UdpOut { sock: sock.clone(), to: SocketAddr::new(ip, port), token, cipher: c.cipher.clone(), nonce: Default::default() };
+                        *c.udp.lock().unwrap() = Some(Arc::new(out));
+                    }
+                }
+                return;
+            }
+            Msg::Ping { t } => {
+                let _ = c.tx.send(Msg::Pong { t });
+                return;
+            }
+            Msg::Pong { t } => {
+                let now = self.epoch.elapsed().as_micros() as u64;
+                let ms = now.saturating_sub(t & !PROBE_BIT) as f32 / 1000.0;
+                if t & PROBE_BIT == 0 {
+                    c.rtt = Some(ms);
+                } else if let Some(p) = self.probe.as_mut().and_then(|p| p.paths.get_mut(&conn)) {
+                    p.2.push(ms);
+                }
+                return;
+            }
+            _ => {}
         }
         if self.sessions.get(&peer) != Some(&conn) {
             return;
         }
         match msg {
-            Msg::Ping { t } => {
-                let _ = c.tx.send(Msg::Pong { t });
-            }
-            Msg::Pong { t } => {
-                let now = self.epoch.elapsed().as_micros() as u64;
-                c.rtt = Some(now.saturating_sub(t) as f32 / 1000.0);
-            }
+            Msg::Ping { .. } | Msg::Pong { .. } | Msg::UdpHello { .. } => {}
             Msg::Prefs { rev, json } => {
                 let mine = self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
                 if rev > mine {
@@ -2031,30 +2445,8 @@ impl Engine {
             }
             // —— 被控方 ——
             Msg::Enter { display: _, x, y } => self.accept_control(&peer, x, y),
-            Msg::Motion { dx, dy } => {
-                if self.controlled_by.as_deref() != Some(&peer) {
-                    return;
-                }
-                if let Some(push) = self.injector.motion(&self.hub.usable_displays(), dx, dy) {
-                    // 这台电脑上在玩游戏（全屏游戏、光标被藏起或锁住）：别的电脑的键鼠推到屏边也不走，
-                    // 不然游戏里推屏边拖视角就回去了。要回去按急停键（设置里可以放开）
-                    if !self.hub.may_leave(push.x, push.y) {
-                        self.injector.stay();
-                        return;
-                    }
-                    let sessions = &self.sessions;
-                    let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
-                    match landing {
-                        Some(l) => {
-                            self.send(&peer, Msg::Leave { dev: l.dev, display: l.display, x: l.x, y: l.y });
-                            if let Some(c) = &self.clip {
-                                let _ = c.send(ClipReq::Read { peer: peer.clone() });
-                            }
-                        }
-                        None => self.injector.stay(),
-                    }
-                }
-            }
+            Msg::Motion { dx, dy } => self.motion_in(&peer, dx, dy),
+            Msg::Mv { s, x, y, .. } => self.on_mv(conn, s, x, y, false),
             Msg::Button { b, down } => {
                 if self.controlled_by.as_deref() == Some(&peer) {
                     self.injector.button(b, down);
@@ -2763,15 +3155,37 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
         _ => return fail("没有收到问候".into()),
     };
     let their_pair = matches!(their, Msg::Hello { pair: true, .. });
+    let mv = matches!(their, Msg::Hello { version, .. } if version >= VERSION_UDP);
     let (tx, mut rx) = unbounded_channel::<Msg>();
-    // 发送：把排着队的消息合成一次写入
+    let udp: UdpSlot = Arc::default();
+    let slot = udp.clone();
+    // 发送：把排着队的消息合成一次写入。
+    // 对方认 Mv 时把鼠标位移改成累计位置，局域网上同时从 UDP 发一份（TCP 遇到丢包要等重传，UDP 不等）
     tokio::spawn(async move {
+        let (mut ord, mut seq, mut cum) = (0u32, 0u32, (0f64, 0f64));
+        let mut stamp = |m: Msg| -> Msg {
+            match m {
+                Msg::Motion { dx, dy } if mv => {
+                    seq = seq.wrapping_add(1);
+                    cum = (cum.0 + dx as f64, cum.1 + dy as f64);
+                    let m = Msg::Mv { s: seq, b: ord, x: cum.0, y: cum.1 };
+                    if let Some(u) = slot.lock().unwrap().as_ref() {
+                        u.send(&m);
+                    }
+                    m
+                }
+                m => {
+                    ord = ord.wrapping_add(1);
+                    m
+                }
+            }
+        };
         while let Some(m) = rx.recv().await {
-            if w.queue(&m).is_err() {
+            if w.queue(&stamp(m)).is_err() {
                 break;
             }
             while let Ok(m) = rx.try_recv() {
-                if w.queue(&m).is_err() {
+                if w.queue(&stamp(m)).is_err() {
                     break;
                 }
             }
@@ -2781,7 +3195,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
         }
         w.shutdown().await;
     });
-    let up = Up { conn: id, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
+    let up = Up { conn: id, cipher: link.cipher, udp, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
     if ev.send(Ev::Up(Box::new(up))).is_err() {
         return;
     }

@@ -35,6 +35,9 @@ pub struct Virtual {
     /// 模拟前台有全屏程序（游戏）
     pub fullscreen: std::sync::atomic::AtomicBool,
     os: &'static str,
+    /// 模拟系统光标比注入慢几拍：读到的是倒数第 N+1 次注入的位置
+    pub cursor_lag: std::sync::atomic::AtomicUsize,
+    moved: Mutex<std::collections::VecDeque<(i32, i32)>>,
 }
 
 impl Virtual {
@@ -55,6 +58,8 @@ impl Virtual {
             os,
             displays: Mutex::new(displays),
             cursor: Mutex::new((0, 0)),
+            cursor_lag: std::sync::atomic::AtomicUsize::new(0),
+            moved: Mutex::new(std::collections::VecDeque::new()),
             log: Mutex::new(Vec::new()),
             hub: Mutex::new(None),
             trusted: std::sync::atomic::AtomicBool::new(true),
@@ -128,6 +133,13 @@ impl Platform for Virtual {
         }
     }
     fn cursor(&self) -> (i32, i32) {
+        let lag = self.cursor_lag.load(std::sync::atomic::Ordering::Relaxed);
+        if lag > 0 {
+            let m = self.moved.lock().unwrap();
+            if m.len() > lag {
+                return m[m.len() - 1 - lag];
+            }
+        }
         *self.cursor.lock().unwrap()
     }
     fn warp(&self, x: i32, y: i32) {
@@ -170,6 +182,13 @@ impl Platform for Virtual {
     }
     fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
         self.set_cursor(x, y);
+        {
+            let mut m = self.moved.lock().unwrap();
+            if m.len() == 64 {
+                m.pop_front();
+            }
+            m.push_back((x, y));
+        }
         self.push(Injected::Move { x, y });
     }
     fn inject_button(&self, b: u8, down: bool, _x: i32, _y: i32) {
