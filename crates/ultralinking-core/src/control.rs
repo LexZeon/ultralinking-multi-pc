@@ -449,18 +449,20 @@ async fn agent_act(h: &Handle, id: String, display: Option<String>, a: &Value) -
             }
             // 中文/日文输入法开着时字母会变成拼音：先临时切到英文，打完切回
             run!(AgentOp::Ascii(true));
-            pause(80).await;
+            // 对方要读回确认、必要时按 Shift 再确认，最多两三百毫秒
+            pause(350).await;
             let chars: Vec<char> = text.chars().collect();
             let mut res = json!({ "ok": true });
-            for chunk in chars.chunks(32) {
-                res = ask(h, op(AgentOp::Text(chunk.iter().collect()))).await;
+            // 一个字一个字地按，中间停一下：和人打字一样，输入法和游戏都来得及处理
+            for c in chars {
+                res = ask(h, op(AgentOp::Text(c.to_string()))).await;
                 if res["ok"] != true {
                     break;
                 }
-                pause(20 + 6 * chunk.len() as u64).await;
+                pause(15).await;
             }
             // 等对方把键都送进程序再切回输入法，不然最后几个键会被当成拼音
-            pause(150).await;
+            pause(200).await;
             let _ = ask(h, op(AgentOp::Ascii(false))).await;
             if res["ok"] != true {
                 return res;
