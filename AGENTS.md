@@ -58,7 +58,7 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking layout` | Print the saved arrangement, or `null` |
 | `ultralinking layout path` | Print where the arrangement file lives |
 | `ultralinking layout set <file>` (or `-` for stdin) | Replace the arrangement; the panel picks it up next time it opens |
-| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are, Bluetooth state (`on` / `centralOnly` / `off` / `unsupported` / `denied`) |
+| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are (`keyboard`: the keyboard alone followed a click on another computer), Bluetooth state (`on` / `centralOnly` / `off` / `unsupported` / `denied`) |
 | `ultralinking found` | Computers nearby that are not paired yet |
 | `ultralinking stats` | Live pictures this computer is sending: frames per second, capture and encode time, how long the viewer takes to confirm each frame |
 | `ultralinking probe <id\|name> [seconds]` | Measure the link to that computer for a few seconds (default 10): round trip p50/p95/p99/max, jitter and loss for each path (`lan` TCP, `udp` fast lane, `bluetooth` backup), plus `loop` (main-loop stalls, `udpFirst`/`tcpFirst`) and `inject` (cursor snap-back counters) |

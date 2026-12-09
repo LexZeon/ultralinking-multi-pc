@@ -982,3 +982,67 @@ async fn probe_measures_each_path() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 鼠标在 A（Windows）上、键盘接在 B（Mac）上：用 A 的鼠标点一下，B 的键盘就打到 A 上；
+/// B 自己的鼠标点一下，键盘回到 B。反过来同理。B 的鼠标全程留在 B
+#[tokio::test(flavor = "multi_thread")]
+async fn keyboard_follows_the_mouse_that_clicked() {
+    use ultralinking_core::keymap;
+    let a = node("A", tmpdir("kfa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir("kfb"), vec![disp("1", 1512, 982, 0, 0, 1.0)], "macos").await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let (ha, hb) = (a.v.hub().expect("A 的钩子"), b.v.hub().expect("B 的钩子"));
+    until("两边的边生效", || !ha.zones().is_empty() && !hb.zones().is_empty()).await;
+
+    // B 上按住 Shift 时 A 被点：Shift 的松开还给 B，不会卡住
+    hb.on_key(0xE1, true);
+    // A 的人用 A 的鼠标点了一下（本机点击照常给本机）
+    assert!(!ha.on_button(0, true), "本机点击不能被吞");
+    ha.on_button(0, false);
+    until("B 的键盘跟到 A", || b.h.status().keyboard.as_deref() == Some(aid.as_str())).await;
+    until("A 知道键盘来自 B", || a.h.status().controlled_by.as_deref() == Some(bid.as_str())).await;
+    assert!(!hb.on_key(0xE1, false), "跟过去之前按着的键，松开还给 B");
+    assert!(b.h.status().focus.is_none(), "B 的鼠标还在 B");
+    a.v.clear_log();
+    // B 的键盘打 Cmd+V：到 Windows 变成 Ctrl+V
+    assert!(hb.on_key(0xE3, true), "跟过去后 B 的键要被吞掉、送到 A");
+    hb.on_key(0x19, true);
+    hb.on_key(0x19, false);
+    hb.on_key(0xE3, false);
+    until("A 收到 Ctrl+V", || {
+        let l = a.v.log();
+        l.contains(&Injected::Key { hid: 0xE0, down: true }) && l.contains(&Injected::Key { hid: 0x19, down: true }) && l.contains(&Injected::Key { hid: 0xE0, down: false })
+    })
+    .await;
+    assert!(!a.v.log().iter().any(|e| matches!(e, Injected::Move { .. })), "只交键盘，A 的光标不能被挪");
+    // B 的鼠标在 B 上能用：不会被吞
+    assert!(!hb.on_motion(100, 100, 3.0, 0.0));
+
+    // B 的人用 B 的鼠标点一下：键盘回 B，A 也不再被 B 控制
+    assert!(!hb.on_button(0, true));
+    hb.on_button(0, false);
+    until("键盘回到 B", || b.h.status().keyboard.is_none()).await;
+    until("A 不再被控制", || a.h.status().controlled_by.is_none()).await;
+    assert!(!hb.on_key(0x04, true), "回来后 B 的键给 B 自己");
+    hb.on_key(0x04, false);
+
+    // 反过来：键盘在 A、鼠标在 B
+    until("A 的键盘跟到 B", || a.h.status().keyboard.as_deref() == Some(bid.as_str())).await;
+    b.v.clear_log();
+    assert!(ha.on_key(0x05, true));
+    ha.on_key(0x05, false);
+    until("B 收到 A 的键", || b.v.log().contains(&Injected::Key { hid: 0x05, down: true })).await;
+
+    // 急停：A 上 Ctrl+Alt+Esc，键盘回 A
+    ha.on_key(keymap::L_CTRL, true);
+    ha.on_key(keymap::L_ALT, true);
+    assert!(ha.on_key(keymap::ESC, true));
+    until("急停后键盘回 A", || a.h.status().keyboard.is_none()).await;
+    ha.on_key(keymap::ESC, false);
+    ha.on_key(keymap::L_ALT, false);
+    ha.on_key(keymap::L_CTRL, false);
+    assert!(!ha.on_key(0x04, true));
+}

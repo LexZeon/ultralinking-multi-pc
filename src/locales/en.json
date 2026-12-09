@@ -137,6 +137,8 @@
   "borderHint": "Turn off shared control to stop",
   "borderAway": "Keyboard and mouse are on {name}",
   "borderAwayHint": "Press {keys} to bring them back",
+  "borderKeyboard": "Keyboard is on {name}",
+  "borderKeyboardHint": "Click with this computer's mouse or press {keys} to bring it back",
   "permBlocked": "Blocked",
   "permInput": "Keyboard and Mouse",
   "permInputWinWhy": "No extra permission needed on Windows.",

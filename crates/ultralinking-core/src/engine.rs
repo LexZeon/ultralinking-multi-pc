@@ -15,7 +15,7 @@ use crate::perms::{self, PermState};
 mod agent_impl;
 pub use agent_impl::{AgentCmd, AgentOp};
 
-use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_PERMS, VERSION_UDP, VERSION_WATCH};
+use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_PERMS, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -95,6 +95,8 @@ pub enum Notice {
     PairDone { ok: bool, peer: String, reason: Option<String> },
     /// 本机键鼠现在在哪台电脑上（None = 本机）
     Focus { dev: Option<String>, name: Option<String> },
+    /// 本机键盘跟去了哪台电脑（None = 回到本机）。鼠标还在本机
+    Keyboard { dev: Option<String>, name: Option<String> },
     /// 本机正被哪台电脑操控（None = 没有）
     ControlledBy { dev: Option<String>, name: Option<String> },
     /// 排列被别的电脑改了
@@ -190,6 +192,9 @@ pub struct Status {
     pub input: bool,
     pub focus: Option<String>,
     pub controlled_by: Option<String>,
+    /// 本机键盘跟去了哪台电脑（鼠标没动，那台刚被它自己的鼠标点过）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<String>,
     pub port: u16,
     pub pairing: Option<String>,
     /// 钩子诊断：收到的键数、Esc 次数、最近一次 Esc 的修饰键（1 Ctrl 2 Alt 4 Shift 8 Win）、急停是否在拦
@@ -635,6 +640,10 @@ struct Engine {
     injector: Injector,
     focus: Focus,
     controlled_by: Option<String>,
+    /// 本机键盘跟去了哪台（那台的人刚用它自己的鼠标点过；本机鼠标留在本机）
+    kb_to: Option<String>,
+    /// 上次告诉别的电脑「这台刚点过」的时间：连点时不重复发
+    click_said: Option<Instant>,
 
     pairing: Option<PairState>,
     clip: Option<std::sync::mpsc::Sender<ClipReq>>,
@@ -869,6 +878,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         injector,
         focus: Focus::Local,
         controlled_by: None,
+        kb_to: None,
+        click_said: None,
         pairing: None,
         clip,
         clip_known: HashMap::new(),
@@ -1359,6 +1370,7 @@ impl Engine {
                 Focus::Remote { peer, .. } => Some(peer.clone()),
             },
             controlled_by: self.controlled_by.clone(),
+            keyboard: self.kb_to.clone(),
             port: self.port,
             pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
             hook: None,
@@ -1648,6 +1660,11 @@ impl Engine {
     }
 
     fn lost_peer(&mut self, peer: &str) {
+        if self.kb_to.as_deref() == Some(peer) {
+            self.kb_to = None;
+            self.hub.set_kb_follow(false);
+            self.notify(Notice::Keyboard { dev: None, name: None });
+        }
         if matches!(&self.focus, Focus::Remote { peer: p, .. } if p == peer) {
             let exit = match &self.focus {
                 Focus::Remote { exit, .. } => *exit,
@@ -1694,7 +1711,64 @@ impl Engine {
         self.notify(Notice::ControlledBy { dev: Some(peer.to_string()), name: Some(name) });
     }
 
+    /// 键盘跟着「最后被自己的鼠标点过的那台」走：本机鼠标点了一下 → 键盘回本机，并告诉挨着的电脑
+    fn on_local_click(&mut self) {
+        if !self.collab || !matches!(self.focus, Focus::Local) {
+            return;
+        }
+        self.kb_back();
+        if self.click_said.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        self.click_said = Some(Instant::now());
+        for peer in self.kb_neighbours() {
+            self.send(&peer, Msg::PointerHere);
+        }
+    }
+
+    /// 排列里和本机挨着（有边通过去）、连着、认 PointerHere 的电脑
+    fn kb_neighbours(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .hub
+            .zones()
+            .into_iter()
+            .map(|z| z.target_dev)
+            .filter(|d| self.sessions.contains_key(d) && self.peer_version(d).is_some_and(|v| v >= VERSION_KB_FOLLOW))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// 挨着的那台的人刚用它自己的鼠标点了一下：本机键盘跟过去（本机鼠标不动）
+    fn on_pointer_here(&mut self, peer: &str) {
+        if !self.collab || !self.input_ok || !matches!(self.focus, Focus::Local) || self.kb_to.as_deref() == Some(peer) {
+            return;
+        }
+        // 正被那台操控（它的鼠标在本机上）：不会是它自己点的，忽略
+        if self.controlled_by.as_deref() == Some(peer) || !self.kb_neighbours().iter().any(|d| d == peer) {
+            return;
+        }
+        self.kb_back();
+        if !self.send(peer, Msg::EnterHere) {
+            return;
+        }
+        self.kb_to = Some(peer.to_string());
+        self.hub.set_kb_follow(true);
+        let name = self.name_of(peer);
+        self.notify(Notice::Keyboard { dev: Some(peer.to_string()), name: Some(name) });
+    }
+
+    /// 只交出去的键盘收回本机
+    fn kb_back(&mut self) {
+        let Some(p) = self.kb_to.take() else { return };
+        self.hub.set_kb_follow(false);
+        self.send(&p, Msg::Release);
+        self.notify(Notice::Keyboard { dev: None, name: None });
+    }
+
     fn release_local(&mut self, warp: Option<(i32, i32)>) {
+        self.kb_back();
         if let Focus::Remote { peer, .. } = std::mem::replace(&mut self.focus, Focus::Local) {
             self.send(&peer, Msg::Release);
             self.notify(Notice::Focus { dev: None, name: None });
@@ -2464,6 +2538,7 @@ impl Engine {
                     self.injector.key(if swap { keymap::swap_cmd_ctrl(hid) } else { hid }, down);
                 }
             }
+            Msg::PointerHere => self.on_pointer_here(&peer),
             Msg::Release => {
                 if self.controlled_by.as_deref() == Some(&peer) {
                     self.injector.release_all();
@@ -2740,6 +2815,8 @@ impl Engine {
     }
 
     fn enter_remote(&mut self, peer: String, display: String, x: i32, y: i32, exit: (i32, i32)) {
+        // 整套键鼠过去了：只交键盘的那种先收回来（同一台也要先 Release，再 Enter 重新接管并挪光标）
+        self.kb_back();
         if !self.send(&peer, Msg::Enter { display, x, y }) {
             // 交接到第三台失败：之前若在别的电脑上，界面和屏顶提示也要跟着回来
             let was_remote = matches!(self.focus, Focus::Remote { .. });
@@ -2770,6 +2847,13 @@ impl Engine {
                 match self.world().cross(&self.me.id, &display, side, x, y, &|d| sessions.contains_key(d)) {
                     Some(l) => self.enter_remote(l.dev, l.display, l.x, l.y, (x, y)),
                     None => self.hub.release(None),
+                }
+            }
+            Captured::LocalClick => self.on_local_click(),
+            Captured::Key { hid, down } if matches!(self.focus, Focus::Local) && self.kb_to.is_some() => {
+                let p = self.kb_to.clone().unwrap();
+                if !self.send(&p, Msg::Key { hid, down }) {
+                    self.kb_back();
                 }
             }
             Captured::Escape => {

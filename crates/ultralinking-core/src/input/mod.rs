@@ -36,6 +36,8 @@ pub enum Captured {
     Key { hid: u16, down: bool },
     /// 急停：Ctrl+Alt+Esc（Mac 上 Ctrl+Option+Esc），立刻回到本机
     Escape,
+    /// 本机物理鼠标在本机点了一下（键鼠没交出去时）：键盘该回到/跟到这台
+    LocalClick,
 }
 
 pub trait Platform: Send + Sync + 'static {
@@ -177,6 +179,8 @@ pub struct Hub {
     fs_cache: Mutex<Option<(std::time::Instant, String, bool)>>,
     /// 屏幕刚变过（插拔、显示器唤醒、改分辨率）：系统会把光标挪到别处，可能正好压在屏边上，这一小会儿不从屏边交出键鼠
     displays_at: Mutex<Option<std::time::Instant>>,
+    /// 只把键盘交给别的电脑（鼠标留在本机）：别的电脑上的鼠标刚点过，键盘跟着它走
+    kb_follow: AtomicBool,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
@@ -193,6 +197,7 @@ impl Hub {
             esc_watch: AtomicBool::new(false),
             fs_cache: Mutex::new(None),
             displays_at: Mutex::new(None),
+            kb_follow: AtomicBool::new(false),
             tx,
             platform,
         })
@@ -221,6 +226,21 @@ impl Hub {
             ESC_MODS.store(0x13, Ordering::Relaxed); // 0x10 = 由系统热键触发
             let _ = self.tx.send(Captured::Escape);
         }
+    }
+
+    /// 键盘跟到别的电脑（on）/ 回到本机。开的那一刻按着的键，松开时还给本机
+    pub fn set_kb_follow(&self, on: bool) {
+        let mut h = self.held.lock().unwrap();
+        if on && !self.kb_follow.load(Ordering::Acquire) && !self.grabbed() {
+            h.pass_up = h.down.iter().copied().filter(|&c| c < BUTTON_BASE).collect();
+        } else if !on && !self.grabbed() {
+            h.pass_up.clear();
+        }
+        self.kb_follow.store(on, Ordering::Release);
+    }
+
+    pub fn kb_follow(&self) -> bool {
+        self.kb_follow.load(Ordering::Acquire)
     }
 
     pub fn grabbed(&self) -> bool {
@@ -426,6 +446,30 @@ impl Hub {
                 | (has(keymap::L_GUI, keymap::R_GUI) as u8) << 3;
             ESC_MODS.store(m, Ordering::Relaxed);
         }
+        if !self.grabbed() && code >= BUTTON_BASE {
+            // 本机物理鼠标在本机点了一下：键盘回到这台；别的电脑的键盘也跟过来（引擎决定发不发）
+            if down {
+                drop(h);
+                let _ = self.tx.send(Captured::LocalClick);
+            }
+            return false;
+        }
+        if !self.grabbed() && self.kb_follow.load(Ordering::Acquire) {
+            if !down && h.pass_up.remove(&code) {
+                return false;
+            }
+            if down && code == keymap::ESC {
+                let ctrl = h.down.contains(&keymap::L_CTRL) || h.down.contains(&keymap::R_CTRL);
+                let alt = h.down.contains(&keymap::L_ALT) || h.down.contains(&keymap::R_ALT);
+                if ctrl && alt {
+                    drop(h);
+                    let _ = self.tx.send(Captured::Escape);
+                    return true;
+                }
+            }
+            drop(h);
+            return self.forward(ev);
+        }
         if !self.grabbed() {
             if down && code == keymap::ESC && self.esc_watch.load(Ordering::Acquire) {
                 let ctrl = h.down.contains(&keymap::L_CTRL) || h.down.contains(&keymap::R_CTRL);
@@ -468,6 +512,7 @@ impl Hub {
             return true;
         }
         self.held.lock().unwrap().pass_up.clear();
+        self.kb_follow.store(false, Ordering::Release);
         if self.grabbed.swap(false, Ordering::AcqRel) {
             self.platform.ungrab(None);
         }

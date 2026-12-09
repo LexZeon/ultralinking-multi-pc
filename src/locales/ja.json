@@ -137,6 +137,8 @@
   "borderHint": "連携モードをオフにすると止まります",
   "borderAway": "キーボードとマウスは「{name}」にあります",
   "borderAwayHint": "{keys} で戻ります",
+  "borderKeyboard": "キーボードは {name} で使用中",
+  "borderKeyboardHint": "このコンピュータのマウスでクリックするか {keys} で戻ります",
   "permBlocked": "ブロック中",
   "permInput": "キーボードとマウス",
   "permInputWinWhy": "Windows では追加の許可は不要です。",
