@@ -87,7 +87,7 @@ local_sign() {  # $1 = .app
     sha="$(security find-certificate -a -c "$SIGN_NAME" -Z "$SIGN_KC" 2>/dev/null | awk '/SHA-1 hash:/{print $3; exit}')"
   fi
   if [ -n "$sha" ] && codesign --force --deep --keychain "$SIGN_KC" --sign "$sha" --identifier dev.ultralinking.multipc "$1" 2>"$SIGN_DIR/codesign.log" \
-     && codesign -d -r- "$1" 2>&1 | grep -q 'certificate leaf'; then
+     && [[ "$(codesign -d -r- "$1" 2>&1)" == *"certificate leaf"* ]]; then
     say "已用本机固定签名签好（以后更新，辅助功能和屏幕录制授权都不会失效）"
     return 0
   fi
@@ -98,7 +98,7 @@ local_sign() {  # $1 = .app
 # 以前装的是临时签名（授权绑在那个版本上），换成固定签名后旧授权条目对不上：装之前清掉，
 # 新版第一次打开时干干净净地弹一次授权框，以后更新就不用再管了。只动本应用自己的条目
 old_is_local_signed() {  # $1 = 已装的 .app
-  [ -d "$1" ] && codesign -d -r- "$1" 2>&1 | grep -q 'certificate leaf'
+  [ -d "$1" ] && [[ "$(codesign -d -r- "$1" 2>&1 || true)" == *"certificate leaf"* ]]
 }
 
 install_app() {  # $1 = 一个 .app 的路径
