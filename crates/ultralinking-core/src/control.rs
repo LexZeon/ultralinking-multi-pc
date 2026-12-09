@@ -4,7 +4,8 @@
 //! 协议：一行 JSON 请求 `{"token","cmd","args"}`，一行 JSON 回复 `{"ok",...}`。
 //! 配对仍要对方电脑本机同意：对方屏幕上显示配对码，或对方本机用 `pair preset` 事先放好码。
 
-use crate::engine::Handle;
+use crate::agent::Level;
+use crate::engine::{AgentCmd, AgentOp, Handle};
 use crate::geometry::Side;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -62,7 +63,12 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                 let reply = match serde_json::from_str::<Value>(&line) {
                     Ok(req) if req.get("token").and_then(Value::as_str) == Some(token.as_str()) => {
                         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
-                        handle(&h, &dir, cmd, req.get("args").cloned().unwrap_or(Value::Null))
+                        let args = req.get("args").cloned().unwrap_or(Value::Null);
+                        if cmd.starts_with("agent") {
+                            agent_cmd(&h, cmd, &args).await
+                        } else {
+                            handle(&h, &dir, cmd, args)
+                        }
                     }
                     Ok(_) => json!({ "ok": false, "error": "badToken" }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
@@ -117,6 +123,10 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
         },
         // 设置：ring（被看/被操控时亮蓝框，默认关）只存本机；lang（界面语言）所有电脑共用
         "setPref" => match (s("key").as_str(), a.get("value")) {
+            ("gameEdge", Some(Value::Bool(on))) => {
+                h.set_game_edge(*on);
+                ok
+            }
             ("ring", Some(v @ Value::Bool(_))) => {
                 h.local_pref("ring", v.clone());
                 ok
@@ -220,7 +230,8 @@ fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
     let token = info.get("token").and_then(Value::as_str).ok_or("notRunning")?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| "notRunning".to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    // 截屏要等对方出图，最多 8 秒；其余命令很快
+    s.set_read_timeout(Some(Duration::from_secs(if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
     let req = json!({ "token": token, "cmd": cmd, "args": args });
     s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -236,4 +247,248 @@ pub fn preset_pair_code(dir: &Path, code: &str, minutes: u64) -> Result<(), Stri
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let until = crate::store::now_ms() + minutes.clamp(1, 60) * 60_000;
     write_private(&dir.join("pair-preset.json"), &json!({ "code": code, "untilMs": until }).to_string())
+}
+
+// —— AI 助手：经由本机看、操作任意一台连上的电脑（见 crate::agent） ——
+
+async fn ask(h: &Handle, c: AgentCmd) -> Value {
+    match tokio::time::timeout(Duration::from_secs(12), h.agent(c)).await {
+        Ok(Ok(v)) => v,
+        _ => json!({ "ok": false, "error": "timeout" }),
+    }
+}
+
+fn num(a: &Value, k: &str) -> Option<f64> {
+    a.get(k).and_then(Value::as_f64)
+}
+
+fn point(a: &Value, kx: &str, ky: &str) -> Option<(f64, f64)> {
+    Some((num(a, kx)?, num(a, ky)?))
+}
+
+fn button(a: &Value) -> u8 {
+    match a.get("button").and_then(Value::as_str).unwrap_or("left") {
+        "right" => 1,
+        "middle" => 2,
+        "back" => 3,
+        "forward" => 4,
+        _ => 0,
+    }
+}
+
+async fn pause(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// 动作 → 一串底层操作（中间留一点时间，程序才认得出是点击、双击、拖动）
+async fn agent_cmd(h: &Handle, cmd: &str, a: &Value) -> Value {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+    let id = s("id").unwrap_or_default();
+    match cmd {
+        "agentAccess" => ask(h, AgentCmd::Access).await,
+        // 授权只能由人在面板里点：这个接口本机任何程序都能连，助手也能，所以这里只能「请求」，不能「给」
+        "agentRequest" => {
+            let level = s("level").as_deref().and_then(Level::parse).unwrap_or(Level::Control);
+            let dev = Some(id).filter(|d| !d.is_empty() && d != "all");
+            ask(h, AgentCmd::RequestAccess { dev, level, why: s("why").unwrap_or_default() }).await
+        }
+        "agentLog" => ask(h, AgentCmd::Log { n: num(a, "n").unwrap_or(50.0) as usize }).await,
+        "agentEnd" => ask(h, AgentCmd::End).await,
+        "agentShot" => {
+            let zoom = a.get("zoom").and_then(|z| serde_json::from_value::<[f64; 4]>(z.clone()).ok());
+            match tokio::time::timeout(Duration::from_secs(12), h.agent(AgentCmd::Shot { dev: id, display: s("display"), zoom })).await {
+                Ok(Ok(v)) => v,
+                _ => json!({ "ok": false, "error": "timeout" }),
+            }
+        }
+        "agentClipboard" => match s("text") {
+            Some(text) => ask(h, AgentCmd::ClipSet { dev: id, text }).await,
+            None => ask(h, AgentCmd::ClipGet { dev: id }).await,
+        },
+        "agentAct" => agent_act(h, id, s("display"), a).await,
+        _ => json!({ "ok": false, "error": "unknownCommand" }),
+    }
+}
+
+async fn agent_act(h: &Handle, id: String, display: Option<String>, a: &Value) -> Value {
+    let action = a.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+    let at = point(a, "x", "y");
+    let needs_point = matches!(action.as_str(), "move" | "click" | "double_click" | "triple_click" | "right_click" | "middle_click" | "drag");
+    if needs_point && at.is_none() {
+        return json!({ "ok": false, "error": "x and y are required (pixels in that screen's screenshot)" });
+    }
+    let mut detail = json!({});
+    match action.as_str() {
+        "type" | "paste" => detail = json!({ "chars": a.get("text").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0) }),
+        "move_by" => detail = json!({ "dx": num(a, "dx"), "dy": num(a, "dy") }),
+        "key" => detail = json!({ "keys": a.get("keys") }),
+        _ => {
+            if let Some((x, y)) = at {
+                detail = json!({ "x": x, "y": y });
+            }
+        }
+    }
+    let begin = ask(h, AgentCmd::Begin { dev: id.clone(), display, what: action.clone(), detail, need: Level::Control, at }).await;
+    if begin["ok"] != true {
+        return begin;
+    }
+    let dev = begin["id"].as_str().unwrap_or_default().to_string();
+    let target_mac = begin["os"] == "macos";
+    let disp = begin["display"].as_str().unwrap_or_default().to_string();
+    // 开头那一下接管可能刚把光标放过去：给对方一点时间
+    let op = |o: AgentOp| AgentCmd::Op { dev: dev.clone(), op: o };
+    macro_rules! run {
+        ($o:expr) => {{
+            let r = ask(h, op($o)).await;
+            if r["ok"] != true {
+                return r;
+            }
+        }};
+    }
+    let pt = |x: f64, y: f64| AgentOp::Point { display: disp.clone(), x, y };
+    match action.as_str() {
+        "move" => {
+            let (x, y) = at.unwrap();
+            run!(pt(x, y));
+        }
+        "click" | "double_click" | "triple_click" | "right_click" | "middle_click" => {
+            let (x, y) = at.unwrap();
+            let b = match action.as_str() {
+                "right_click" => 1,
+                "middle_click" => 2,
+                _ => button(a),
+            };
+            let n = match action.as_str() {
+                "double_click" => 2,
+                "triple_click" => 3,
+                _ => num(a, "count").unwrap_or(1.0).clamp(1.0, 3.0) as u32,
+            };
+            run!(pt(x, y));
+            pause(40).await;
+            for i in 0..n {
+                if i > 0 {
+                    pause(60).await;
+                }
+                run!(AgentOp::Button { b, down: true });
+                pause(30).await;
+                run!(AgentOp::Button { b, down: false });
+            }
+        }
+        "mouse_down" | "mouse_up" => {
+            if let Some((x, y)) = at {
+                run!(pt(x, y));
+                pause(30).await;
+            }
+            run!(AgentOp::Button { b: button(a), down: action == "mouse_down" });
+        }
+        "drag" => {
+            let (x, y) = at.unwrap();
+            let Some((x2, y2)) = point(a, "to_x", "to_y") else {
+                return json!({ "ok": false, "error": "drag needs to_x and to_y" });
+            };
+            let b = button(a);
+            run!(pt(x, y));
+            pause(50).await;
+            run!(AgentOp::Button { b, down: true });
+            pause(80).await;
+            // 分几步走过去，程序才认得出是拖动
+            let steps = 12;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                run!(pt(x + (x2 - x) * t, y + (y2 - y) * t));
+                pause(16).await;
+            }
+            pause(80).await;
+            run!(AgentOp::Button { b, down: false });
+        }
+        "scroll" => {
+            if let Some((x, y)) = at {
+                run!(pt(x, y));
+                pause(30).await;
+            }
+            let amount = num(a, "amount").unwrap_or(3.0).clamp(1.0, 50.0) as i32;
+            let (dx, dy) = match a.get("direction").and_then(Value::as_str).unwrap_or("down") {
+                "up" => (0, amount),
+                "left" => (-amount, 0),
+                "right" => (amount, 0),
+                _ => (0, -amount),
+            };
+            // 一格一格滚，和真滚轮一样
+            for _ in 0..dx.abs().max(dy.abs()) {
+                run!(AgentOp::Wheel { dx: dx.signum() * 120, dy: dy.signum() * 120 });
+                pause(15).await;
+            }
+        }
+        "key" => {
+            let keys = a.get("keys").and_then(Value::as_str).unwrap_or("");
+            let combo = match crate::agent::parse_combo(keys, target_mac) {
+                Ok(c) => c,
+                Err(e) => return json!({ "ok": false, "error": "badKey", "hint": e }),
+            };
+            let repeat = num(a, "repeat").unwrap_or(1.0).clamp(1.0, 50.0) as u32;
+            for _ in 0..repeat {
+                for &k in &combo {
+                    run!(AgentOp::Key { hid: k, down: true });
+                    pause(12).await;
+                }
+                for &k in combo.iter().rev() {
+                    run!(AgentOp::Key { hid: k, down: false });
+                    pause(12).await;
+                }
+                pause(30).await;
+            }
+        }
+        "type" => {
+            // 真按键：一个字符一次按下、抬起，和接在那台电脑上的键盘一样
+            let text = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            if text.is_empty() {
+                return json!({ "ok": false, "error": "text is empty" });
+            }
+            if let Some(c) = text.chars().find(|c| *c != '\r' && crate::agent::char_hid(*c).is_none()) {
+                return json!({ "ok": false, "error": "notOnKeyboard", "hint": format!("{c:?} is not a key on the keyboard; type_text presses real keys only. Use paste_text for Chinese, emoji and other characters") });
+            }
+            // 中文/日文输入法开着时字母会变成拼音：先临时切到英文，打完切回
+            run!(AgentOp::Ascii(true));
+            // 对方要读回确认、必要时按 Shift 再确认，最多两三百毫秒
+            pause(350).await;
+            let chars: Vec<char> = text.chars().collect();
+            let mut res = json!({ "ok": true });
+            // 一个字一个字地按，中间停一下：和人打字一样，输入法和游戏都来得及处理
+            for c in chars {
+                res = ask(h, op(AgentOp::Text(c.to_string()))).await;
+                if res["ok"] != true {
+                    break;
+                }
+                pause(15).await;
+            }
+            // 等对方把键都送进程序再切回输入法，不然最后几个键会被当成拼音
+            pause(200).await;
+            let _ = ask(h, op(AgentOp::Ascii(false))).await;
+            if res["ok"] != true {
+                return res;
+            }
+        }
+        "paste" => {
+            let text = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            if text.is_empty() {
+                return json!({ "ok": false, "error": "text is empty" });
+            }
+            run!(AgentOp::Paste(text));
+            // 粘贴在对方那边异步完成：等它按完粘贴键再回，助手接着截屏才看得到字
+            pause(250).await;
+        }
+        "move_by" => {
+            // 相对移动，和真鼠标一样（游戏里转视角）；分几步走，每步不超过 40 点
+            let (dx, dy) = (num(a, "dx").unwrap_or(0.0), num(a, "dy").unwrap_or(0.0));
+            let steps = ((dx.abs().max(dy.abs()) / 40.0).ceil() as u32).clamp(1, 200);
+            for _ in 0..steps {
+                run!(AgentOp::Motion { dx: (dx / steps as f64) as f32, dy: (dy / steps as f64) as f32 });
+                pause(8).await;
+            }
+        }
+        _ => {
+            return json!({ "ok": false, "error": "unknownAction", "hint": "move, move_by, click, double_click, triple_click, right_click, middle_click, mouse_down, mouse_up, drag, scroll, key, type, paste" });
+        }
+    }
+    json!({ "ok": true, "id": dev, "display": disp, "space": begin["space"] })
 }

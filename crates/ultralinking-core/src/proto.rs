@@ -5,12 +5,16 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 6;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
 /// 从这一版起协同开关在所有电脑间同步
 pub const VERSION_COLLAB: u16 = 4;
+/// 从这一版起 AI 助手可以经由别的电脑操作这台：读剪贴板、粘贴文字、「AI 正在操作」提示和对方的急停
+pub const VERSION_AGENT: u16 = 5;
+/// 从这一版起认 AsciiInput（AI 逐键打字时把输入法临时切到英文）
+pub const VERSION_ASCII: u16 = 6;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -82,6 +86,23 @@ pub enum Msg {
     /// 本机认识的其他电脑，和「忘掉」的记录（id，时间毫秒）。
     /// 你的几台电脑只要有一台和新电脑配对过，其他几台就互相认识，不用两两配对
     Peers { peers: Vec<PeerIntro>, forgotten: Vec<(String, u64)> },
+
+    // —— AI 助手经由另一台电脑操作这台（版本 ≥ 5）——
+    /// 控制方 → 被控方：AI 助手开始 / 停止经由控制方操作这台。被控方据此亮框、写明是 AI，并认急停
+    Agent { on: bool },
+    /// 被控方 → 控制方：这台前的人按了急停，收回 AI 的操作授权
+    AgentStop,
+    /// 控制方 → 被控方：接管键鼠但不挪光标（只按键、打字时用）
+    EnterHere,
+    /// 控制方 → 被控方：把文字粘贴到当前焦点（被控方临时换剪贴板、按粘贴键、再换回原来的）
+    Paste { text: String },
+    /// 控制方 → 被控方：读剪贴板（回 ClipboardText，不会改控制方自己的剪贴板）
+    ClipboardGet,
+    ClipboardText { text: String },
+
+    // —— 版本 ≥ 6 ——
+    /// 控制方 → 被控方：AI 要逐键打一段文字，先把输入法切到英文（on），打完切回原来的（off）
+    AsciiInput { on: bool },
 }
 
 /// 介绍一台电脑：公钥决定 id（id = 公钥哈希），换不了钥匙就冒充不了

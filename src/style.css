@@ -75,6 +75,10 @@ body.native .sidebar.glass { background: transparent; backdrop-filter: none; -we
 .devices .count { flex: 0 1000 auto; min-width: 0; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--label-3); flex: none; }
 .dot.on { background: var(--green); }
+/* 走蓝牙的小记号：在侧栏里代替绿色的在线圆点，颜色也一样 */
+.bt { display: inline-flex; flex: none; color: var(--green); margin: 0 -3px; }
+.bt svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.found .bt { color: var(--accent); margin: 0 8px 0 -2px; }
 .edges li { font-size: 12px; color: var(--label-2); padding: 4px 8px; }
 .edges li b { color: var(--label); font-weight: 500; }
 .note { font-size: 11px; color: var(--label-3); margin: 18px 8px 0; line-height: 1.55; }
@@ -538,3 +542,25 @@ body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px
 .ai-path { display: block; margin-top: 8px; padding: 7px 10px; border-radius: 8px; background: var(--fill); font: 11px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--label-2); word-break: break-all; user-select: all; }
 .ai-more { margin-top: 8px; }
 .ai-more[hidden] { display: none; }
+
+/* 助手能做什么：每台一行，右边三段开关 */
+.agent-list li { gap: 10px; }
+.agent-list .perm-text { min-width: 0; }
+.agent-list .perm-text b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-seg { flex: none; margin-left: auto; }
+.agent-seg button { padding: 0 10px; }
+.agent-seg button[data-level=control][aria-checked=true] { color: var(--accent); }
+.agent-list li.agent-all { background: transparent; box-shadow: inset 0 0 0 1px var(--fill); }
+.agent-list li.agent-active b::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 7px; border-radius: 50%; background: var(--accent); vertical-align: middle; animation: agent-blink 1.2s ease-in-out infinite; }
+@keyframes agent-blink { 50% { opacity: .3; } }
+.agent-foot { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--label-2); }
+.agent-until { display: flex; align-items: center; gap: 6px; }
+.agent-until select { font: inherit; color: var(--label); background: var(--fill); border: 0; border-radius: 7px; padding: 3px 6px; }
+.agent-left { color: var(--label-3); }
+.agent-log-box { margin-top: 8px; font-size: 12px; color: var(--label-2); }
+.agent-log-box summary { cursor: pointer; color: var(--label-2); }
+.agent-log { list-style: none; margin: 6px 0 0; padding: 0; font: 11.5px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--label-3); }
+@media (prefers-reduced-motion: reduce) { .agent-list li.agent-active b::after { animation: none; } }
+.agent-ask { margin: 10px 0 0; padding: 9px 12px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--label); font-size: 12.5px; line-height: 1.45; }
+.agent-ask[hidden] { display: none; }
+.agent-list li.asked { box-shadow: inset 0 0 0 1.5px var(--accent); }

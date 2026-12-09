@@ -54,11 +54,11 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 
 | Command | What it does |
 |---|---|
-| `ultralinking devices` | List this computer and the paired ones |
+| `ultralinking devices` | List this computer and the paired ones; `link` says whether each is reached over `lan` or `bluetooth`, `backup` whether the other path is standing by |
 | `ultralinking layout` | Print the saved arrangement, or `null` |
 | `ultralinking layout path` | Print where the arrangement file lives |
 | `ultralinking layout set <file>` (or `-` for stdin) | Replace the arrangement; the panel picks it up next time it opens |
-| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are |
+| `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are, Bluetooth state (`on` / `centralOnly` / `off` / `unsupported` / `denied`) |
 | `ultralinking found` | Computers nearby that are not paired yet |
 | `ultralinking stats` | Live pictures this computer is sending: frames per second, capture and encode time, how long the viewer takes to confirm each frame |
 | `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |
@@ -69,6 +69,17 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking collab on\|off` | Turn shared control on or off |
 | `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
 | `ultralinking forget <id>` | Unpair a computer |
+| `ultralinking agent access` | What the person allows assistants to do on each computer: `off`, `view`, `control` |
+| `ultralinking agent shot <id\|name> [screen] [--out file.jpg]` | Screenshot of any connected computer (needs `view`) |
+| `ultralinking agent request [id\|name] [view\|control]` | Open the panel on the person's screen at "What assistants may do", with that computer highlighted; only the person can allow it there |
+| `ultralinking agent click\|double\|right\|move <id\|name> <x> <y>`, `agent drag <id> <x> <y> <x2> <y2>`, `agent scroll <id> up\|down\|left\|right [n]`, `agent key <id> ctrl+c`, `agent type <id> <text>`, `agent nudge <id> <dx> <dy>`, `agent paste <id> <text>` | Act on it (needs `control`; shared control must be on). Keys and mouse arrive as real input, like a keyboard and mouse plugged into that computer: `type` presses one key per character (US keyboard characters; a Chinese/Japanese input method is switched to English while typing), `nudge` moves the mouse relatively (games turn), `paste` goes through the clipboard for Chinese, emoji and the like |
+| `ultralinking agent do <id\|name> '<json>'` | The same as JSON (PowerShell 5 strips the inner quotes; prefer the forms above there): `{"action":"click","x":700,"y":400}`; actions `move`, `click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `mouse_down`, `mouse_up`, `drag` (`to_x`,`to_y`), `scroll` (`direction`,`amount`), `key` (`keys`: `"ctrl+c"`, `"primary+s"`), `type` (`text`, any language) |
+| `ultralinking agent clip <id\|name> [text]` | Read / write that computer's clipboard (needs `control`) |
+| `ultralinking agent end` / `agent log [n]` | Hand the keyboard and mouse back now / recent screenshots and actions |
+
+### Operating every connected computer through this one
+
+An assistant connected to one computer can see and operate all of them (screenshots, mouse, keyboard, clipboard), whatever the arrangement, but only as far as the person allowed in the panel (sidebar › Connect an AI assistant › What assistants may do: off / see / operate, all computers or one by one). If a call returns `notAllowed`, call `request_access` (CLI `agent request`): it opens the panel for the person with the computer highlighted; tell them what you want to do and wait. There is no way for an assistant to grant itself access. If it returns `collabOff`, ask whether to turn shared control on. Work in a loop: screenshot, act, screenshot. Coordinates are pixels of the latest full screenshot of that screen (longest side ≤ 1400). The operated computer shows a frame saying an AI is operating it, and Ctrl+Alt+Esc (Ctrl+Option+Esc on a Mac) on either computer stops you and turns `control` back into `view`.
 
 Commands from `status` on talk to the running app over 127.0.0.1 with a token only the local user can read; if the app is not running they print `{"ok":false,"error":"notRunning"}`. Never pair a computer the person did not ask for, and never guess a code.
 
@@ -76,7 +87,7 @@ Binary location: macOS `/Applications/UltraLinking Multi PC.app/Contents/MacOS/u
 
 ### MCP server
 
-`ultralinking mcp` is a Model Context Protocol server over stdio with the same actions as tools (`list_computers`, `status`, `find_nearby`, `get_layout`, `set_layout`, `start_pairing`, `finish_pairing`, `cancel_pairing`, `set_collaboration`, `take_control`, `release_control`, `permissions`, `request_permission`, `stream_stats`). Add it to an MCP client with the binary path above, for example:
+`ultralinking mcp` is a Model Context Protocol server over stdio with the same actions as tools (`list_computers`, `status`, `find_nearby`, `get_layout`, `set_layout`, `start_pairing`, `finish_pairing`, `cancel_pairing`, `set_collaboration`, `take_control`, `release_control`, `permissions`, `request_permission`, `stream_stats`, and for operating any connected computer `agent_access`, `request_access`, `screenshot`, `click`, `move_pointer`, `drag`, `scroll`, `press_keys`, `type_text`, `paste_text`, `move_mouse_by`, `read_clipboard`, `write_clipboard`, `done_operating`). Add it to an MCP client with the binary path above, for example:
 
 ```json
 { "mcpServers": { "ultralinking": { "command": "/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking", "args": ["mcp"] } } }

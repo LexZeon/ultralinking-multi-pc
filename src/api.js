@@ -10,11 +10,11 @@ const MOCK_DEVICES = [
     { id: "main", name: "DELL U2723QE", width: 2560, height: 1440, x: 0, y: 0, physicalMm: [597, 336] },
     { id: "side", name: "竖屏", width: 1080, height: 1920, x: -1080, y: -240, physicalMm: [336, 597] },
   ] },
-  { id: "macbook", name: "MacBook Pro", os: "macos", online: true, local: false, displays: [
+  { id: "macbook", name: "MacBook Pro", os: "macos", online: true, local: false, link: "bluetooth", displays: [
     { id: "builtin", name: "内建显示器", width: 1512, height: 982, x: 0, y: 0, physicalMm: [302, 196] },
     { id: "studio", name: "Studio Display", width: 2560, height: 1440, x: -524, y: -1440, physicalMm: [597, 336] },
   ] },
-  { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, displays: [
+  { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, link: "lan", backup: true, displays: [
     { id: "builtin", name: "内建显示器", width: 2240, height: 1260, x: 0, y: 0, physicalMm: [522, 294] },
   ] },
   { id: "travel", name: "出差笔记本", os: "windows", online: false, local: false, lastSeen: Date.now() - 3 * 3600e3, displays: [
@@ -121,7 +121,7 @@ export function onPrefsChanged(cb) {
 // —— 真实连接（核心库）——
 // 浏览器预览里用一台假的「附近的电脑」演示配对流程
 
-const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }];
+const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }, { id: "car", name: "车上的 Surface", os: "windows", bluetooth: true }];
 const engineListeners = [];
 const emitPreview = (n) => setTimeout(() => engineListeners.forEach((cb) => cb(n)), 500);
 
@@ -214,6 +214,33 @@ export async function aiConnect(ids, on) {
   for (const c of MOCK_AI.clients) if (ids.includes(c.id)) c.connected = on;
   return { ok: true, results: ids.map((id) => ({ id, ok: true, changed: true })) };
 }
+// AI 助手经由本机看、操作别的电脑：授权（off / view / control）和记录
+const MOCK_AGENT = {
+  ok: true,
+  all: "off",
+  untilMs: null,
+  devices: [
+    { id: "me", name: "This PC", local: true, online: true, level: "off" },
+    { id: "mac", name: "Mac Studio", local: false, online: true, level: "off" },
+  ],
+};
+export async function agentAccess() {
+  if (inTauri) return tauri.core.invoke("agent_access");
+  return structuredClone(MOCK_AGENT);
+}
+export async function agentAllow(id, level, hours = null) {
+  if (inTauri) return tauri.core.invoke("agent_allow", { id, level, hours });
+  if (id === "all") {
+    MOCK_AGENT.all = level;
+    for (const d of MOCK_AGENT.devices) d.level = level;
+  } else MOCK_AGENT.devices.find((d) => d.id === id).level = level;
+  if (hours !== null) MOCK_AGENT.untilMs = hours > 0 ? Date.now() + hours * 3600e3 : null;
+  return structuredClone(MOCK_AGENT);
+}
+export async function agentLog(n = 6) {
+  if (inTauri) return tauri.core.invoke("agent_log", { n });
+  return { ok: true, log: [{ t: Date.now() - 60e3, act: "click", name: "Mac Studio" }, { t: Date.now() - 64e3, act: "screenshot", name: "Mac Studio" }] };
+}
 // 开机自动运行：null = 不支持（浏览器预览、开发版）
 export async function getAutostart() {
   if (inTauri) return tauri.core.invoke("get_autostart");
@@ -273,6 +300,15 @@ export async function getBorderPref() {
 export async function setBorderPref(on) {
   if (inTauri) return tauri.core.invoke("set_border_pref", { on });
   store.set("ul.border", on ? "1" : "0");
+}
+// 玩游戏时也能从屏边切走（只存本机，默认关）
+export async function getGameEdge() {
+  if (inTauri) return tauri.core.invoke("get_game_edge");
+  return store.get("ul.gameEdge") === "1";
+}
+export async function setGameEdge(on) {
+  if (inTauri) return tauri.core.invoke("set_game_edge", { on });
+  store.set("ul.gameEdge", on ? "1" : "0");
 }
 export async function relaunch() {
   if (inTauri) return tauri.core.invoke("relaunch");

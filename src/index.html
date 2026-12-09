@@ -37,6 +37,10 @@
         <input type="checkbox" id="pref-border" role="switch" />
         <span class="track" aria-hidden="true"><span class="thumb"></span></span>
       </label>
+      <label class="switch pref" data-i18n-title="prefGameEdgeTip"><span data-i18n="prefGameEdge"></span>
+        <input type="checkbox" id="pref-game-edge" role="switch" />
+        <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+      </label>
       <label class="lang"><span data-i18n="language"></span>
         <select id="lang"></select>
       </label>
@@ -122,6 +126,24 @@
       <ul id="ai-list" class="perms"></ul>
       <p id="ai-none" class="sheet-sub" data-i18n="aiNone" hidden></p>
       <p id="ai-more" class="sheet-foot left ai-more" hidden></p>
+      <h4 id="agent-title" data-i18n="agentTitle"></h4>
+      <p class="sheet-sub" data-i18n="agentSub"></p>
+      <p id="agent-ask" class="agent-ask" role="status" hidden></p>
+      <ul id="agent-list" class="perms agent-list"></ul>
+      <div class="agent-foot">
+        <label class="agent-until"><span data-i18n="agentFor"></span>
+          <select id="agent-hours">
+            <option value="0" data-i18n="agentForever"></option>
+            <option value="1" data-i18n="agentHour"></option>
+            <option value="8" data-i18n="agentToday"></option>
+          </select>
+        </label>
+        <span id="agent-left" class="agent-left"></span>
+      </div>
+      <details id="agent-log-box" class="agent-log-box" hidden>
+        <summary data-i18n="agentLog"></summary>
+        <ul id="agent-log" class="agent-log"></ul>
+      </details>
       <h4 data-i18n="aiOther"></h4>
       <p class="sheet-sub" data-i18n="aiOtherSub"></p>
       <div class="ai-copy">

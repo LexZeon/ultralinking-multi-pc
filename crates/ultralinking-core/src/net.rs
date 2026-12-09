@@ -4,17 +4,61 @@
 //!
 //! 线上格式：帧 = 2 字节长度（大端）+ 密文。明文是连续的消息流，每条消息 = 4 字节长度（小端）+ postcard。
 //! 大消息（剪贴板）自动跨多帧。
+//!
+//! 底下的字节流可以是 TCP（局域网 / Wi-Fi），也可以是蓝牙（见 bluetooth.rs），加密和格式完全一样。
 
 use crate::proto::Msg;
 use snow::StatelessTransportState;
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-        TcpStream,
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
 };
+
+type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// 一条连接走的路
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// 局域网 / Wi-Fi（TCP）
+    Lan(std::net::SocketAddr),
+    /// 低功耗蓝牙
+    Bluetooth,
+}
+
+impl Via {
+    pub fn is_bluetooth(&self) -> bool {
+        matches!(self, Via::Bluetooth)
+    }
+}
+
+/// 还没加密的字节流
+pub enum Wire {
+    Tcp(TcpStream),
+    Bluetooth(tokio::io::DuplexStream),
+}
+
+impl Wire {
+    fn via(&self) -> Result<Via> {
+        match self {
+            Wire::Tcp(s) => Ok(Via::Lan(s.peer_addr().map_err(err)?)),
+            Wire::Bluetooth(_) => Ok(Via::Bluetooth),
+        }
+    }
+    fn split(self) -> (BoxRead, BoxWrite) {
+        match self {
+            Wire::Tcp(s) => {
+                let (r, w) = s.into_split();
+                (Box::new(r), Box::new(w))
+            }
+            Wire::Bluetooth(s) => {
+                let (r, w) = tokio::io::split(s);
+                (Box::new(r), Box::new(w))
+            }
+        }
+    }
+}
 
 pub const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"UltraLinking/1";
@@ -68,18 +112,21 @@ pub struct Link {
     pub handshake_hash: Vec<u8>,
     pub reader: LinkReader,
     pub writer: LinkWriter,
-    pub peer_addr: std::net::SocketAddr,
+    pub via: Via,
 }
 
-pub async fn handshake(stream: TcpStream, private: &[u8], initiator: bool) -> Result<Link> {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_inner(stream, private, initiator))
-        .await
-        .map_err(|_| "握手超时".to_string())?
+pub async fn handshake(stream: Wire, private: &[u8], initiator: bool) -> Result<Link> {
+    // 蓝牙慢一些（连接间隔几十毫秒、每包几百字节），多给点时间
+    let limit = if matches!(stream, Wire::Bluetooth(_)) { HANDSHAKE_TIMEOUT * 3 } else { HANDSHAKE_TIMEOUT };
+    tokio::time::timeout(limit, handshake_inner(stream, private, initiator)).await.map_err(|_| "握手超时".to_string())?
 }
 
-async fn handshake_inner(mut stream: TcpStream, private: &[u8], initiator: bool) -> Result<Link> {
-    let _ = stream.set_nodelay(true);
-    let peer_addr = stream.peer_addr().map_err(err)?;
+async fn handshake_inner(stream: Wire, private: &[u8], initiator: bool) -> Result<Link> {
+    if let Wire::Tcp(s) = &stream {
+        let _ = s.set_nodelay(true);
+    }
+    let via = stream.via()?;
+    let (mut rd, mut wr) = stream.split();
     let b = snow::Builder::new(PATTERN.parse().unwrap()).local_private_key(private).map_err(err)?.prologue(PROLOGUE).map_err(err)?;
     let mut hs = if initiator { b.build_initiator() } else { b.build_responder() }.map_err(err)?;
     let mut msg = vec![0u8; MAX_FRAME];
@@ -90,9 +137,10 @@ async fn handshake_inner(mut stream: TcpStream, private: &[u8], initiator: bool)
     while !hs.is_handshake_finished() {
         if my_turn {
             let n = hs.write_message(&[], &mut msg).map_err(err)?;
-            write_frame(&mut stream, &msg[..n]).await?;
+            write_frame(&mut wr, &msg[..n]).await?;
+            wr.flush().await.map_err(err)?;
         } else {
-            read_frame(&mut stream, &mut frame).await?;
+            read_frame(&mut rd, &mut frame).await?;
             hs.read_message(&frame, &mut payload).map_err(err)?;
         }
         my_turn = !my_turn;
@@ -100,18 +148,18 @@ async fn handshake_inner(mut stream: TcpStream, private: &[u8], initiator: bool)
     let remote_static = hs.get_remote_static().ok_or("对方没有出示公钥")?.to_vec();
     let handshake_hash = hs.get_handshake_hash().to_vec();
     let state = Arc::new(hs.into_stateless_transport_mode().map_err(err)?);
-    let (r, w) = stream.into_split();
+    let (r, w) = (rd, wr);
     Ok(Link {
         remote_static,
         handshake_hash,
         reader: LinkReader { r, state: state.clone(), nonce: 0, plain: Vec::new(), frame: Vec::new(), out: vec![0; MAX_FRAME] },
         writer: LinkWriter { w, state, nonce: 0, buf: Vec::new(), enc: vec![0; MAX_FRAME] },
-        peer_addr,
+        via,
     })
 }
 
 pub struct LinkWriter {
-    w: OwnedWriteHalf,
+    w: BoxWrite,
     state: Arc<StatelessTransportState>,
     nonce: u64,
     buf: Vec<u8>,
@@ -143,7 +191,8 @@ impl LinkWriter {
         }
         let r = self.w.write_all(&self.buf).await.map_err(err);
         self.buf.clear();
-        r
+        r?;
+        self.w.flush().await.map_err(err)
     }
 
     pub async fn send(&mut self, m: &Msg) -> Result<()> {
@@ -157,7 +206,7 @@ impl LinkWriter {
 }
 
 pub struct LinkReader {
-    r: OwnedReadHalf,
+    r: BoxRead,
     state: Arc<StatelessTransportState>,
     nonce: u64,
     plain: Vec<u8>,
@@ -208,13 +257,13 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (s, _) = l.accept().await.unwrap();
-            let mut link = handshake(s, &b_priv, false).await.unwrap();
+            let mut link = handshake(Wire::Tcp(s), &b_priv, false).await.unwrap();
             let m = link.reader.recv().await.unwrap();
             link.writer.send(&m).await.unwrap();
             (link.remote_static, link.handshake_hash)
         });
         let s = TcpStream::connect(addr).await.unwrap();
-        let mut link = handshake(s, &a_priv, true).await.unwrap();
+        let mut link = handshake(Wire::Tcp(s), &a_priv, true).await.unwrap();
         assert_eq!(link.remote_static, b_pub);
         let text = "剪贴板".repeat(100_000); // 900 KB，跨很多帧
         link.writer.send(&Msg::Clipboard { text: text.clone() }).await.unwrap();

@@ -4,12 +4,17 @@
 //! 控制方 = 键鼠真正插着的那台。光标推出本机通往别的电脑的边 → 本机冻结隐藏光标、把键鼠转发过去；
 //! 被控方光标推出它的边 → 告诉控制方落到哪（回控制方自己，或者继续交给第三台）。
 
+use crate::bluetooth::{self, BtEvent, BtState};
 use crate::discovery::{self, Beacon, Seen};
 use crate::geometry::{DeviceInfo, Display, World};
 use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
-use crate::net::{self, Link};
+use crate::net::{self, Link, Via, Wire};
 use crate::perms::{self, PermState};
+#[path = "engine_agent.rs"]
+mod agent_impl;
+pub use agent_impl::{AgentCmd, AgentOp};
+
 use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_PERMS, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
@@ -31,6 +36,10 @@ const PAIR_TTL: Duration = Duration::from_secs(120);
 const PAIR_LOCKOUT: Duration = Duration::from_secs(600);
 const PAIR_MAX_FAILS: usize = 5;
 const DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 蓝牙上这么久没再看到就不拿它去连
+const BT_FRESH: Duration = Duration::from_secs(30);
+/// 走蓝牙时剪贴板文字最多这么大（蓝牙一秒几十 KB，太大会把键鼠堵住）
+const BT_CLIP_MAX: usize = 64 * 1024;
 
 pub struct Config {
     pub dir: PathBuf,
@@ -51,11 +60,13 @@ pub struct Config {
     pub extra_perms: Arc<dyn perms::Extra>,
     /// 控制接口的地址再写一份到用户目录 ~/.ultralinking/（正式程序打开；见 control::home_file）
     pub control_home: bool,
+    /// 蓝牙通道（和局域网同时用；没有蓝牙的电脑自动跳过）
+    pub bluetooth: bool,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra) }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true }
     }
 }
 
@@ -102,6 +113,16 @@ pub enum Notice {
     Perms { dev: String },
     /// 别的电脑请本机弹出某项授权：系统授权框/设置页已经打开，界面要说明是谁请求的、要做什么
     PermRequested { by: String, kind: String },
+    /// 本机的 AI 助手正在操作哪台电脑（None = 没有；local = 本机自己）
+    AgentDriving { dev: Option<String>, name: Option<String>, local: bool },
+    /// AI 助手正经由 by 那台电脑操作本机（None = 停了）
+    AgentHere { by: Option<String> },
+    /// 给助手的授权变了（面板、命令行、急停、到期）
+    AgentAccess,
+    /// 急停把助手的「操作」授权降成了「只看」
+    AgentStopped,
+    /// 助手请人给授权：打开面板的「助手能做什么」，标出那台（None = 所有电脑）
+    AgentAccessRequested { dev: Option<String>, name: Option<String>, level: String, why: String },
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -141,6 +162,10 @@ pub struct DeviceView {
     pub displays: Vec<Display>,
     pub rtt_ms: Option<f32>,
     pub addr: Option<String>,
+    /// 现在走哪条路：lan（局域网 / Wi-Fi）或 bluetooth；离线为 None
+    pub link: Option<&'static str>,
+    /// 另一条路也连着、随时顶上（局域网为主时蓝牙热备用）
+    pub backup: bool,
     /// 离线电脑上次在线的时间（毫秒时间戳），界面显示「上次在线 X 分钟前」；在线或不知道时为 None
     pub last_seen: Option<u64>,
     /// 这台电脑的系统权限（本机实时；别的电脑是它最后一次同步过来的，离线或旧版本为空）
@@ -152,6 +177,8 @@ pub struct FoundView {
     pub id: String,
     pub name: String,
     pub os: String,
+    /// 只在蓝牙上看到（不在同一个网络里）
+    pub bluetooth: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -170,6 +197,8 @@ pub struct Status {
     /// 最近一次光标顶到通往别的电脑的边：交出去了，还是为什么没交（诊断用）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<serde_json::Value>,
+    /// 本机蓝牙：starting / on / centralOnly / off / unsupported / denied
+    pub bluetooth: Option<BtState>,
 }
 
 #[derive(Default)]
@@ -186,6 +215,7 @@ struct Shared {
 enum Cmd {
     SetPref(String, serde_json::Value),
     LocalPref(String, serde_json::Value),
+    GameEdge(bool),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
     /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
@@ -208,6 +238,7 @@ enum Cmd {
     Unwatch(String, String),
     FrameAck(String, String),
     View(String, ViewInput),
+    Agent(AgentCmd, Option<agent_impl::Reply>),
     Shutdown,
 }
 
@@ -245,6 +276,7 @@ impl Handle {
         s.edge = Some(serde_json::json!({
             "last": crate::input::edge_reason(crate::input::EDGE_LAST.load(Relaxed)),
             "at": crate::input::EDGE_AT.load(Relaxed),
+            "gameEdge": crate::input::GAME_EDGE.load(Relaxed),
         }));
         s
     }
@@ -254,6 +286,13 @@ impl Handle {
     /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
         self.shared.lock().unwrap().prefs.clone()
+    }
+    /// 「玩游戏时也能从屏边切走」（只存本机，默认关）
+    pub fn game_edge(&self) -> bool {
+        crate::input::GAME_EDGE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_game_edge(&self, on: bool) {
+        self.cmd(Cmd::GameEdge(on))
     }
     /// 改一项只属于本机的设置（不同步）：转给界面去存、去生效
     pub fn local_pref(&self, key: &str, value: serde_json::Value) {
@@ -343,6 +382,12 @@ impl Handle {
     pub fn view_input(&self, dev: &str, input: ViewInput) {
         self.cmd(Cmd::View(dev.into(), input))
     }
+    /// AI 助手的请求（授权、截屏、键鼠、剪贴板）。回复是 JSON：{"ok":true,...} 或 {"ok":false,"error","hint"}
+    pub fn agent(&self, c: AgentCmd) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::Agent(c, Some(tx)));
+        rx
+    }
     /// 本机能不能截屏（Mac：屏幕录制权限）。prompt=true 时请求（用户在总览里打开「实时画面」时）
     pub fn screen_permission(&self, prompt: bool) -> bool {
         self.screen.permitted(prompt)
@@ -362,12 +407,16 @@ enum Ev {
     Cmd(Cmd),
     Seen(Seen),
     Input(Captured),
-    Accepted(TcpStream),
+    Accepted(Wire),
+    Bt(BtEvent),
     Up(Box<Up>),
-    Failed { conn: u64, peer: Option<String>, reason: String },
+    Failed { conn: u64, peer: Option<String>, reason: String, bt: bool },
     Msg { conn: u64, msg: Msg },
     Down { conn: u64 },
     Clip { peer: String, text: String },
+    Fetched { peer: String, text: String },
+    /// 剪贴板已经换好：按粘贴键
+    PasteKeys { mac: bool },
 }
 
 struct Up {
@@ -377,7 +426,7 @@ struct Up {
     hello: Msg,
     tx: UnboundedSender<Msg>,
     dialed: bool,
-    addr: SocketAddr,
+    via: Via,
     pair: bool,
 }
 
@@ -389,7 +438,7 @@ struct Conn {
     pair: bool,
     last_rx: Instant,
     rtt: Option<f32>,
-    addr: SocketAddr,
+    via: Via,
     hh: Vec<u8>,
     public: Vec<u8>,
     name: String,
@@ -409,6 +458,22 @@ struct Found {
     beacon: Beacon,
     addrs: Vec<SocketAddr>,
     seen: Instant,
+    /// 局域网上最后一次看到
+    lan_seen: Option<Instant>,
+    /// 本机蓝牙给它的编号，和蓝牙上第一次 / 最后一次看到的时间
+    bt: Option<(String, Instant, Instant)>,
+}
+
+impl Found {
+    fn bt_dev(&self) -> Option<&str> {
+        self.bt.as_ref().filter(|b| b.2.elapsed() < BT_FRESH).map(|b| b.0.as_str())
+    }
+}
+
+/// 怎么去连
+enum Dial {
+    Tcp(Vec<SocketAddr>),
+    Bt(String),
 }
 
 enum Focus {
@@ -430,11 +495,17 @@ struct PairState {
     started: Instant,
     /// 被动方先生成的 SPAKE2 状态
     spake: Option<spake2::Spake2<spake2::Ed25519Group>>,
+    /// 已经试过用蓝牙连
+    tried_bt: bool,
 }
 
 enum ClipReq {
     Read { peer: String },
     Set(String),
+    /// 读给 AI 助手（peer 为空 = 本机的助手要）
+    Fetch { peer: String },
+    /// 粘贴一段文字：临时换剪贴板、按粘贴键、再换回原来的
+    Paste { text: String, mac: bool },
 }
 
 struct Engine {
@@ -449,7 +520,13 @@ struct Engine {
     trusted: HashMap<String, PeerRecord>,
     conns: HashMap<u64, Conn>,
     sessions: HashMap<String, u64>,
+    /// 另一条路上的连接（热备用）：主连接断了立刻顶上，不用重连
+    standby: HashMap<String, u64>,
     dialing: HashSet<String>,
+    bt_dialing: HashSet<String>,
+    /// 下次什么时候试另一条路（主连接在走蓝牙时试局域网，在走局域网时补一条蓝牙备用）
+    alt_try: HashMap<String, (Instant, Duration)>,
+    bt: Option<bluetooth::Bluetooth>,
     /// 还没握手完成的连接任务
     tasks: HashMap<u64, tokio::task::AbortHandle>,
     next_try: HashMap<String, (Instant, Duration)>,
@@ -499,6 +576,8 @@ struct Engine {
     perm_asked: HashMap<String, Instant>,
     /// 别的电脑来配对、码却不对的时间：短时间内错太多次就暂停接受配对（防止有人在局域网里一遍遍猜码）
     pair_fails: Vec<Instant>,
+    /// AI 助手：授权、正在操作哪台、等着的截图
+    agent: agent_impl::AgentState,
 }
 
 fn text_hash(s: &str) -> u64 {
@@ -565,7 +644,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let accept_tx = ev_tx.clone();
     tokio::spawn(async move {
         while let Ok((s, _)) = listener.accept().await {
-            if accept_tx.send(Ev::Accepted(s)).is_err() {
+            if accept_tx.send(Ev::Accepted(Wire::Tcp(s))).is_err() {
                 break;
             }
         }
@@ -574,6 +653,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     // 键鼠采集：钩子线程 → 这里
     let (in_tx, mut in_rx) = unbounded_channel();
     let hub = Hub::new(cfg.platform.clone(), in_tx);
+    crate::input::GAME_EDGE.store(cfg.dir.join("game-edge-on").exists(), std::sync::atomic::Ordering::Relaxed);
     let fwd = ev_tx.clone();
     tokio::spawn(async move {
         while let Some(c) = in_rx.recv().await {
@@ -608,7 +688,11 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         trusted,
         conns: HashMap::new(),
         sessions: HashMap::new(),
+        standby: HashMap::new(),
         dialing: HashSet::new(),
+        bt_dialing: HashSet::new(),
+        alt_try: HashMap::new(),
+        bt: None,
         tasks: HashMap::new(),
         next_try: HashMap::new(),
         found: HashMap::new(),
@@ -641,6 +725,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         peer_perms: HashMap::new(),
         perm_asked: HashMap::new(),
         pair_fails: Vec::new(),
+        agent: agent_impl::AgentState::new(crate::agent::Access::load(&cfg.dir)),
         cfg,
     };
     if e.cfg.beacon_port != 0 || e.cfg.mdns {
@@ -651,6 +736,19 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         tokio::spawn(async move {
             while let Some(s) = seen_rx.recv().await {
                 if fwd.send(Ev::Seen(s)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if e.cfg.bluetooth {
+        let (bt_tx, mut bt_rx) = unbounded_channel();
+        let b = Beacon { id: e.me.id.clone(), name: e.me.name.clone(), os: e.me.os.clone(), port };
+        e.bt = Some(bluetooth::start(b, bt_tx));
+        let fwd = ev_tx.clone();
+        tokio::spawn(async move {
+            while let Some(x) = bt_rx.recv().await {
+                if fwd.send(Ev::Bt(x)).is_err() {
                     break;
                 }
             }
@@ -689,6 +787,36 @@ fn clipboard_thread(ev: UnboundedSender<Ev>) -> std::sync::mpsc::Sender<ClipReq>
                 ClipReq::Set(t) => {
                     if c.set_text(t).is_err() {
                         cb = None; // 下次重建（Windows 上剪贴板偶尔被别的程序占着）
+                    }
+                }
+                ClipReq::Fetch { peer } => {
+                    let mut text = c.get_text().unwrap_or_default();
+                    if text.len() > net::MAX_MSG / 2 {
+                        let mut cut = net::MAX_MSG / 2;
+                        while !text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        text.truncate(cut);
+                    }
+                    if ev.send(Ev::Fetched { peer, text }).is_err() {
+                        break;
+                    }
+                }
+                ClipReq::Paste { text, mac } => {
+                    let old = c.get_text().ok();
+                    if c.set_text(text.clone()).is_err() {
+                        cb = None;
+                        continue;
+                    }
+                    if ev.send(Ev::PasteKeys { mac }).is_err() {
+                        break;
+                    }
+                    // 等目标程序读完再换回原来的内容（有的程序粘贴时才异步去读）
+                    std::thread::sleep(Duration::from_millis(1500));
+                    if let Some(old) = old {
+                        if c.get_text().ok().as_deref() == Some(text.as_str()) {
+                            let _ = c.set_text(old);
+                        }
                     }
                 }
             }
@@ -836,6 +964,8 @@ impl Engine {
             displays: self.me.displays.clone(),
             rtt_ms: None,
             addr: None,
+            link: None,
+            backup: false,
             last_seen: None,
             perms: self.my_perms.clone(),
         }];
@@ -851,7 +981,12 @@ impl Engine {
                 local: false,
                 displays: p.displays.clone(),
                 rtt_ms: c.and_then(|c| c.rtt),
-                addr: c.map(|c| c.addr.ip().to_string()),
+                addr: c.and_then(|c| match c.via {
+                    Via::Lan(a) => Some(a.ip().to_string()),
+                    Via::Bluetooth => None,
+                }),
+                link: c.map(|c| if c.via.is_bluetooth() { "bluetooth" } else { "lan" }),
+                backup: c.is_some() && self.standby.get(&p.id).is_some_and(|s| self.conns.contains_key(s)),
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
             });
@@ -860,7 +995,12 @@ impl Engine {
             .found
             .values()
             .filter(|f| !self.trusted.contains_key(&f.beacon.id) && f.seen.elapsed() < FOUND_TTL)
-            .map(|f| FoundView { id: f.beacon.id.clone(), name: f.beacon.name.clone(), os: f.beacon.os.clone() })
+            .map(|f| FoundView {
+                id: f.beacon.id.clone(),
+                name: f.beacon.name.clone(),
+                os: f.beacon.os.clone(),
+                bluetooth: f.bt_dev().is_some() && f.lan_seen.is_none_or(|t| t.elapsed() > FOUND_TTL),
+            })
             .collect();
         found.sort_by(|a, b| a.name.cmp(&b.name));
         let status = Status {
@@ -877,6 +1017,7 @@ impl Engine {
             pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
             hook: None,
             edge: None,
+            bluetooth: self.bt.as_ref().map(|b| b.state()),
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;
@@ -980,20 +1121,50 @@ impl Engine {
             Ev::Msg { conn, msg } => self.on_msg(conn, msg),
             Ev::Cmd(c) => self.on_cmd(c),
             Ev::Seen(s) => self.on_seen(s),
-            Ev::Accepted(s) => self.spawn_conn(Some(s), vec![], false, None, false),
+            Ev::Accepted(s) => self.spawn_conn(Some(s), None, false, None, false),
+            Ev::Bt(b) => self.on_bt(b),
             Ev::Up(up) => self.on_up(*up),
-            Ev::Failed { conn, peer, reason } => {
+            Ev::Failed { conn, peer, reason, bt } => {
                 self.tasks.remove(&conn);
-                log::debug!("连接 {conn} 失败：{reason}");
+                log::debug!("连接 {conn}{} 失败：{reason}", if bt { "（蓝牙）" } else { "" });
                 if let Some(p) = peer {
-                    self.dialing.remove(&p);
+                    if bt {
+                        self.bt_dialing.remove(&p);
+                    } else {
+                        self.dialing.remove(&p);
+                    }
                     if self.pairing.as_ref().is_some_and(|ps| ps.peer == p && ps.conn.is_none()) {
-                        self.pair_fail(Some(reason));
+                        // 局域网连不上：还能在蓝牙上看到它就用蓝牙再试一次
+                        let dev = self.found.get(&p).and_then(|f| f.bt_dev()).map(str::to_string);
+                        match (&mut self.pairing, dev) {
+                            (Some(ps), Some(dev)) if !ps.tried_bt => {
+                                ps.tried_bt = true;
+                                self.spawn_conn(None, Some(Dial::Bt(dev)), true, Some(p), true);
+                            }
+                            _ => self.pair_fail(Some(reason)),
+                        }
                     }
                 }
             }
             Ev::Down { conn } => self.on_down(conn),
+            Ev::Fetched { peer, text } => {
+                if peer.is_empty() {
+                    self.agent_clip_text("", text);
+                } else {
+                    self.send(&peer, Msg::ClipboardText { text });
+                }
+            }
+            Ev::PasteKeys { mac } => {
+                let m = if mac { keymap::L_GUI } else { keymap::L_CTRL };
+                self.injector.key(m, true);
+                self.injector.key(0x19, true);
+                self.injector.key(0x19, false);
+                self.injector.key(m, false);
+            }
             Ev::Clip { peer, text } => {
+                if text.len() > BT_CLIP_MAX && self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
+                    return;
+                }
                 let h = text_hash(&text);
                 if self.clip_known.get(&peer) != Some(&h) && self.send(&peer, Msg::Clipboard { text }) {
                     self.clip_known.insert(peer, h);
@@ -1007,22 +1178,32 @@ impl Engine {
         Msg::Hello { id: self.me.id.clone(), name: self.me.name.clone(), os: self.me.os.clone(), displays: self.me.displays.clone(), version: VERSION, pair }
     }
 
-    fn spawn_conn(&mut self, stream: Option<TcpStream>, addrs: Vec<SocketAddr>, initiator: bool, expect: Option<String>, pair: bool) {
+    fn spawn_conn(&mut self, stream: Option<Wire>, dial: Option<Dial>, initiator: bool, expect: Option<String>, pair: bool) {
         let id = self.next_conn;
         self.next_conn += 1;
         let ev = self.ev_tx.clone();
         let private = self.private.clone();
         let hello = self.hello(pair);
+        let bt = matches!(dial, Some(Dial::Bt(_))) || matches!(stream, Some(Wire::Bluetooth(_)));
+        let radio = if matches!(dial, Some(Dial::Bt(_))) { self.bt.as_ref().map(|b| b.handle()) } else { None };
         let h = tokio::spawn(async move {
-            let stream = match stream {
-                Some(s) => s,
-                None => match connect_any(addrs).await {
-                    Some(s) => s,
-                    None => {
-                        let _ = ev.send(Ev::Failed { conn: id, peer: expect, reason: "unreachable".into() });
-                        return;
-                    }
+            let fail = |reason: &str| {
+                let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason: reason.into(), bt });
+            };
+            let stream = match (stream, dial) {
+                (Some(s), _) => s,
+                (None, Some(Dial::Tcp(addrs))) => match connect_any(addrs).await {
+                    Some(s) => Wire::Tcp(s),
+                    None => return fail("unreachable"),
                 },
+                (None, Some(Dial::Bt(dev))) => match radio {
+                    Some(r) => match r.connect(&dev).await {
+                        Ok(s) => Wire::Bluetooth(s),
+                        Err(e) => return fail(&e),
+                    },
+                    None => return fail("bluetoothUnavailable"),
+                },
+                (None, None) => return fail("unreachable"),
             };
             run_conn(ev, id, stream, private, initiator, expect, hello, pair).await
         });
@@ -1033,13 +1214,78 @@ impl Engine {
         if addrs.is_empty() || !self.dialing.insert(peer.clone()) {
             return;
         }
-        self.spawn_conn(None, addrs, true, Some(peer), false);
+        self.spawn_conn(None, Some(Dial::Tcp(addrs)), true, Some(peer), false);
+    }
+
+    fn dial_bt(&mut self, peer: String, dev: String) {
+        if self.bt.is_none() || !self.bt_dialing.insert(peer.clone()) {
+            return;
+        }
+        log::info!("用蓝牙连 {}", self.name_of(&peer));
+        self.spawn_conn(None, Some(Dial::Bt(dev)), true, Some(peer), false);
+    }
+
+    /// 和这台电脑现在走哪条路
+    fn via(&self, peer: &str) -> Option<Via> {
+        self.sessions.get(peer).and_then(|c| self.conns.get(c)).map(|c| c.via)
+    }
+
+    /// 和 peer 之间改走蓝牙了：实时画面停掉（蓝牙传不动），告诉看着的界面原因
+    fn went_bluetooth(&mut self, peer: &str) {
+        let before = self.streams.len();
+        self.streams.retain(|(v, _), _| v != peer);
+        if self.streams.len() != before {
+            self.refresh_watched();
+        }
+        let ds: Vec<String> = self.watching.keys().filter(|(d, _)| d == peer).map(|(_, x)| x.clone()).collect();
+        for display in ds {
+            self.notify(Notice::WatchError { dev: peer.into(), display, reason: "bluetooth".into() });
+        }
+    }
+
+    fn on_bt(&mut self, b: BtEvent) {
+        match b {
+            BtEvent::Seen { beacon, dev } => {
+                let id = beacon.id.clone();
+                self.on_seen(Seen { beacon, addrs: vec![] });
+                if let Some(f) = self.found.get_mut(&id) {
+                    let now = Instant::now();
+                    let first = match &f.bt {
+                        Some((d, first, last)) if *d == dev && last.elapsed() < BT_FRESH => *first,
+                        _ => now,
+                    };
+                    f.bt = Some((dev, first, now));
+                }
+            }
+            BtEvent::Incoming(s) => self.spawn_conn(Some(Wire::Bluetooth(s)), None, false, None, false),
+            BtEvent::State(st) => {
+                log::info!("蓝牙：{st:?}");
+                self.notify(Notice::Devices);
+            }
+        }
     }
 
     fn close(&mut self, conn: u64) {
         if let Some(c) = self.conns.remove(&conn) {
             c.task.abort();
+            if self.standby.get(&c.peer) == Some(&conn) {
+                self.standby.remove(&c.peer);
+                self.notify(Notice::Devices);
+                return;
+            }
             if self.sessions.get(&c.peer) == Some(&conn) {
+                // 另一条路还连着：立刻换过去，键鼠不断
+                if let Some(alt) = self.standby.remove(&c.peer).filter(|a| self.conns.contains_key(a)) {
+                    self.sessions.insert(c.peer.clone(), alt);
+                    let via = self.conns[&alt].via;
+                    log::info!("{} 换到{}", self.name_of(&c.peer), if via.is_bluetooth() { "蓝牙" } else { "局域网" });
+                    if via.is_bluetooth() {
+                        self.went_bluetooth(&c.peer);
+                    }
+                    self.alt_try.insert(c.peer.clone(), (Instant::now() + Duration::from_secs(1), Duration::from_secs(2)));
+                    self.notify(Notice::Devices);
+                    return;
+                }
                 self.sessions.remove(&c.peer);
                 self.peer_perms.remove(&c.peer);
                 if let Some(p) = self.trusted.get_mut(&c.peer) {
@@ -1071,9 +1317,31 @@ impl Engine {
             self.hub.set_esc_watch(false);
             self.notify(Notice::ViewEnded { dev: peer.into(), reason: "offline".into() });
         }
+        self.agent_lost_peer(peer);
         self.next_try.insert(peer.into(), (Instant::now(), Duration::from_millis(250)));
         self.refresh_zones();
         self.notify(Notice::Devices);
+    }
+
+    /// 被控方：别的电脑来接管本机键鼠，光标放到 (x, y)
+    fn accept_control(&mut self, peer: &str, x: i32, y: i32) {
+        if !self.collab || !self.input_ok {
+            self.send(peer, Msg::Reject);
+            return;
+        }
+        if let Some(old) = self.controlled_by.replace(peer.to_string()) {
+            if old != peer {
+                self.injector.release_all();
+                self.send(&old, Msg::Reject);
+            }
+        }
+        // 自己正在控制别人时被接管：先把自己的键鼠收回来
+        if !matches!(self.focus, Focus::Local) {
+            self.release_local(None);
+        }
+        self.injector.enter(x, y);
+        let name = self.name_of(peer);
+        self.notify(Notice::ControlledBy { dev: Some(peer.to_string()), name: Some(name) });
     }
 
     fn release_local(&mut self, warp: Option<(i32, i32)>) {
@@ -1090,9 +1358,12 @@ impl Engine {
             return;
         }
         let fresh = !self.found.contains_key(&id);
-        let f = self.found.entry(id.clone()).or_insert(Found { beacon: s.beacon.clone(), addrs: vec![], seen: Instant::now() });
+        let f = self.found.entry(id.clone()).or_insert(Found { beacon: s.beacon.clone(), addrs: vec![], seen: Instant::now(), lan_seen: None, bt: None });
         f.beacon = s.beacon;
         f.seen = Instant::now();
+        if !s.addrs.is_empty() {
+            f.lan_seen = Some(Instant::now());
+        }
         for a in s.addrs {
             if !f.addrs.contains(&a) {
                 f.addrs.insert(0, a);
@@ -1115,6 +1386,7 @@ impl Engine {
 
     fn tick(&mut self, n: u64) {
         let now = Instant::now();
+        self.agent_tick();
         // 断线检测和测延迟
         if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
@@ -1124,7 +1396,7 @@ impl Engine {
                 self.close(id);
             }
             for (&cid, c) in &self.conns {
-                if self.sessions.get(&c.peer) == Some(&cid) {
+                if self.sessions.get(&c.peer) == Some(&cid) || self.standby.get(&c.peer) == Some(&cid) {
                     let _ = c.tx.send(Msg::Ping { t });
                 }
             }
@@ -1143,7 +1415,50 @@ impl Engine {
                 }
             }
             self.next_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(4))));
-            self.dial(id, addrs);
+            // 蓝牙上看得到：两边都会去连，id 小的马上连，id 大的等一会儿（对方可能不能被连）再连，免得撞车
+            let bt = self.found.get(&id).and_then(|f| {
+                let dev = f.bt_dev()?;
+                let since = f.bt.as_ref()?.1;
+                (self.me.id < id || since.elapsed() > Duration::from_secs(8)).then(|| dev.to_string())
+            });
+            let lan_fresh = self.found.get(&id).and_then(|f| f.lan_seen).is_some_and(|t| t.elapsed() < FOUND_TTL);
+            self.dial(id.clone(), addrs);
+            // 局域网上刚看到它就先等局域网的结果
+            if let Some(dev) = bt.filter(|_| !lan_fresh && !self.bt_dialing.contains(&id)) {
+                self.dial_bt(id, dev);
+            }
+        }
+        // 已经连着的：补上另一条路。走蓝牙的试局域网（换回更快的路），走局域网的补一条蓝牙热备用
+        if n.is_multiple_of(4) {
+            let peers: Vec<String> = self.sessions.keys().filter(|p| !self.standby.contains_key(*p)).cloned().collect();
+            for id in peers {
+                let Some(via) = self.via(&id) else { continue };
+                let (at, backoff) = self.alt_try.get(&id).copied().unwrap_or((now, Duration::from_secs(2)));
+                if now < at {
+                    continue;
+                }
+                if via.is_bluetooth() {
+                    if self.dialing.contains(&id) {
+                        continue;
+                    }
+                    let mut addrs: Vec<SocketAddr> = self.found.get(&id).map(|f| f.addrs.clone()).unwrap_or_default();
+                    if let Some(p) = self.trusted.get(&id) {
+                        addrs.extend(p.addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()).filter(|a| !addrs.contains(a)).collect::<Vec<_>>());
+                    }
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    self.alt_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(15))));
+                    self.dial(id, addrs);
+                } else {
+                    let Some(dev) = self.found.get(&id).and_then(|f| f.bt_dev()).map(str::to_string) else { continue };
+                    if self.bt_dialing.contains(&id) || !(self.me.id < id || self.found.get(&id).and_then(|f| f.bt.as_ref()).is_some_and(|b| b.1.elapsed() > Duration::from_secs(20))) {
+                        continue;
+                    }
+                    self.alt_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(30))));
+                    self.dial_bt(id, dev);
+                }
+            }
         }
         // 显示器变化（插拔、改分辨率、改缩放）
         // 协同开着每 5 秒看一次权限；关着时 30 秒一次（界面打开时会主动刷新）
@@ -1197,6 +1512,12 @@ impl Engine {
         match c {
             Cmd::SetCollab(on) => self.set_collab_everywhere(on),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
+            Cmd::GameEdge(on) => {
+                crate::input::GAME_EDGE.store(on, std::sync::atomic::Ordering::Relaxed);
+                let f = self.cfg.dir.join("game-edge-on");
+                let _ = if on { std::fs::write(&f, b"1") } else { std::fs::remove_file(&f) };
+                self.notify(Notice::LocalPref { key: "gameEdge".into(), value: serde_json::Value::Bool(on) });
+            }
             Cmd::SetPref(k, v) => {
                 let rev = now_ms().max(self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0) + 1);
                 if let Some(o) = self.prefs.as_object_mut() {
@@ -1232,6 +1553,8 @@ impl Engine {
                     return;
                 };
                 let addrs = f.addrs.clone();
+                let bt_dev = f.bt_dev().map(str::to_string);
+                let lan_fresh = f.lan_seen.is_some_and(|t| t.elapsed() < FOUND_TTL);
                 let name = f.beacon.name.clone();
                 self.pairing = Some(PairState {
                     conn: None,
@@ -1245,8 +1568,18 @@ impl Engine {
                     verified: false,
                     started: Instant::now(),
                     spake: None,
+                    tried_bt: false,
                 });
-                self.dial_pair(id, addrs);
+                match bt_dev {
+                    // 只在蓝牙上看得到（不在同一个网络里）：直接走蓝牙
+                    Some(dev) if !lan_fresh || addrs.is_empty() => {
+                        if let Some(ps) = &mut self.pairing {
+                            ps.tried_bt = true;
+                        }
+                        self.spawn_conn(None, Some(Dial::Bt(dev)), true, Some(id), true);
+                    }
+                    _ => self.dial_pair(id, addrs),
+                }
             }
             Cmd::PairCode(code) => self.pair_enter_code(code),
             Cmd::PairCancel => self.pair_cancel_inner(),
@@ -1323,6 +1656,7 @@ impl Engine {
                 }
             }
             Cmd::View(dev, input) => self.view_input(dev, input),
+            Cmd::Agent(c, reply) => self.agent_cmd(c, reply),
             Cmd::TestPush(side) => {
                 if let Some(z) = self.hub.zones().into_iter().find(|z| z.side == side) {
                     let along = (z.from + z.to) / 2;
@@ -1436,7 +1770,7 @@ impl Engine {
         // 低 10 位放本机 id 的一段：两台在同一毫秒里改，也分得出先后，所有电脑结论一致
         let salt = u64::from_str_radix(self.me.id.get(..4).unwrap_or("0"), 16).unwrap_or(0) & 0x3ff;
         self.collab_rev = ((now_ms() << 10) | salt).max(self.collab_rev + 1);
-        self.set_collab(on);
+        self.set_collab(on, true);
         let m = Msg::Collab { on, rev: self.collab_rev };
         for &cid in self.sessions.values() {
             if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= VERSION_COLLAB) {
@@ -1445,11 +1779,12 @@ impl Engine {
         }
     }
 
-    fn set_collab(&mut self, on: bool) {
+    /// prompt：本机用户亲手开的才弹系统授权框；别的电脑同步过来的只检查，不弹框、不动系统设置
+    fn set_collab(&mut self, on: bool, prompt: bool) {
         self.collab = on;
         self.save_settings();
         if on {
-            self.ensure_input(true);
+            self.ensure_input(prompt);
             if self.input_ok {
                 self.cfg.platform.set_active(true);
             }
@@ -1485,7 +1820,11 @@ impl Engine {
             log::warn!("{name} 的版本不同（{version}），先连上试试");
         }
         if up.dialed {
-            self.dialing.remove(&peer);
+            if up.via.is_bluetooth() {
+                self.bt_dialing.remove(&peer);
+            } else {
+                self.dialing.remove(&peer);
+            }
         }
         let Some(task) = self.tasks.remove(&up.conn) else { return };
         if id != peer {
@@ -1500,7 +1839,7 @@ impl Engine {
             pair: up.pair,
             last_rx: Instant::now(),
             rtt: None,
-            addr: up.addr,
+            via: up.via,
             hh: up.hh,
             public: up.public.clone(),
             name: name.clone(),
@@ -1513,7 +1852,7 @@ impl Engine {
             self.pair_up(up.conn, peer, name, displays);
             return;
         }
-        let Some(rec) = self.trusted.get_mut(&peer) else {
+        let Some(rec) = self.trusted.get(&peer) else {
             log::info!("拒绝未配对的 {name}");
             return; // conn 被丢掉，发送端关闭，连接断开
         };
@@ -1522,6 +1861,32 @@ impl Engine {
         }
         // 两边同时互拨时只留一条：留「id 小的一方拨出」的那条，两边算出来一样
         let preferred = |dialed: bool| dialed == (self.me.id < peer);
+        let bt = up.via.is_bluetooth();
+        let same_kind = |e: &Self, c: u64| e.conns.get(&c).is_some_and(|c| c.via.is_bluetooth() == bt);
+        // 已经有另一条路的主连接：局域网当主、蓝牙当热备用
+        if let Some(&old) = self.sessions.get(&peer).filter(|&&o| self.conns.contains_key(&o) && !same_kind(self, o)) {
+            if bt {
+                // 新来的蓝牙当备用（已有的同类备用按同样的规则留一条）
+                if let Some(&sb) = self.standby.get(&peer) {
+                    if self.conns.get(&sb).is_some_and(|c| preferred(c.dialed)) && !preferred(up.dialed) {
+                        return;
+                    }
+                    self.conns.remove(&sb);
+                }
+                log::info!("{} 的蓝牙备用连上了", name);
+                self.conns.insert(up.conn, conn);
+                self.standby.insert(peer.clone(), up.conn);
+                self.alt_try.remove(&peer);
+                self.notify(Notice::Devices);
+                return;
+            }
+            // 新来的局域网当主，原来走蓝牙的降为备用
+            if let Some(sb) = self.standby.insert(peer.clone(), old) {
+                self.conns.remove(&sb);
+            }
+            self.sessions.remove(&peer);
+            log::info!("{} 换回局域网，蓝牙留作备用", name);
+        }
         if let Some(&old) = self.sessions.get(&peer) {
             let old_pref = self.conns.get(&old).map(|c| preferred(c.dialed)).unwrap_or(false);
             if old_pref && !preferred(up.dialed) {
@@ -1529,11 +1894,12 @@ impl Engine {
             }
             self.conns.remove(&old);
         }
+        let rec = self.trusted.get_mut(&peer).expect("上面查过");
         rec.name = name;
         rec.os = os;
         rec.displays = displays;
-        if up.dialed {
-            let a = up.addr.to_string();
+        if let (true, Via::Lan(addr)) = (up.dialed, up.via) {
+            let a = addr.to_string();
             rec.addrs.retain(|x| *x != a);
             rec.addrs.insert(0, a);
             rec.addrs.truncate(3);
@@ -1563,7 +1929,8 @@ impl Engine {
         self.conns.insert(up.conn, conn);
         self.sessions.insert(peer.clone(), up.conn);
         self.next_try.remove(&peer);
-        log::info!("已连上 {}", self.name_of(&peer));
+        self.alt_try.remove(&peer);
+        log::info!("已连上 {}（{}）", self.name_of(&peer), if bt { "蓝牙" } else { "局域网" });
         // 早就配对过但排列里没有的电脑（比如当时排列被旧数据挡住）：补放进去。
         // 刚配对的由发起方负责放，这里不插手，免得两边同时放、位置来回跳
         if self.trusted.get(&peer).is_some_and(|p| now_ms().saturating_sub(p.paired_at) > 30_000) {
@@ -1618,7 +1985,7 @@ impl Engine {
                 if rev > self.collab_rev {
                     self.collab_rev = rev;
                     if on != self.collab {
-                        self.set_collab(on);
+                        self.set_collab(on, false);
                         self.notify(Notice::Collab { on });
                     } else {
                         self.save_settings();
@@ -1663,30 +2030,18 @@ impl Engine {
                 }
             }
             // —— 被控方 ——
-            Msg::Enter { display: _, x, y } => {
-                if !self.collab || !self.input_ok {
-                    let _ = c.tx.send(Msg::Reject);
-                    return;
-                }
-                if let Some(old) = self.controlled_by.replace(peer.clone()) {
-                    if old != peer {
-                        self.injector.release_all();
-                        self.send(&old, Msg::Reject);
-                    }
-                }
-                // 自己正在控制别人时被接管：先把自己的键鼠收回来
-                if !matches!(self.focus, Focus::Local) {
-                    self.release_local(None);
-                }
-                self.injector.enter(x, y);
-                let name = self.name_of(&peer);
-                self.notify(Notice::ControlledBy { dev: Some(peer), name: Some(name) });
-            }
+            Msg::Enter { display: _, x, y } => self.accept_control(&peer, x, y),
             Msg::Motion { dx, dy } => {
                 if self.controlled_by.as_deref() != Some(&peer) {
                     return;
                 }
                 if let Some(push) = self.injector.motion(&self.hub.usable_displays(), dx, dy) {
+                    // 这台电脑上在玩游戏（全屏游戏、光标被藏起或锁住）：别的电脑的键鼠推到屏边也不走，
+                    // 不然游戏里推屏边拖视角就回去了。要回去按急停键（设置里可以放开）
+                    if !self.hub.may_leave(push.x, push.y) {
+                        self.injector.stay();
+                        return;
+                    }
                     let sessions = &self.sessions;
                     let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
                     match landing {
@@ -1739,6 +2094,7 @@ impl Engine {
                 }
             }
             Msg::Reject => {
+                self.agent_rejected(&peer);
                 if self.view_ctl.as_deref() == Some(&peer) {
                     self.view_ctl = None;
                     self.hub.set_esc_watch(false);
@@ -1774,18 +2130,26 @@ impl Engine {
                 if !self.watching.contains_key(&(peer.clone(), display.clone())) {
                     return; // 已经不看了，迟到的帧
                 }
+                let frame = Frame { seq, w, h, region, cursor, jpeg };
+                if self.agent_frame(&peer, &display, &frame) {
+                    return;
+                }
                 let sink = self.shared.lock().unwrap().sink.clone();
                 match sink {
-                    Some(f) => f(FrameOut { dev: &peer, display: &display, frame: &Frame { seq, w, h, region, cursor, jpeg } }),
+                    Some(f) => f(FrameOut { dev: &peer, display: &display, frame: &frame }),
                     None => {
                         self.send(&peer, Msg::FrameAck { display });
                     }
                 }
             }
             Msg::WatchDenied { display, reason } => {
+                if self.agent_watch_denied(&peer, &display, &reason) {
+                    return;
+                }
                 self.watching.remove(&(peer.clone(), display.clone()));
                 self.notify(Notice::WatchError { dev: peer, display, reason });
             }
+            m @ (Msg::Agent { .. } | Msg::AgentStop | Msg::EnterHere | Msg::Paste { .. } | Msg::ClipboardGet | Msg::ClipboardText { .. } | Msg::AsciiInput { .. }) => self.agent_msg(peer, m),
             Msg::Hello { .. } | Msg::PairShowing | Msg::PairSpake(_) | Msg::PairConfirm(_) | Msg::PairResult { .. } => {}
         }
     }
@@ -1817,10 +2181,16 @@ impl Engine {
             self.streams.insert(key, s);
             return;
         }
-        let Some(ver) = self.sessions.get(&dev).and_then(|c| self.conns.get(c)).map(|c| c.version) else {
+        let Some((ver, via)) = self.sessions.get(&dev).and_then(|c| self.conns.get(c)).map(|c| (c.version, c.via)) else {
             self.notify(Notice::WatchError { dev, display, reason: "offline".into() });
             return;
         };
+        if via.is_bluetooth() {
+            // 蓝牙传不动画面：记下来，换回局域网时自动接着看
+            self.watching.insert((dev.clone(), display.clone()), want);
+            self.notify(Notice::WatchError { dev, display, reason: "bluetooth".into() });
+            return;
+        }
         if ver < VERSION_WATCH {
             // 对方还是不支持看屏的旧版：不发（旧版收到不认识的消息会断线），请用户更新那台
             self.notify(Notice::WatchError { dev, display, reason: "oldVersion".into() });
@@ -1853,6 +2223,9 @@ impl Engine {
         };
         if !self.collab {
             return deny(self, "collabOff");
+        }
+        if self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
+            return deny(self, "bluetooth");
         }
         if !self.me.displays.iter().any(|d| d.id == display) {
             return deny(self, "noDisplay");
@@ -1962,7 +2335,8 @@ impl Engine {
     }
 
     fn end_view(&mut self, reason: &str) {
-        self.hub.set_esc_watch(false);
+        // AI 助手还在操作（本机或别的电脑）时急停照样要认
+        self.hub.set_esc_watch(self.agent.ctl.is_some() || self.agent.here.is_some());
         let armed = self.view_armed.take();
         if let Some(dev) = self.view_ctl.take() {
             self.send(&dev, Msg::Release);
@@ -2009,6 +2383,7 @@ impl Engine {
             Captured::Escape => {
                 self.release_local(None);
                 self.end_view("released");
+                self.agent_escape();
             }
             other => {
                 let Focus::Remote { peer, .. } = &self.focus else {
@@ -2039,7 +2414,7 @@ impl Engine {
     // 码只能试一次，错了要重新发起。
 
     fn dial_pair(&mut self, peer: String, addrs: Vec<SocketAddr>) {
-        self.spawn_conn(None, addrs, true, Some(peer), true);
+        self.spawn_conn(None, Some(Dial::Tcp(addrs)), true, Some(peer), true);
     }
 
     fn pair_up(&mut self, conn: u64, peer: String, name: String, _displays: Vec<Display>) {
@@ -2084,6 +2459,7 @@ impl Engine {
             verified: false,
             started: Instant::now(),
             spake: Some(spake),
+            tried_bt: false,
         });
         self.notify(Notice::PairCode { code, peer: name });
     }
@@ -2186,7 +2562,10 @@ impl Engine {
             os: c.os.clone(),
             public: hex(&c.public),
             displays: c.displays.clone(),
-            addrs: if c.dialed { vec![c.addr.to_string()] } else { old.map(|o| o.addrs.clone()).unwrap_or_default() },
+            addrs: match (c.dialed, c.via) {
+                (true, Via::Lan(a)) => vec![a.to_string()],
+                _ => old.map(|o| o.addrs.clone()).unwrap_or_default(),
+            },
             paired_at: old.map(|o| o.paired_at).unwrap_or_else(now_ms),
             last_seen: now_ms(),
         };
@@ -2362,9 +2741,10 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Option<TcpStream> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: Arc<Vec<u8>>, initiator: bool, expect: Option<String>, hello: Msg, pair: bool) {
+async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<Vec<u8>>, initiator: bool, expect: Option<String>, hello: Msg, pair: bool) {
+    let bt = matches!(stream, Wire::Bluetooth(_));
     let fail = |reason: String| {
-        let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason });
+        let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason, bt });
     };
     let link: Link = match net::handshake(stream, &private, initiator).await {
         Ok(l) => l,
@@ -2378,7 +2758,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: 
     if let Err(e) = w.send(&hello).await {
         return fail(e);
     }
-    let their = match tokio::time::timeout(Duration::from_secs(3), r.recv()).await {
+    let their = match tokio::time::timeout(Duration::from_secs(if bt { 8 } else { 3 }), r.recv()).await {
         Ok(Ok(m @ Msg::Hello { .. })) => m,
         _ => return fail("没有收到问候".into()),
     };
@@ -2401,7 +2781,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: TcpStream, private: 
         }
         w.shutdown().await;
     });
-    let up = Up { conn: id, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, addr: link.peer_addr, pair: pair || their_pair };
+    let up = Up { conn: id, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
     if ev.send(Ev::Up(Box::new(up))).is_err() {
         return;
     }

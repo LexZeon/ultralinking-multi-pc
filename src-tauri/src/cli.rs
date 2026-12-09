@@ -22,6 +22,23 @@
 //!   ultralinking test push <side>        测试：假装光标从本机某条边推出去
 //!   ultralinking test move <dx> <dy>     测试：键鼠在别的电脑上时假装鼠标移动
 //!
+//!
+//! AI 助手经由本机看、操作任意一台连上的电脑（授权由人在面板里给，或亲手运行 agent allow）：
+//!   ultralinking agent access                         每台电脑现在给助手的授权（off / view / control）
+//!   ultralinking agent request [id|名字] [view|control]   请人给授权：面板打开到「助手能做什么」（授权只能在面板里点）
+//!   ultralinking agent log [条数]                      最近的截屏和操作记录
+//!   ultralinking agent shot <id|名字> [屏] [--out 文件.jpg]   截一张图（默认打印 JSON，里面是 Base64）
+//!   ultralinking agent click|double|right|move <id|名字> <x> <y>   点按 / 移动指针（截图像素）
+//!   ultralinking agent drag <id|名字> <x> <y> <x2> <y2>
+//!   ultralinking agent scroll <id|名字> up|down|left|right [格数]
+//!   ultralinking agent key <id|名字> <组合键>           比如 ctrl+c、primary+s、enter
+//!   ultralinking agent type <id|名字> <文字>
+//!   ultralinking agent paste <id|名字> <文字>      （剪贴板粘贴：中文、表情）
+//!   ultralinking agent nudge <id|名字> <dx> <dy>  （鼠标相对移动，游戏里转视角）
+//!   ultralinking agent do <id|名字> <动作 JSON>         比如 '{"action":"click","x":700,"y":400}'（PowerShell 5 会吃掉引号，用上面的写法更省事）
+//!   ultralinking agent clip <id|名字> [文字]            读（不给文字）/ 写那台的剪贴板
+//!   ultralinking agent end                             把那台的键鼠马上还回去
+//!
 //!   ultralinking version                 版本和发布编号（比如 v0.1.0-build.68）
 //!   ultralinking mcp                     MCP 服务（stdio）：给 Claude、Cursor 等 AI 助手用，能力同上
 //!   ultralinking mcp install [auto|all|<助手>]   把上面这个服务写进 AI 助手的配置（mcp clients 看有哪些、接没接；mcp prompt 打印给任何助手的提示词）
@@ -103,6 +120,50 @@ fn pair(id: &str, code: &str, addr: Option<&str>) -> i32 {
     }
     println!("{}", json!({ "ok": false, "error": "timeout" }));
     1
+}
+
+/// 截图：--out 时把图写成文件，只打印大小；否则打印整个 JSON
+fn agent_shot(id: &str, rest: &[&str]) -> i32 {
+    use serde_json::json;
+    let Some(dir) = config_dir() else { return 1 };
+    let mut out = None;
+    let mut display = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--out" && i + 1 < rest.len() {
+            out = Some(rest[i + 1]);
+            i += 2;
+        } else {
+            display = Some(rest[i]);
+            i += 1;
+        }
+    }
+    let mut args = json!({ "id": id });
+    if let Some(d) = display {
+        args["display"] = d.into();
+    }
+    match ultralinking_core::control::request(&dir, "agentShot", args) {
+        Ok(mut v) if v["ok"] == true => {
+            if let Some(path) = out {
+                let bytes = crate::mcp::unbase64(v["data"].as_str().unwrap_or(""));
+                if let Err(e) = fs::write(path, bytes) {
+                    eprintln!("写不了 {path}：{e}");
+                    return 1;
+                }
+                v["data"] = json!(path);
+            }
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            0
+        }
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            1
+        }
+        Err(e) => {
+            println!("{}", json!({ "ok": false, "error": e }));
+            1
+        }
+    }
 }
 
 pub fn main(args: &[String]) -> i32 {
@@ -248,9 +309,57 @@ pub fn main(args: &[String]) -> i32 {
         ["pair", id, code, "--addr", addr] => pair(id, code, Some(addr)),
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
+        ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),
+        ["agent"] | ["agent", "access"] => live("agentAccess", serde_json::json!({})),
+        // 授权只能在面板里点（本机任何程序都能跑命令行，包括助手自己）：这里只把面板打开到那一栏
+        ["agent", "request", rest @ ..] | ["agent", "allow", rest @ ..] => {
+            let id = rest.first().copied().unwrap_or("all");
+            let level = rest.get(1).copied().unwrap_or("control");
+            live("agentRequest", serde_json::json!({ "id": id, "level": level }))
+        }
+        ["agent", verb @ ("click" | "double" | "right" | "move"), id, x, y] => {
+            let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) else { return usage() };
+            let action = match *verb {
+                "double" => "double_click",
+                "right" => "right_click",
+                v => v,
+            };
+            live("agentAct", serde_json::json!({ "id": id, "action": action, "x": x, "y": y }))
+        }
+        ["agent", "drag", id, x, y, x2, y2] => {
+            let n: Vec<f64> = [x, y, x2, y2].iter().filter_map(|v| v.parse().ok()).collect();
+            if n.len() != 4 {
+                return usage();
+            }
+            live("agentAct", serde_json::json!({ "id": id, "action": "drag", "x": n[0], "y": n[1], "to_x": n[2], "to_y": n[3] }))
+        }
+        ["agent", "scroll", id, dir, rest @ ..] => {
+            let amount = rest.first().and_then(|n| n.parse::<u32>().ok()).unwrap_or(3);
+            live("agentAct", serde_json::json!({ "id": id, "action": "scroll", "direction": dir, "amount": amount }))
+        }
+        ["agent", "key", id, keys] => live("agentAct", serde_json::json!({ "id": id, "action": "key", "keys": keys })),
+        ["agent", "type", id, text @ ..] if !text.is_empty() => live("agentAct", serde_json::json!({ "id": id, "action": "type", "text": text.join(" ") })),
+        ["agent", "paste", id, text @ ..] if !text.is_empty() => live("agentAct", serde_json::json!({ "id": id, "action": "paste", "text": text.join(" ") })),
+        ["agent", "nudge", id, dx, dy] => match (dx.parse::<f64>(), dy.parse::<f64>()) {
+            (Ok(dx), Ok(dy)) => live("agentAct", serde_json::json!({ "id": id, "action": "move_by", "dx": dx, "dy": dy })),
+            _ => usage(),
+        },
+        ["agent", "log", rest @ ..] => live("agentLog", serde_json::json!({ "n": rest.first().and_then(|n| n.parse::<u64>().ok()).unwrap_or(30) })),
+        ["agent", "end"] => live("agentEnd", serde_json::json!({})),
+        ["agent", "clip", id] => live("agentClipboard", serde_json::json!({ "id": id })),
+        ["agent", "clip", id, text] => live("agentClipboard", serde_json::json!({ "id": id, "text": text })),
+        ["agent", "do", id, action] => {
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(action) else {
+                eprintln!("动作要是 JSON，比如 '{{\"action\":\"click\",\"x\":700,\"y\":400}}'");
+                return 2;
+            };
+            v["id"] = (*id).into();
+            live("agentAct", v)
+        }
+        ["agent", "shot", id, rest @ ..] => agent_shot(id, rest),
         ["forget", id] => live("forget", serde_json::json!({ "id": id })),
         ["test", "push", side] => live("testPush", serde_json::json!({ "side": side })),
         ["test", "move", dx, dy] => {

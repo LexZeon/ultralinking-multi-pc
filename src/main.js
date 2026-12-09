@@ -69,6 +69,9 @@ async function init() {
   const pb = $("pref-border");
   pb.checked = await api.getBorderPref();
   pb.addEventListener("change", () => api.setBorderPref(pb.checked));
+  const pg = $("pref-game-edge");
+  pg.checked = await api.getGameEdge();
+  pg.addEventListener("change", () => api.setGameEdge(pg.checked));
   live.init({
     stage,
     mode: () => mode,
@@ -788,6 +791,16 @@ function screenName(rectId) {
   return d.displays.length > 1 ? `${d.name} · ${d.displays[r.di].name}` : d.name;
 }
 
+const BT_PATH = "M6.5 7l7 6-3.5 3V4l3.5 3-7 6";
+function btGlyph(tipKey) {
+  const s = document.createElement("span");
+  s.className = "bt";
+  s.innerHTML = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${BT_PATH}"/></svg>`;
+  s.title = t(tipKey);
+  s.setAttribute("aria-label", s.title);
+  return s;
+}
+
 function deviceRow(d) {
   const i = devIndex(d.id);
   const li = document.createElement("li");
@@ -799,6 +812,15 @@ function deviceRow(d) {
   li.querySelector(".dn").textContent = d.name;
   li.title = d.name;
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
+  // 走蓝牙：在线圆点换成同样绿色的蓝牙记号（不占地方）；局域网带蓝牙热备用只在提示里说
+  if (d.online && d.link === "bluetooth") {
+    const dot = li.querySelector(".dot");
+    const bt = btGlyph("viaBluetooth");
+    bt.title += dot.title.replace(t("online"), "");
+    dot.replaceWith(bt);
+  } else if (d.online && d.backup) {
+    li.querySelector(".dot").title += ` · ${t("bluetoothBackup")}`;
+  }
   // 名字后面的小字：本机 / 几块屏 / 离线多久。空间不够时先缩这段，名字尽量完整
   const extra = [d.local ? t("localTag") : null, d.displays.length > 1 && mode === "arrange" ? t("displays", { n: d.displays.length }) : null]
     .filter(Boolean)
@@ -1227,6 +1249,7 @@ async function setupLang() {
   api.onPrefsChanged((p) => {
     if (p.lang && languages()[p.lang] && p.lang !== lang) relang(p.lang);
     if (typeof p.ring === "boolean") $("pref-border").checked = p.ring;
+    if (typeof p.gameEdge === "boolean") $("pref-game-edge").checked = p.gameEdge;
   });
 }
 
@@ -1336,6 +1359,7 @@ async function renderFound() {
       li.innerHTML = `<span class="os"></span><span class="fn"></span><button class="btn small prominent"></button>`;
       li.querySelector(".os").textContent = OS_LABEL[f.os] ?? f.os;
       li.querySelector(".fn").textContent = f.name;
+      if (f.bluetooth) li.querySelector(".fn").after(btGlyph("foundBluetooth"));
       const b = li.querySelector("button");
       b.textContent = t("connect");
       b.addEventListener("click", () => {
@@ -1425,6 +1449,16 @@ async function onEngine(n) {
       return;
     case "permission":
       return refreshPermission();
+    case "agentAccess":
+    case "agentDriving":
+      if (!$("ai-sheet").hidden) renderAgent();
+      return;
+    case "agentAccessRequested":
+      return showAgentRequest(n);
+    case "agentStopped":
+      showToast(t("agentStopped"), 5000);
+      if (!$("ai-sheet").hidden) renderAgent();
+      return;
     case "watchError":
     case "viewEnded":
     case "screenPermissionNeeded":
@@ -1555,10 +1589,11 @@ init();
 let aiInfo = null;
 const AI_MONO = { "claude-desktop": "C", "claude-code": "C>", cursor: "Cu", windsurf: "W", codex: "Cx", gemini: "G", vscode: "VS" };
 
-async function openAi() {
+async function openAi(asked = false) {
   $("ai-sheet").hidden = false;
-  await renderAi();
-  $("ai-close").focus();
+  if (!asked) $("agent-ask").hidden = true;
+  await Promise.all([renderAgent(), renderAi()]);
+  if (!asked) $("ai-close").focus();
 }
 function closeAi() {
   $("ai-sheet").hidden = true;
@@ -1624,6 +1659,90 @@ async function renderAi() {
   $("ai-path").textContent = aiInfo?.command ?? "";
 }
 
+// —— 助手能做什么：所有电脑一起，或逐台；关 / 只看 / 操作 ——
+const AGENT_LEVELS = ["off", "view", "control"];
+function agentSeg(level, onPick, label) {
+  const seg = document.createElement("div");
+  seg.className = "seg agent-seg";
+  seg.setAttribute("role", "radiogroup");
+  seg.setAttribute("aria-label", label);
+  for (const l of AGENT_LEVELS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", String(l === level));
+    b.dataset.level = l;
+    b.textContent = t("agent_" + l);
+    b.addEventListener("click", () => l !== level && onPick(l));
+    seg.append(b);
+  }
+  return seg;
+}
+
+async function renderAgent(info) {
+  info ??= await api.agentAccess();
+  if (!info?.devices) return;
+  const list = $("agent-list");
+  list.replaceChildren();
+  const pick = async (id, level) => {
+    $("agent-ask").hidden = true;
+    const hours = Number($("agent-hours").value);
+    // 第一次打开「操作」时说清楚怎么停
+    if (level === "control") showToast(t("agentStopHint", { keys: escKey() }), 5000);
+    renderAgent(await api.agentAllow(id, level, hours));
+  };
+  const row = (name, sub, level, id, cls) => {
+    const li = document.createElement("li");
+    if (cls) li.className = cls;
+    const text = document.createElement("span");
+    text.className = "perm-text";
+    const b = document.createElement("b");
+    b.textContent = name;
+    text.append(b);
+    if (sub) {
+      const sm = document.createElement("small");
+      sm.textContent = sub;
+      text.append(sm);
+    }
+    li.dataset.id = id;
+    li.append(text, agentSeg(level, (l) => pick(id, l), name));
+    list.append(li);
+  };
+  // 「所有电脑」：逐台都一样时显示那一级，不一样时三个都不亮
+  const levels = new Set(info.devices.map((d) => d.level));
+  row(t("agentAll"), t("agentAllSub"), levels.size === 1 ? [...levels][0] : null, "all", "agent-all");
+  for (const d of info.devices) {
+    const sub = d.local ? t("agentThis") : d.online ? "" : t("agentOffline");
+    row(d.name, sub, d.level, d.id, info.operating === d.id ? "agent-active" : "");
+  }
+  $("agent-left").textContent = info.untilMs ? t("agentUntil", { time: new Date(info.untilMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : "";
+  const log = await api.agentLog(6);
+  const items = log?.log ?? [];
+  $("agent-log-box").hidden = !items.length;
+  $("agent-log").replaceChildren(
+    ...items.map((e) => {
+      const li = document.createElement("li");
+      const when = new Date(e.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const act = t("agentAct_" + e.act) === "agentAct_" + e.act ? e.act : t("agentAct_" + e.act);
+      li.textContent = `${when}  ${act}${e.name && e.name !== "all" ? " · " + e.name : ""}${e.level ? " → " + t("agent_" + e.level) : ""}`;
+      return li;
+    }),
+  );
+}
+
+// 助手请求授权：打开「连接 AI 助手」滚到「助手能做什么」，把那一行标出来；点不点由人定
+async function showAgentRequest(n) {
+  await openAi(true);
+  const msg = t(n.dev ? "agentAsks" : "agentAsksAll", { name: n.name ?? "", level: t("agent_" + n.level) }) + (n.why ? ` ${t("agentWhy", { why: n.why })}` : "");
+  $("agent-ask").textContent = msg;
+  $("agent-ask").hidden = false;
+  const rows = [...$("agent-list").children];
+  const row = n.dev ? rows.find((li) => li.dataset.id === n.dev) : rows[0];
+  row?.classList.add("asked");
+  row?.querySelector(`button[data-level=${n.level}]`)?.focus();
+  $("agent-title").scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
 function aiPrompt() {
   const path = aiInfo?.command ?? "ultralinking";
   const json = JSON.stringify({ mcpServers: { ultralinking: { command: path, args: ["mcp"] } } }, null, 2);
@@ -1649,7 +1768,7 @@ async function copyText(text, btn) {
   setTimeout(() => (btn.textContent = old), 1400);
 }
 
-$("ai-btn").addEventListener("click", openAi);
+$("ai-btn").addEventListener("click", () => openAi());
 $("ai-close").addEventListener("click", closeAi);
 $("ai-sheet").addEventListener("pointerdown", (e) => e.target === $("ai-sheet") && closeAi());
 $("ai-copy-prompt").addEventListener("click", (e) => copyText(aiPrompt(), e.currentTarget));

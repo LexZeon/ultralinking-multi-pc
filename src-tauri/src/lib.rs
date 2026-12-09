@@ -185,6 +185,19 @@ fn shared_prefs(app: AppHandle) -> serde_json::Value {
     engine(&app).map(|e| e.prefs()).unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// 「玩游戏时也能从屏边切走」：只存本机，默认关
+#[tauri::command]
+fn get_game_edge(app: AppHandle) -> bool {
+    engine(&app).is_some_and(|e| e.game_edge())
+}
+
+#[tauri::command]
+fn set_game_edge(app: AppHandle, on: bool) {
+    if let Some(e) = engine(&app) {
+        e.set_game_edge(on);
+    }
+}
+
 #[tauri::command]
 fn set_shared_pref(app: AppHandle, key: String, value: serde_json::Value) {
     if let Some(e) = engine(&app) {
@@ -246,6 +259,27 @@ fn refresh_perms(app: AppHandle) {
 async fn fix_firewall(app: AppHandle) -> firewall::State {
     let _ = tauri::async_runtime::spawn_blocking(firewall::setup).await;
     firewall_status(app).await
+}
+
+/// 给 AI 助手的授权：每台电脑 off / view / control（面板「连接 AI 助手」里的「助手能做什么」）
+#[tauri::command]
+async fn agent_access(app: AppHandle) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Access).await.unwrap_or_default()
+}
+
+/// 人在面板里改授权。id = 电脑 id 或 "all"；hours：0 = 一直有效
+#[tauri::command]
+async fn agent_allow(app: AppHandle, id: String, level: String, hours: Option<f64>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    let Some(level) = ultralinking_core::agent::Level::parse(&level) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Allow { dev: id, level, hours, by: "panel".into() }).await.unwrap_or_default()
+}
+
+#[tauri::command]
+async fn agent_log(app: AppHandle, n: Option<usize>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Log { n: n.unwrap_or(20) }).await.unwrap_or_default()
 }
 
 /// 本机的 AI 助手和接入状态（面板「连接 AI 助手」）
@@ -419,14 +453,19 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PairDone { ok: true, .. } => reflect_collab(&h, true),
             // 被看、被操控时在本机屏幕四周亮一圈边框
             // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
-            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } => border::update(&h, Some(n2)),
+            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } | Notice::AgentDriving { .. } | Notice::AgentHere { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             // 别的电脑请本机弹授权：把面板叫出来，说明是谁请求的、要打开什么
             Notice::PermRequested { .. } => show_panel(&h),
+            // 助手请求授权：把面板叫出来，打开「助手能做什么」
+            Notice::AgentAccessRequested { .. } => show_panel(&h),
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
+            Notice::LocalPref { key, value } if key == "gameEdge" => {
+                let _ = h.emit("prefs-changed", serde_json::json!({ "gameEdge": value }));
+            }
             Notice::LocalPref { key, value } if key == "ring" => {
                 let on = value.as_bool().unwrap_or(false);
                 apply_border(&h, on);
@@ -518,6 +557,9 @@ pub fn run() {
             border: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
+            agent_access,
+            agent_allow,
+            agent_log,
             list_devices,
             load_layout,
             save_layout,
@@ -548,6 +590,8 @@ pub fn run() {
             set_border_pref,
             shared_prefs,
             set_shared_pref,
+            get_game_edge,
+            set_game_edge,
             firewall_status,
             fix_firewall,
             request_perm,
