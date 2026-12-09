@@ -242,5 +242,7 @@
   "agentAsks": "アシスタントが「{name}」の「{level}」を求めています。",
   "agentAsksAll": "アシスタントがすべてのコンピュータの「{level}」を求めています。",
   "agentWhy": "理由：{why}",
-  "agentAct_requestAccess": "許可をリクエスト"
+  "agentAct_requestAccess": "許可をリクエスト",
+  "prefGameEdge": "ゲーム中も画面の端で移動する",
+  "prefGameEdgeTip": "既定はオフ：全画面ゲームの最中や、ゲームがポインタを隠す・固定しているときは、画面の端から別のコンピュータへ移りません（端でのカメラ移動はそのまま）。移るには Ctrl+Alt+Esc（Mac では Ctrl+Option+Esc）。全画面のブラウザ・動画・スライドは対象外。このコンピュータだけ"
 }

@@ -301,6 +301,15 @@ export async function setBorderPref(on) {
   if (inTauri) return tauri.core.invoke("set_border_pref", { on });
   store.set("ul.border", on ? "1" : "0");
 }
+// 玩游戏时也能从屏边切走（只存本机，默认关）
+export async function getGameEdge() {
+  if (inTauri) return tauri.core.invoke("get_game_edge");
+  return store.get("ul.gameEdge") === "1";
+}
+export async function setGameEdge(on) {
+  if (inTauri) return tauri.core.invoke("set_game_edge", { on });
+  store.set("ul.gameEdge", on ? "1" : "0");
+}
 export async function relaunch() {
   if (inTauri) return tauri.core.invoke("relaunch");
 }

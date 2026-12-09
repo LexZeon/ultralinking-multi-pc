@@ -242,5 +242,7 @@
   "agentAsks": "Your assistant asks for “{level}” access to “{name}”.",
   "agentAsksAll": "Your assistant asks for “{level}” access to all computers.",
   "agentWhy": "“{why}”",
-  "agentAct_requestAccess": "Asked for access"
+  "agentAct_requestAccess": "Asked for access",
+  "prefGameEdge": "Leave at screen edges during games",
+  "prefGameEdgeTip": "Off by default: while a full-screen game is in front, or a game hides or locks the pointer, the keyboard and mouse don't slip off a screen edge to another computer (edge-panning in games keeps working); press Ctrl+Alt+Esc (Ctrl+Option+Esc on a Mac) to go. Full-screen browsers, videos and slideshows are not affected. This computer only"
 }
