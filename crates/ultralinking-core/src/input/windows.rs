@@ -374,7 +374,8 @@ impl Platform for Win {
     }
 
     fn fullscreen_at(&self, x: i32, y: i32) -> bool {
-        fullscreen_at(x, y)
+        // 只拦游戏：全屏的浏览器、视频、PPT 放映照常能从屏边切走
+        fullscreen_at(x, y) && foreground_is_game()
     }
 
     fn edge_blocked(&self) -> bool {
@@ -430,7 +431,13 @@ impl Platform for Win {
         cursor_pos()
     }
 
-    fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
+    fn inject_move(&self, x: i32, y: i32, dx: i32, dy: i32, _buttons: u8) {
+        // 游戏把光标藏起来或锁在窗口里（转视角、FPS）：发相对位移，游戏的原始输入才收得到移动；
+        // 绝对坐标在这种游戏里转不动视角，还会和游戏抢光标位置。办公时照旧用绝对坐标，位置最准
+        if (dx != 0 || dy != 0) && self.edge_blocked() {
+            self.send(&[self.mouse(dx, dy, 0, MOUSEEVENTF_MOVE)]);
+            return;
+        }
         let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
         let (vw, vh) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2)) };
         let nx = ((x - vx) as f64 * 65535.0 / (vw - 1) as f64).round() as i32;
@@ -509,4 +516,86 @@ fn fullscreen_at(x: i32, y: i32) -> bool {
         let m = mi.rcMonitor;
         r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
+}
+
+/// 前台是不是游戏：独占全屏的 Direct3D 程序，或者 Windows 游戏栏认出来的游戏
+/// （HKCU\\System\\GameConfigStore\\Children 里登记的程序，英雄联盟这类常见游戏都在）。
+/// 办公软件、浏览器、播放器不在那张表里，不会被当成游戏
+fn foreground_is_game() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut st = 0;
+        if SHQueryUserNotificationState(&mut st) == 0 && st == QUNS_RUNNING_D3D_FULL_SCREEN {
+            return true;
+        }
+        let w = GetForegroundWindow();
+        if w.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok {
+            return false;
+        }
+        let exe = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+        known_games().iter().any(|g| *g == exe)
+    }
+}
+
+/// 游戏栏登记的游戏（小写的完整路径）。读注册表要几毫秒，一分钟刷新一次
+fn known_games() -> std::sync::Arc<Vec<String>> {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, v)) = c.as_ref() {
+        if t.elapsed() < Duration::from_secs(60) {
+            return v.clone();
+        }
+    }
+    let v = Arc::new(read_game_store());
+    *c = Some((Instant::now(), v.clone()));
+    v
+}
+
+fn read_game_store() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let mut out = Vec::new();
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide("System\\GameConfigStore\\Children").as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return out;
+        }
+        let value = wide("MatchedExeFullPath");
+        for i in 0..4096u32 {
+            let mut name = [0u16; 256];
+            let mut n = name.len() as u32;
+            if RegEnumKeyExW(key, i, name.as_mut_ptr(), &mut n, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            let mut buf = [0u16; 1024];
+            let mut bytes = (buf.len() * 2) as u32;
+            if RegGetValueW(key, name.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut bytes) == 0 {
+                let len = (bytes as usize / 2).saturating_sub(1);
+                let path = String::from_utf16_lossy(&buf[..len]).to_lowercase();
+                if !path.is_empty() {
+                    out.push(path);
+                }
+            }
+        }
+        RegCloseKey(key);
+    }
+    out
 }

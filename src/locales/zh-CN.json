@@ -242,5 +242,7 @@
   "agentAsks": "助手请求「{level}」「{name}」。",
   "agentAsksAll": "助手请求「{level}」所有电脑。",
   "agentWhy": "理由：{why}",
-  "agentAct_requestAccess": "请求授权"
+  "agentAct_requestAccess": "请求授权",
+  "prefGameEdge": "玩游戏时也能从屏边切走",
+  "prefGameEdgeTip": "默认关：全屏游戏里、或者游戏把光标藏起来 / 锁住时，键鼠不会从屏边跑到别的电脑（推屏边拖视角不会被打断），要走按 Ctrl+Alt+Esc（Mac 上 Ctrl+Option+Esc）。全屏的浏览器、视频、PPT 不受影响。只对这台电脑"
 }

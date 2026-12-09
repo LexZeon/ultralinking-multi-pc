@@ -69,6 +69,9 @@ async function init() {
   const pb = $("pref-border");
   pb.checked = await api.getBorderPref();
   pb.addEventListener("change", () => api.setBorderPref(pb.checked));
+  const pg = $("pref-game-edge");
+  pg.checked = await api.getGameEdge();
+  pg.addEventListener("change", () => api.setGameEdge(pg.checked));
   live.init({
     stage,
     mode: () => mode,
@@ -1246,6 +1249,7 @@ async function setupLang() {
   api.onPrefsChanged((p) => {
     if (p.lang && languages()[p.lang] && p.lang !== lang) relang(p.lang);
     if (typeof p.ring === "boolean") $("pref-border").checked = p.ring;
+    if (typeof p.gameEdge === "boolean") $("pref-game-edge").checked = p.gameEdge;
   });
 }
 

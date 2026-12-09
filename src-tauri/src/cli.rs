@@ -307,6 +307,7 @@ pub fn main(args: &[String]) -> i32 {
         ["pair", id, code, "--addr", addr] => pair(id, code, Some(addr)),
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
+        ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),

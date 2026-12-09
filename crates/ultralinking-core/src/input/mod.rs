@@ -137,6 +137,9 @@ pub static ESC_MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 pub static ESC_WATCH: AtomicBool = AtomicBool::new(false);
 /// 最近一次光标顶到通往别的电脑的边时怎么处理的（`status` 里的 edge）：0 没有、1 交出去了、
 /// 2 屏幕刚变过、3 光标被藏起或锁住、4 前台是全屏游戏。EDGE_AT 是那一刻（Unix 毫秒）
+/// 设置「玩游戏时也能从屏边切走」（只存本机，默认关）。关着时，全屏游戏或藏起 / 锁住光标的程序在前台，
+/// 键鼠不会从屏边离开这台电脑——不管键鼠是本机的，还是别的电脑交过来的；要走就按急停键
+pub static GAME_EDGE: AtomicBool = AtomicBool::new(false);
 pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn edge_reason(code: u8) -> &'static str {
@@ -305,6 +308,27 @@ impl Hub {
         }
     }
 
+    /// 键鼠该不该留在这台电脑上：1 可以走；3 光标被藏起或锁住；4 前台是全屏游戏。
+    /// 设置里开了「玩游戏时也能从屏边切走」就总是 1。本机交出去、别的电脑交过来的键鼠离开，都按这个判断
+    pub fn game_holds(&self, x: i32, y: i32) -> u8 {
+        if GAME_EDGE.load(Ordering::Relaxed) {
+            1
+        } else if self.platform.edge_blocked() {
+            3
+        } else if self.fullscreen(x, y) {
+            4
+        } else {
+            1
+        }
+    }
+
+    /// 别的电脑交过来的键鼠推到了本机的屏边：前台在玩游戏就留下（记进诊断），返回 false
+    pub fn may_leave(&self, x: i32, y: i32) -> bool {
+        let why = self.game_holds(x, y);
+        note_edge(if why == 1 { 1 } else { why });
+        why == 1
+    }
+
     /// 光标所在那块屏上是不是全屏游戏。查一次要几毫秒（窗口列表），按屏缓存半秒：
     /// 光标换到另一块屏就重新查，不会拿别的屏的结果
     fn fullscreen(&self, x: i32, y: i32) -> bool {
@@ -351,15 +375,7 @@ impl Hub {
         });
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
         let hit = hit.cloned().filter(|_| {
-            let why = if self.displays_settling() {
-                2
-            } else if self.platform.edge_blocked() {
-                3
-            } else if self.fullscreen(x, y) {
-                4
-            } else {
-                1
-            };
+            let why = if self.displays_settling() { 2 } else { self.game_holds(x, y) };
             note_edge(why);
             why == 1
         });
@@ -466,6 +482,8 @@ pub struct Injector {
     wheel_acc: (i32, i32),
     /// 已经报告过推出边了，等光标往回走或下一次 Enter 再报告
     leaving: bool,
+    /// 相对位移取整后剩下的零头，攒到下一次：游戏里慢慢转视角不丢（缩放 1.25 时每次 1 像素会被吃掉两成）
+    frac: (f64, f64),
 }
 
 /// 推出边：从哪块屏的哪条边、边上的哪个点（系统坐标）
@@ -479,7 +497,7 @@ pub struct Push {
 
 impl Injector {
     pub fn new(p: Arc<dyn Platform>) -> Injector {
-        Injector { p, pos: (0.0, 0.0), buttons: 0, keys: HashSet::new(), wheel_acc: (0, 0), leaving: false }
+        Injector { p, pos: (0.0, 0.0), buttons: 0, keys: HashSet::new(), wheel_acc: (0, 0), leaving: false, frac: (0.0, 0.0) }
     }
 
     pub fn pos(&self) -> (i32, i32) {
@@ -543,7 +561,10 @@ impl Injector {
             }
         }
         let (px, py) = self.pos();
-        self.p.inject_move(px, py, ndx.round() as i32, ndy.round() as i32, self.buttons);
+        let (rx, ry) = (ndx + self.frac.0, ndy + self.frac.1);
+        let (ix, iy) = (rx.round(), ry.round());
+        self.frac = (rx - ix, ry - iy);
+        self.p.inject_move(px, py, ix as i32, iy as i32, self.buttons);
         if push.is_some() {
             self.leaving = true;
         }
@@ -600,6 +621,8 @@ impl Injector {
 
 #[cfg(test)]
 mod tests {
+    /// 改全局设置 GAME_EDGE、读诊断 EDGE_LAST 的测试排着队跑，免得互相干扰
+    static GAME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::virt::{Injected, Virtual};
     use super::*;
 
@@ -640,6 +663,7 @@ mod tests {
 
     #[test]
     fn fullscreen_answer_is_per_screen_and_status_says_why() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // 一块屏上是全屏游戏，另一块屏上不是：缓存不能把前一块屏的结果用到这一块
         let v = Arc::new(Virtual::new(vec![disp("a", 1920, 1080, 0, 0, 1.0), disp("b", 1920, 1080, 1920, 0, 1.0)]));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -674,7 +698,24 @@ mod tests {
     }
 
     #[test]
+    fn game_setting_lets_the_edge_work_in_games() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // 设置里开了「玩游戏时也能从屏边切走」：游戏在前台也照常交出
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        v.fullscreen.store(true, Ordering::Relaxed);
+        assert_eq!(hub.game_holds(1919, 500), 4);
+        assert!(!hub.may_leave(1919, 500), "别的电脑的键鼠在游戏里推屏边也不走");
+        GAME_EDGE.store(true, Ordering::Relaxed);
+        assert_eq!(hub.game_holds(1919, 500), 1);
+        assert!(hub.may_leave(1919, 500));
+        GAME_EDGE.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn fullscreen_app_keeps_keys_local() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // 游戏里把光标推到屏边拖视角，不能把键鼠交给隔壁电脑
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -693,6 +734,7 @@ mod tests {
 
     #[test]
     fn no_handoff_while_a_game_hides_or_locks_the_cursor() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
@@ -707,6 +749,7 @@ mod tests {
 
     #[test]
     fn no_handoff_right_after_the_screens_change() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // 显示器插拔 / 唤醒时系统把光标挪到屏边：不能顺势把键鼠交出去
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

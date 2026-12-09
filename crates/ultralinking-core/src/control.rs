@@ -123,6 +123,10 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
         },
         // 设置：ring（被看/被操控时亮蓝框，默认关）只存本机；lang（界面语言）所有电脑共用
         "setPref" => match (s("key").as_str(), a.get("value")) {
+            ("gameEdge", Some(Value::Bool(on))) => {
+                h.set_game_edge(*on);
+                ok
+            }
             ("ring", Some(v @ Value::Bool(_))) => {
                 h.local_pref("ring", v.clone());
                 ok

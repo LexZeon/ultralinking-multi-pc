@@ -389,6 +389,22 @@ fn show() {
     }
 }
 
+/// 这个安装版本（按可执行文件大小+修改时间认）是不是第一次发现没权限。记在用户数据目录里
+fn first_untrusted_run_of_this_build() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(meta) = std::fs::metadata(&exe) else { return false };
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    let key = format!("{}:{}:{}", exe.display(), meta.len(), mtime);
+    let Some(home) = std::env::var_os("HOME") else { return false };
+    let dir = std::path::Path::new(&home).join("Library/Application Support/dev.ultralinking.multipc");
+    let mark = dir.join("ax-reset");
+    if std::fs::read_to_string(&mark).is_ok_and(|s| s.trim() == key) {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(&mark, key).is_ok()
+}
+
 /// 清掉系统「辅助功能」列表里本应用的条目（不需要管理员权限，只动自己）
 fn reset_own_accessibility() {
     let id = unsafe {
@@ -457,10 +473,12 @@ impl Platform for Mac {
             if !prompt || AXIsProcessTrusted() != 0 {
                 return AXIsProcessTrusted() != 0;
             }
-            // 列表里可能留着旧版本（签名不同）的条目：开关看着是开的，其实对新版本无效，
-            // 用户只能手动删了再加。这里先把本应用的旧条目清掉，系统再弹一次授权框，
-            // 新条目出现在列表里，用户只需打开开关。只影响本应用自己的条目。
-            reset_own_accessibility();
+            // 列表里可能留着旧版本（签名不同）的条目：开关看着是开的，其实对新版本无效。
+            // 以前每次没权限都清一次，用户刚打开的开关会被这一下又关掉（点「允许」/开协同反而先关权限）。
+            // 现在每个安装版本最多清一次，之后只弹框、开设置页，绝不再动用户的开关。
+            if first_untrusted_run_of_this_build() {
+                reset_own_accessibility();
+            }
             let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
             let dict = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
             AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef() as *const c_void) != 0

@@ -215,6 +215,7 @@ struct Shared {
 enum Cmd {
     SetPref(String, serde_json::Value),
     LocalPref(String, serde_json::Value),
+    GameEdge(bool),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
     /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
@@ -275,6 +276,7 @@ impl Handle {
         s.edge = Some(serde_json::json!({
             "last": crate::input::edge_reason(crate::input::EDGE_LAST.load(Relaxed)),
             "at": crate::input::EDGE_AT.load(Relaxed),
+            "gameEdge": crate::input::GAME_EDGE.load(Relaxed),
         }));
         s
     }
@@ -284,6 +286,13 @@ impl Handle {
     /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
         self.shared.lock().unwrap().prefs.clone()
+    }
+    /// 「玩游戏时也能从屏边切走」（只存本机，默认关）
+    pub fn game_edge(&self) -> bool {
+        crate::input::GAME_EDGE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_game_edge(&self, on: bool) {
+        self.cmd(Cmd::GameEdge(on))
     }
     /// 改一项只属于本机的设置（不同步）：转给界面去存、去生效
     pub fn local_pref(&self, key: &str, value: serde_json::Value) {
@@ -644,6 +653,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     // 键鼠采集：钩子线程 → 这里
     let (in_tx, mut in_rx) = unbounded_channel();
     let hub = Hub::new(cfg.platform.clone(), in_tx);
+    crate::input::GAME_EDGE.store(cfg.dir.join("game-edge-on").exists(), std::sync::atomic::Ordering::Relaxed);
     let fwd = ev_tx.clone();
     tokio::spawn(async move {
         while let Some(c) = in_rx.recv().await {
@@ -1502,6 +1512,12 @@ impl Engine {
         match c {
             Cmd::SetCollab(on) => self.set_collab_everywhere(on),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
+            Cmd::GameEdge(on) => {
+                crate::input::GAME_EDGE.store(on, std::sync::atomic::Ordering::Relaxed);
+                let f = self.cfg.dir.join("game-edge-on");
+                let _ = if on { std::fs::write(&f, b"1") } else { std::fs::remove_file(&f) };
+                self.notify(Notice::LocalPref { key: "gameEdge".into(), value: serde_json::Value::Bool(on) });
+            }
             Cmd::SetPref(k, v) => {
                 let rev = now_ms().max(self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0) + 1);
                 if let Some(o) = self.prefs.as_object_mut() {
@@ -1754,7 +1770,7 @@ impl Engine {
         // 低 10 位放本机 id 的一段：两台在同一毫秒里改，也分得出先后，所有电脑结论一致
         let salt = u64::from_str_radix(self.me.id.get(..4).unwrap_or("0"), 16).unwrap_or(0) & 0x3ff;
         self.collab_rev = ((now_ms() << 10) | salt).max(self.collab_rev + 1);
-        self.set_collab(on);
+        self.set_collab(on, true);
         let m = Msg::Collab { on, rev: self.collab_rev };
         for &cid in self.sessions.values() {
             if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= VERSION_COLLAB) {
@@ -1763,11 +1779,12 @@ impl Engine {
         }
     }
 
-    fn set_collab(&mut self, on: bool) {
+    /// prompt：本机用户亲手开的才弹系统授权框；别的电脑同步过来的只检查，不弹框、不动系统设置
+    fn set_collab(&mut self, on: bool, prompt: bool) {
         self.collab = on;
         self.save_settings();
         if on {
-            self.ensure_input(true);
+            self.ensure_input(prompt);
             if self.input_ok {
                 self.cfg.platform.set_active(true);
             }
@@ -1968,7 +1985,7 @@ impl Engine {
                 if rev > self.collab_rev {
                     self.collab_rev = rev;
                     if on != self.collab {
-                        self.set_collab(on);
+                        self.set_collab(on, false);
                         self.notify(Notice::Collab { on });
                     } else {
                         self.save_settings();
@@ -2019,6 +2036,12 @@ impl Engine {
                     return;
                 }
                 if let Some(push) = self.injector.motion(&self.hub.usable_displays(), dx, dy) {
+                    // 这台电脑上在玩游戏（全屏游戏、光标被藏起或锁住）：别的电脑的键鼠推到屏边也不走，
+                    // 不然游戏里推屏边拖视角就回去了。要回去按急停键（设置里可以放开）
+                    if !self.hub.may_leave(push.x, push.y) {
+                        self.injector.stay();
+                        return;
+                    }
                     let sessions = &self.sessions;
                     let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
                     match landing {

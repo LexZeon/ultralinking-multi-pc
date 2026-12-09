@@ -185,6 +185,19 @@ fn shared_prefs(app: AppHandle) -> serde_json::Value {
     engine(&app).map(|e| e.prefs()).unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// 「玩游戏时也能从屏边切走」：只存本机，默认关
+#[tauri::command]
+fn get_game_edge(app: AppHandle) -> bool {
+    engine(&app).is_some_and(|e| e.game_edge())
+}
+
+#[tauri::command]
+fn set_game_edge(app: AppHandle, on: bool) {
+    if let Some(e) = engine(&app) {
+        e.set_game_edge(on);
+    }
+}
+
 #[tauri::command]
 fn set_shared_pref(app: AppHandle, key: String, value: serde_json::Value) {
     if let Some(e) = engine(&app) {
@@ -450,6 +463,9 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
+            Notice::LocalPref { key, value } if key == "gameEdge" => {
+                let _ = h.emit("prefs-changed", serde_json::json!({ "gameEdge": value }));
+            }
             Notice::LocalPref { key, value } if key == "ring" => {
                 let on = value.as_bool().unwrap_or(false);
                 apply_border(&h, on);
@@ -574,6 +590,8 @@ pub fn run() {
             set_border_pref,
             shared_prefs,
             set_shared_pref,
+            get_game_edge,
+            set_game_edge,
             firewall_status,
             fix_firewall,
             request_perm,
