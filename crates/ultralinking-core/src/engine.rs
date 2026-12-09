@@ -687,6 +687,8 @@ struct ProbeRun {
     peer: String,
     /// 连接 → (路径, 发出几个, 往返毫秒)
     paths: HashMap<u64, (String, u32, Vec<f32>)>,
+    /// 主连接上同一个 Ping（TCP、UDP 各一份）最先回来的那份：鼠标位移实际感受到的
+    best: HashMap<u64, f32>,
     reply: tokio::sync::oneshot::Sender<serde_json::Value>,
 }
 
@@ -1132,8 +1134,12 @@ impl Engine {
             Msg::Pong { t } if t & PROBE_BIT != 0 => {
                 let now = self.epoch.elapsed().as_micros() as u64;
                 let ms = now.saturating_sub(t & !PROBE_BIT) as f32 / 1000.0;
-                if let Some(p) = self.probe.as_mut().and_then(|p| p.paths.get_mut(&(conn | UDP_KEY))) {
-                    p.2.push(ms);
+                if let Some(p) = self.probe.as_mut() {
+                    if let Some(e) = p.paths.get_mut(&(conn | UDP_KEY)) {
+                        e.2.push(ms);
+                    }
+                    let b = p.best.entry(t).or_insert(ms);
+                    *b = b.min(ms);
                 }
             }
             _ => {}
@@ -1152,7 +1158,7 @@ impl Engine {
             return;
         }
         self.loop_stats = LoopStats::default();
-        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), reply });
+        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), reply });
         let ev = self.ev_tx.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_millis(5));
@@ -1200,7 +1206,10 @@ impl Engine {
                 j
             })
             .collect();
-        let _ = p.reply.send(serde_json::json!({ "ok": true, "peer": p.peer, "paths": paths, "loop": self.loop_stats, "inject": self.injector.stats }));
+        let sent = main.and_then(|m| paths.iter().find(|j| j["conn"] == m && j["via"] != "udp")).and_then(|j| j["sent"].as_u64()).unwrap_or(0) as u32;
+        let mut best: Vec<f32> = p.best.into_values().collect();
+        let best = summary(&mut best, sent);
+        let _ = p.reply.send(serde_json::json!({ "ok": true, "peer": p.peer, "paths": paths, "best": best, "loop": self.loop_stats, "inject": self.injector.stats }));
     }
 
     /// 处理一个事件，顺便记下慢的（只在超过 4ms 时才格式化名字）
@@ -2443,8 +2452,14 @@ impl Engine {
                 let ms = now.saturating_sub(t & !PROBE_BIT) as f32 / 1000.0;
                 if t & PROBE_BIT == 0 {
                     c.rtt = Some(ms);
-                } else if let Some(p) = self.probe.as_mut().and_then(|p| p.paths.get_mut(&conn)) {
-                    p.2.push(ms);
+                } else if let Some(p) = self.probe.as_mut() {
+                    if let Some(e) = p.paths.get_mut(&conn) {
+                        e.2.push(ms);
+                    }
+                    if self.sessions.get(&p.peer) == Some(&conn) {
+                        let b = p.best.entry(t).or_insert(ms);
+                        *b = b.min(ms);
+                    }
                 }
                 return;
             }
