@@ -93,12 +93,18 @@ async fn open(adapter: Adapter, device: Device, active: Arc<Mutex<HashSet<String
             return Err("subscribeTimeout".into());
         }
     }
+    // Windows 去连时默认的连接间隔偏长（实测来回 70~130 毫秒）：请系统换成「吞吐优先」的短间隔。
+    // 只有 Windows 11 22H2 起才有这个接口；拿不到就照旧。请求对象要一直拿着，丢掉就恢复默认
+    #[cfg(windows)]
+    let fast = fast_link(&dev).await;
     active.lock().unwrap().insert(dev.clone());
     let send: super::SendFn = Box::new(move |pkt| {
         let rx = rx.clone();
         Box::pin(async move { rx.write_without_response(&pkt).await.is_ok() })
     });
     let on_close = Box::new(move || {
+        #[cfg(windows)]
+        drop(fast);
         notify.abort();
         active.lock().unwrap().remove(&dev);
         tokio::spawn(async move {
@@ -106,6 +112,20 @@ async fn open(adapter: Adapter, device: Device, active: Arc<Mutex<HashSet<String
         });
     });
     Ok(bridge(mtu, send, in_rx, on_close))
+}
+
+#[cfg(windows)]
+async fn fast_link(dev: &str) -> Option<(windows::Devices::Bluetooth::BluetoothLEDevice, windows::Devices::Bluetooth::BluetoothLEPreferredConnectionParametersRequest)> {
+    use windows::Devices::Bluetooth::{BluetoothLEDevice, BluetoothLEPreferredConnectionParameters};
+    let d = BluetoothLEDevice::FromIdAsync(&windows::core::HSTRING::from(dev)).ok()?.await.ok()?;
+    let req = d.RequestPreferredConnectionParameters(&BluetoothLEPreferredConnectionParameters::ThroughputOptimized().ok()?);
+    match req {
+        Ok(r) => Some((d, r)),
+        Err(e) => {
+            log::debug!("蓝牙：请求短连接间隔失败（系统可能太旧）：{e}");
+            None
+        }
+    }
 }
 
 fn combine(central_ok: Option<bool>, p: PeripheralState) -> BtState {
