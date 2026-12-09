@@ -61,6 +61,8 @@ struct PendingShot {
     /// 这个大小的帧是界面那一路的旧帧，不要
     skip: Option<(u32, u32)>,
     seen: u32,
+    /// 已经因为第一帧几乎全黑重要过一次
+    retried: bool,
     at: Instant,
     reply: Reply,
 }
@@ -273,7 +275,10 @@ impl Engine {
                 }
             }
         }
-        agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": what, "dev": dev, "name": self.name_of(&dev), "display": d.id, "detail": detail, "ok": true }));
+        // 截图要等画面真的回来才算成功，成功/失败都在那边记
+        if what != "screenshot" {
+            agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": what, "dev": dev, "name": self.name_of(&dev), "display": d.id, "detail": detail, "ok": true }));
+        }
         if need == Level::Control {
             let sys = at.map(|(x, y)| self.agent_to_sys(&dev, &d, x, y));
             self.agent_take(&dev, &d, sys);
@@ -437,7 +442,7 @@ impl Engine {
                 return;
             }
             let Ok(d) = self.agent_display(&dev, Some(&display)) else { return };
-            let (screen, ev) = (self.cfg.screen.clone(), self.ev_tx.clone());
+            let (screen, ev, dir, name) = (self.cfg.screen.clone(), self.ev_tx.clone(), self.cfg.dir.clone(), self.name_of(&dev));
             std::thread::spawn(move || {
                 let v = match screen.capture(&d, want.region, want.max_w, want.max_h) {
                     Ok(s) if s.w > 0 && s.h > 0 => {
@@ -451,6 +456,8 @@ impl Engine {
                     Ok(_) => err("capture", "empty picture"),
                     Err(e) => err("capture", e),
                 };
+                let ok = v["ok"] == true;
+                agent::log(&dir, json!({ "t": now_ms(), "act": "screenshot", "dev": dev, "name": name, "display": display, "detail": { "zoom": zoom }, "ok": ok, "error": if ok { Value::Null } else { v["error"].clone() } }));
                 let _ = reply.send(v);
             });
             return;
@@ -486,7 +493,7 @@ impl Engine {
         let region = want.region;
         self.watching.insert(key, want.clone());
         self.send(&dev, Msg::Watch { display: display.clone(), want });
-        self.agent.shots.push(PendingShot { zoom, space, dev, display, region, prior, skip, seen: 0, at: Instant::now(), reply });
+        self.agent.shots.push(PendingShot { zoom, space, dev, display, region, prior, skip, seen: 0, retried: false, at: Instant::now(), reply });
     }
 
     /// 别的电脑发来一帧：是助手在等的就交给它。返回 true = 这一帧界面不要
@@ -505,8 +512,29 @@ impl Engine {
             }
             return false;
         }
+        // 桌面复制刚建好时偶尔给一张全黑的首帧：小得反常就再要一帧（只要一次）
+        let p = &mut self.agent.shots[i];
+        if !p.retried && (f.jpeg.len() as u64) * 40 < f.w as u64 * f.h as u64 {
+            p.retried = true;
+            p.skip = Some((f.w, f.h));
+            p.seen = 0;
+            let key = (peer.to_string(), display.to_string());
+            if let Some(mut w) = self.watching.get(&key).cloned() {
+                // 宽高都差一个像素：横屏竖屏出来的帧大小都会变，和黑帧分得开
+                w.max_w = if w.max_w % 2 == 0 { w.max_w - 1 } else { w.max_w + 1 };
+                w.max_h = if w.max_h % 2 == 0 { w.max_h - 1 } else { w.max_h + 1 };
+                self.watching.insert(key, w.clone());
+                self.send(peer, Msg::Watch { display: display.to_string(), want: w });
+            }
+            let consume = self.agent.shots[i].prior.is_none();
+            if consume {
+                self.send(peer, Msg::FrameAck { display: display.to_string() });
+            }
+            return consume;
+        }
         let p = self.agent.shots.remove(i);
         let key = (p.dev.clone(), p.display.clone());
+        agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": "screenshot", "dev": p.dev, "name": self.name_of(&p.dev), "display": p.display, "detail": { "zoom": p.zoom }, "ok": true }));
         if p.region.is_none() {
             self.agent.space.insert(key.clone(), (f.w, f.h));
         }

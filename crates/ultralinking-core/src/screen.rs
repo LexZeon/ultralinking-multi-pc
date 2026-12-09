@@ -708,6 +708,8 @@ mod dxgi {
         w: u32,
         h: u32,
         have: bool,
+        /// 还没拿到首帧时试过几次（每次最多等 100 ms，试几次后不再等）
+        tries: u8,
     }
 
     #[derive(Default)]
@@ -806,7 +808,7 @@ mod dxgi {
                             }
                         };
                         let c = desc.DesktopCoordinates;
-                        self.list.push(Dup { rect: (c.left, c.top, c.right, c.bottom), ctx, dev, dup, staging: None, px: Vec::new(), w: 0, h: 0, have: false });
+                        self.list.push(Dup { rect: (c.left, c.top, c.right, c.bottom), ctx, dev, dup, staging: None, px: Vec::new(), w: 0, h: 0, have: false, tries: 0 });
                     }
                 }
             }
@@ -824,15 +826,19 @@ mod dxgi {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut res: Option<IDXGIResource> = None;
                 // 第一次多等一会儿拿到首帧；之后不等，没变化就用旧的
-                let wait = if self.have { 0 } else { 100 };
+                let wait = if self.have || self.tries >= 3 { 0 } else { 100 };
+                if !self.have {
+                    self.tries = self.tries.saturating_add(1);
+                }
                 match self.dup.AcquireNextFrame(wait, &mut info, &mut res) {
                     Ok(()) => {}
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(()),
                     Err(e) => return Err(e),
                 }
                 let out = (|| -> windows::core::Result<()> {
-                    if info.LastPresentTime == 0 && self.have {
-                        return Ok(()); // 只有光标动了
+                    if info.LastPresentTime == 0 {
+                        // 只有光标动了；还没有首帧时这张纹理可能是全黑的，别拿来用（这次退回 GDI）
+                        return Ok(());
                     }
                     let tex: ID3D11Texture2D = res.as_ref().unwrap().cast()?;
                     let mut td = D3D11_TEXTURE2D_DESC::default();
