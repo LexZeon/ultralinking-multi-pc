@@ -80,19 +80,40 @@ CFG
 local_sign() {  # $1 = .app
   # 已经是正式签名（有 Team ID）的安装包就不动
   codesign -dv "$1" 2>&1 | grep -q 'TeamIdentifier=[A-Z0-9]\{10\}' && return 0
-  if ensure_signing && codesign --force --deep --keychain "$SIGN_KC" --sign "$SIGN_NAME" "$1" >/dev/null 2>&1; then
-    say "已用本机固定签名签好（重装后辅助功能授权不会失效）"
-  else
-    say "本机固定签名没成功，用的是临时签名：重装后可能要在「辅助功能」里重新勾选一次"
+  # 自签证书在系统看来「不受信任」（find-identity -v 列不出来），但 codesign 带 --keychain 照样能签；
+  # 用 SHA-1 指定证书，避免按名字找不到。签完必须是「证书」型签名要求，否则明说，不悄悄退回临时签名
+  local sha=""
+  if ensure_signing; then
+    sha="$(security find-certificate -a -c "$SIGN_NAME" -Z "$SIGN_KC" 2>/dev/null | awk '/SHA-1 hash:/{print $3; exit}')"
   fi
+  if [ -n "$sha" ] && codesign --force --deep --keychain "$SIGN_KC" --sign "$sha" --identifier dev.ultralinking.multipc "$1" 2>"$SIGN_DIR/codesign.log" \
+     && codesign -d -r- "$1" 2>&1 | grep -q 'certificate leaf'; then
+    say "已用本机固定签名签好（以后更新，辅助功能和屏幕录制授权都不会失效）"
+    return 0
+  fi
+  say "警告：本机固定签名没成功（详情 $SIGN_DIR/codesign.log），用的是临时签名：更新后要在「辅助功能」里重新勾选一次"
+  return 1
+}
+
+# 以前装的是临时签名（授权绑在那个版本上），换成固定签名后旧授权条目对不上：装之前清掉，
+# 新版第一次打开时干干净净地弹一次授权框，以后更新就不用再管了。只动本应用自己的条目
+old_is_local_signed() {  # $1 = 已装的 .app
+  [ -d "$1" ] && codesign -d -r- "$1" 2>&1 | grep -q 'certificate leaf'
 }
 
 install_app() {  # $1 = 一个 .app 的路径
   say "安装到 $DEST/$APP_NAME.app"
+  local was_stable=0
+  old_is_local_signed "$DEST/$APP_NAME.app" && was_stable=1
   rm -rf "$DEST/$APP_NAME.app"
   cp -R "$1" "$DEST/$APP_NAME.app"
   xattr -dr com.apple.quarantine "$DEST/$APP_NAME.app" 2>/dev/null || true
-  local_sign "$DEST/$APP_NAME.app"
+  if local_sign "$DEST/$APP_NAME.app" && [ "$was_stable" = 0 ]; then
+    for svc in Accessibility ScreenCapture; do
+      /usr/bin/tccutil reset "$svc" dev.ultralinking.multipc >/dev/null 2>&1 || true
+    done
+    say "签名方式换了：第一次打开时请在「辅助功能」（看实时画面还要「屏幕录制」）里重新打开一次，以后更新都不用再开"
+  fi
 }
 
 # 仓库私有期间：用本机已登录的 GitHub 凭据（git 凭据管理器 / 环境变量）读 Release。公开后不需要

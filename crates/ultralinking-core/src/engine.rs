@@ -1770,7 +1770,7 @@ impl Engine {
         // 低 10 位放本机 id 的一段：两台在同一毫秒里改，也分得出先后，所有电脑结论一致
         let salt = u64::from_str_radix(self.me.id.get(..4).unwrap_or("0"), 16).unwrap_or(0) & 0x3ff;
         self.collab_rev = ((now_ms() << 10) | salt).max(self.collab_rev + 1);
-        self.set_collab(on);
+        self.set_collab(on, true);
         let m = Msg::Collab { on, rev: self.collab_rev };
         for &cid in self.sessions.values() {
             if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= VERSION_COLLAB) {
@@ -1779,11 +1779,12 @@ impl Engine {
         }
     }
 
-    fn set_collab(&mut self, on: bool) {
+    /// prompt：本机用户亲手开的才弹系统授权框；别的电脑同步过来的只检查，不弹框、不动系统设置
+    fn set_collab(&mut self, on: bool, prompt: bool) {
         self.collab = on;
         self.save_settings();
         if on {
-            self.ensure_input(true);
+            self.ensure_input(prompt);
             if self.input_ok {
                 self.cfg.platform.set_active(true);
             }
@@ -1984,7 +1985,7 @@ impl Engine {
                 if rev > self.collab_rev {
                     self.collab_rev = rev;
                     if on != self.collab {
-                        self.set_collab(on);
+                        self.set_collab(on, false);
                         self.notify(Notice::Collab { on });
                     } else {
                         self.save_settings();
