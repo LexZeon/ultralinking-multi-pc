@@ -207,7 +207,7 @@ impl Engine {
         self.agent.space.get(&(dev.to_string(), d.id.clone())).copied().unwrap_or_else(|| agent::shot_size(d.width, d.height, agent::SHOT_MAX))
     }
 
-    fn peer_version(&self, dev: &str) -> Option<u16> {
+    pub(super) fn peer_version(&self, dev: &str) -> Option<u16> {
         self.sessions.get(dev).and_then(|c| self.conns.get(c)).map(|c| c.version)
     }
 

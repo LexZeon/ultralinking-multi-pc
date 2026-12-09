@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -15,6 +15,8 @@ pub const VERSION_COLLAB: u16 = 4;
 pub const VERSION_AGENT: u16 = 5;
 /// 从这一版起认 AsciiInput（AI 逐键打字时把输入法临时切到英文）
 pub const VERSION_ASCII: u16 = 6;
+/// 从这一版起认 PointerHere（键盘跟着最后点击的那台电脑走）
+pub const VERSION_KB_FOLLOW: u16 = 7;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -103,6 +105,11 @@ pub enum Msg {
     // —— 版本 ≥ 6 ——
     /// 控制方 → 被控方：AI 要逐键打一段文字，先把输入法切到英文（on），打完切回原来的（off）
     AsciiInput { on: bool },
+
+    // —— 版本 ≥ 7 ——
+    /// 本机的人刚用本机的鼠标点了一下（不是别的电脑注入的）：别的电脑上的键盘应该跟过来，
+    /// 就像一套键盘鼠标接在这台上一样。收到的电脑把自己的键盘交过来（EnterHere + Key），自己的鼠标不动
+    PointerHere,
 }
 
 /// 介绍一台电脑：公钥决定 id（id = 公钥哈希），换不了钥匙就冒充不了
