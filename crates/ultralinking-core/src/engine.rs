@@ -689,6 +689,7 @@ struct ProbeRun {
     paths: HashMap<u64, (String, u32, Vec<f32>)>,
     /// 主连接上同一个 Ping（TCP、UDP 各一份）最先回来的那份：鼠标位移实际感受到的
     best: HashMap<u64, f32>,
+    ticks: u32,
     reply: tokio::sync::oneshot::Sender<serde_json::Value>,
 }
 
@@ -1158,7 +1159,7 @@ impl Engine {
             return;
         }
         self.loop_stats = LoopStats::default();
-        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), reply });
+        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), ticks: 0, reply });
         let ev = self.ev_tx.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_millis(5));
@@ -1179,8 +1180,13 @@ impl Engine {
     fn probe_tick(&mut self) {
         let Some(p) = self.probe.as_mut() else { return };
         let t = self.epoch.elapsed().as_micros() as u64 | PROBE_BIT;
+        p.ticks += 1;
         for cid in [self.sessions.get(&p.peer), self.standby.get(&p.peer)].into_iter().flatten() {
             let Some(c) = self.conns.get(cid) else { continue };
+            // 蓝牙一秒只传得动几十个小包：每 50ms 测一次，不然测的是自己堆出来的队列
+            if c.via.is_bluetooth() && p.ticks % 10 != 1 {
+                continue;
+            }
             let e = p.paths.entry(*cid).or_insert_with(|| (if c.via.is_bluetooth() { "bluetooth".into() } else { "lan".into() }, 0, Vec::new()));
             e.1 += 1;
             let _ = c.tx.send(Msg::Ping { t });
@@ -3279,13 +3285,25 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                 }
             }
         };
-        while let Some(m) = rx.recv().await {
-            if w.queue(&stamp(m)).is_err() {
-                break;
-            }
+        // 连续排着的鼠标位移合成一条（Mv 是累计值，直接留最新的；老版本的 Motion 把位移加起来）：
+        // 路慢时（蓝牙、Wi-Fi 卡了一下）队列不会越积越长，恢复后光标直接到位，而不是几秒钟慢慢追
+        let mut batch: Vec<Msg> = Vec::new();
+        'run: while let Some(m) = rx.recv().await {
+            batch.push(stamp(m));
             while let Ok(m) = rx.try_recv() {
-                if w.queue(&stamp(m)).is_err() {
-                    break;
+                let m = stamp(m);
+                match (batch.last_mut(), m) {
+                    (Some(last @ Msg::Mv { .. }), m @ Msg::Mv { .. }) => *last = m,
+                    (Some(Msg::Motion { dx, dy }), Msg::Motion { dx: x, dy: y }) => {
+                        *dx += x;
+                        *dy += y;
+                    }
+                    (_, m) => batch.push(m),
+                }
+            }
+            for m in batch.drain(..) {
+                if w.queue(&m).is_err() {
+                    break 'run;
                 }
             }
             if w.flush().await.is_err() {
