@@ -41,7 +41,7 @@ And when a computer is not next to you, open **Overview**: every computer's scre
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="docs/images/hero.jpg" alt="The Arrange page with every display at its real size" width="100%"><br><sub><b>🖥️ Arrange like monitors</b><br>Each display at its real physical size; drag it to where it sits on your desk. Displays snap, show guides, and only the ones that touch let the pointer through.</sub></td>
+<td width="50%" valign="top"><img src="docs/images/arrange-en.jpg" alt="The Arrange page with every display at its real size" width="100%"><br><sub><b>🖥️ Arrange like monitors</b><br>Each display at its real physical size; drag it to where it sits on your desk. Displays snap, show guides, and only the ones that touch let the pointer through.</sub></td>
 <td width="50%" valign="top"><img src="docs/images/overview-en.jpg" alt="Overview: live pictures of every computer, and a note that the keyboard and mouse are now on the MacBook Pro" width="100%"><br><sub><b>🗺️ Overview, live</b><br>Every computer on one map, touching or not, showing what it shows right now. Click Control and the keyboard and mouse go there.</sub></td>
 </tr>
 <tr>
