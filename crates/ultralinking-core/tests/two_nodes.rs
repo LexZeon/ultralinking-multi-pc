@@ -856,6 +856,35 @@ async fn agent_sees_and_operates_another_computer() {
     assert!(log.contains(&Injected::Move { x: 1400, y: 875 }), "截图 (700,437.5) = B 的 (1400,875)：{log:?}");
     assert!(log.contains(&Injected::Button { b: 0, down: true }));
     assert!(log.contains(&Injected::Key { hid: keymap::L_GUI, down: true }), "{log:?}");
+    ask(op(AgentOp::Key { hid: 0x04, down: false })).await;
+    ask(op(AgentOp::Key { hid: keymap::L_GUI, down: false })).await;
+
+    // 打字 = 真按键：输入法先切英文，逐键按下抬起（大写带 Shift），打完切回；键盘上没有的字拒绝
+    assert_eq!(ask(op(AgentOp::Ascii(true))).await["ok"], true);
+    assert_eq!(ask(op(AgentOp::Text("Hi".into()))).await["ok"], true);
+    assert_eq!(ask(op(AgentOp::Ascii(false))).await["ok"], true);
+    until("B 切回输入法", || b.v.log().contains(&Injected::Ascii(false))).await;
+    let log = b.v.log();
+    let from = log.iter().position(|e| *e == Injected::Ascii(true)).expect("先切英文");
+    let typed: Vec<_> = log[from..].iter().filter(|e| matches!(e, Injected::Key { .. } | Injected::Ascii(_))).cloned().collect();
+    assert_eq!(
+        typed,
+        vec![
+            Injected::Ascii(true),
+            Injected::Key { hid: keymap::L_SHIFT, down: true },
+            Injected::Key { hid: 0x0B, down: true },
+            Injected::Key { hid: 0x0B, down: false },
+            Injected::Key { hid: keymap::L_SHIFT, down: false },
+            Injected::Key { hid: 0x0C, down: true },
+            Injected::Key { hid: 0x0C, down: false },
+            Injected::Ascii(false),
+        ]
+    );
+    assert_eq!(ask(op(AgentOp::Text("你好".into()))).await["error"], "notOnKeyboard");
+    // 相对移动和真鼠标一样走 Motion
+    let before = b.v.log().len();
+    assert_eq!(ask(op(AgentOp::Motion { dx: 30.0, dy: 0.0 })).await["ok"], true);
+    until("B 收到相对移动", || b.v.log()[before..].iter().any(|e| matches!(e, Injected::Move { .. }))).await;
     until("B 知道是 AI 在操作", || b.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::AgentHere { by: Some(by) } if by == "A"))).await;
     assert!(a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::AgentDriving { name: Some(nm), local: false, .. } if nm == "B")));
     // 别的电脑不让操作（逐台）

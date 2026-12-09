@@ -12,6 +12,8 @@ pub enum Injected {
     Button { b: u8, down: bool },
     Wheel { dx: i32, dy: i32 },
     Key { hid: u16, down: bool },
+    /// 输入法临时切英文 / 切回
+    Ascii(bool),
 }
 
 pub struct Virtual {
@@ -175,6 +177,9 @@ impl Platform for Virtual {
     }
     fn inject_wheel(&self, dx: i32, dy: i32) {
         self.push(Injected::Wheel { dx, dy });
+    }
+    fn ascii_input(&self, on: bool) {
+        self.push(Injected::Ascii(on));
     }
     fn inject_key(&self, hid: u16, down: bool, _held: &HashSet<u16>) {
         self.push(Injected::Key { hid, down });

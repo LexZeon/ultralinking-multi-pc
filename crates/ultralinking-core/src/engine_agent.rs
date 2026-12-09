@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::agent::{self, Access, Level};
-use crate::proto::VERSION_AGENT;
+use crate::proto::{VERSION_AGENT, VERSION_ASCII};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
@@ -24,8 +24,14 @@ pub enum AgentOp {
     Wheel { dx: i32, dy: i32 },
     /// USB HID 键码，按那台电脑上的实际键（⌘ 就是 ⌘，不做 Mac/Windows 对调）
     Key { hid: u16, down: bool },
-    /// 打一段文字：能粘贴就粘贴（中文、表情都行，输入法不捣乱），旧版对方退回逐键打 ASCII
+    /// 打一段文字：逐个键按下、抬起，和真键盘一样（只限键盘上有的字符）
     Text(String),
+    /// 打字前后：把那台的输入法临时切到英文 / 切回原来的
+    Ascii(bool),
+    /// 粘贴一段文字（辅助：中文、表情这些键盘上没有的字）
+    Paste(String),
+    /// 鼠标相对移动（逻辑点），和真鼠标一样；游戏里转视角用它
+    Motion { dx: f32, dy: f32 },
 }
 
 pub enum AgentCmd {
@@ -80,6 +86,8 @@ pub struct AgentState {
     clip_waits: Vec<(String, Reply, Instant)>,
     /// 被控方：AI 正经由这台电脑操作本机
     pub(super) here: Option<String>,
+    /// 本机的输入法被 AI 打字临时切成了英文，还没切回
+    pub(super) ascii: bool,
 }
 
 impl AgentState {
@@ -396,6 +404,49 @@ impl Engine {
                 }
             }
             AgentOp::Text(text) => {
+                if let Some(c) = text.chars().find(|c| *c != '\r' && agent::char_hid(*c).is_none()) {
+                    return err("notOnKeyboard", format!("{c:?} is not a key on the keyboard; type_text presses real keys only. Use paste_text for Chinese, emoji and other characters"));
+                }
+                for c in text.chars().filter(|c| *c != '\r') {
+                    let Some((hid, shift)) = agent::char_hid(c) else { continue };
+                    let mut press = |hid: u16, down: bool| {
+                        if local {
+                            self.injector.key(hid, down);
+                        } else {
+                            self.send(&dev, Msg::Key { hid, down });
+                        }
+                    };
+                    if shift {
+                        press(keymap::L_SHIFT, true);
+                    }
+                    press(hid, true);
+                    press(hid, false);
+                    if shift {
+                        press(keymap::L_SHIFT, false);
+                    }
+                }
+            }
+            AgentOp::Ascii(on) => {
+                if local {
+                    if self.agent.ascii != on {
+                        self.agent.ascii = on;
+                        self.cfg.platform.ascii_input(on);
+                    }
+                } else if self.peer_version(&dev).is_some_and(|v| v >= VERSION_ASCII) {
+                    self.send(&dev, Msg::AsciiInput { on });
+                }
+            }
+            AgentOp::Motion { dx, dy } => {
+                if local {
+                    let displays = self.hub.usable_displays();
+                    if self.injector.motion(&displays, dx, dy).is_some() {
+                        self.injector.stay();
+                    }
+                } else {
+                    self.send(&dev, Msg::Motion { dx, dy });
+                }
+            }
+            AgentOp::Paste(text) => {
                 if local {
                     if let Some(c) = &self.clip {
                         let _ = c.send(ClipReq::Paste { text, mac: self.me.os == "macos" });
@@ -670,6 +721,13 @@ impl Engine {
                 }
             }
             Msg::ClipboardText { text } => self.agent_clip_text(&peer, text),
+            Msg::AsciiInput { on } => {
+                let mine = self.collab && self.controlled_by.as_deref() == Some(&peer);
+                if (mine || !on) && self.agent.ascii != on {
+                    self.agent.ascii = on;
+                    self.cfg.platform.ascii_input(on);
+                }
+            }
             _ => {}
         }
     }
@@ -680,6 +738,11 @@ impl Engine {
 
     fn agent_here_changed(&mut self) {
         let by = self.agent.here.as_ref().map(|p| self.name_of(p));
+        if by.is_none() && self.agent.ascii {
+            // AI 走了，输入法还没切回：切回去
+            self.agent.ascii = false;
+            self.cfg.platform.ascii_input(false);
+        }
         if by.is_some() {
             self.hub.set_esc_watch(true);
         } else if self.view_ctl.is_none() && self.view_armed.is_none() && self.agent.ctl.is_none() {

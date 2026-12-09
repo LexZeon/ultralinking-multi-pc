@@ -2149,7 +2149,7 @@ impl Engine {
                 self.watching.remove(&(peer.clone(), display.clone()));
                 self.notify(Notice::WatchError { dev: peer, display, reason });
             }
-            m @ (Msg::Agent { .. } | Msg::AgentStop | Msg::EnterHere | Msg::Paste { .. } | Msg::ClipboardGet | Msg::ClipboardText { .. }) => self.agent_msg(peer, m),
+            m @ (Msg::Agent { .. } | Msg::AgentStop | Msg::EnterHere | Msg::Paste { .. } | Msg::ClipboardGet | Msg::ClipboardText { .. } | Msg::AsciiInput { .. }) => self.agent_msg(peer, m),
             Msg::Hello { .. } | Msg::PairShowing | Msg::PairSpake(_) | Msg::PairConfirm(_) | Msg::PairResult { .. } => {}
         }
     }

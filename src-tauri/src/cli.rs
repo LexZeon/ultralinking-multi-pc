@@ -33,6 +33,8 @@
 //!   ultralinking agent scroll <id|名字> up|down|left|right [格数]
 //!   ultralinking agent key <id|名字> <组合键>           比如 ctrl+c、primary+s、enter
 //!   ultralinking agent type <id|名字> <文字>
+//!   ultralinking agent paste <id|名字> <文字>      （剪贴板粘贴：中文、表情）
+//!   ultralinking agent nudge <id|名字> <dx> <dy>  （鼠标相对移动，游戏里转视角）
 //!   ultralinking agent do <id|名字> <动作 JSON>         比如 '{"action":"click","x":700,"y":400}'（PowerShell 5 会吃掉引号，用上面的写法更省事）
 //!   ultralinking agent clip <id|名字> [文字]            读（不给文字）/ 写那台的剪贴板
 //!   ultralinking agent end                             把那台的键鼠马上还回去
@@ -340,6 +342,11 @@ pub fn main(args: &[String]) -> i32 {
         }
         ["agent", "key", id, keys] => live("agentAct", serde_json::json!({ "id": id, "action": "key", "keys": keys })),
         ["agent", "type", id, text @ ..] if !text.is_empty() => live("agentAct", serde_json::json!({ "id": id, "action": "type", "text": text.join(" ") })),
+        ["agent", "paste", id, text @ ..] if !text.is_empty() => live("agentAct", serde_json::json!({ "id": id, "action": "paste", "text": text.join(" ") })),
+        ["agent", "nudge", id, dx, dy] => match (dx.parse::<f64>(), dy.parse::<f64>()) {
+            (Ok(dx), Ok(dy)) => live("agentAct", serde_json::json!({ "id": id, "action": "move_by", "dx": dx, "dy": dy })),
+            _ => usage(),
+        },
         ["agent", "log", rest @ ..] => live("agentLog", serde_json::json!({ "n": rest.first().and_then(|n| n.parse::<u64>().ok()).unwrap_or(30) })),
         ["agent", "end"] => live("agentEnd", serde_json::json!({})),
         ["agent", "clip", id] => live("agentClipboard", serde_json::json!({ "id": id })),

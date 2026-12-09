@@ -545,6 +545,11 @@ impl Platform for Mac {
         unsafe { CGCursorIsVisible() == 0 }
     }
 
+    fn ascii_input(&self, on: bool) {
+        // 输入法接口只能在主线程用
+        dispatch2::DispatchQueue::main().exec_async(move || tis::ascii(on));
+    }
+
     fn warp(&self, x: i32, y: i32) {
         unsafe {
             CGWarpMouseCursorPosition(CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 });
@@ -746,5 +751,55 @@ fn fullscreen_at(x: f64, y: f64) -> bool {
         }
         CFRelease(list);
         full
+    }
+}
+
+/// AI 逐键打字时把输入法临时切到英文（ABC 之类能打 ASCII 的键盘），打完切回原来的（拼音等）
+mod tis {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
+        fn TISCopyCurrentASCIICapableKeyboardInputSource() -> *const c_void;
+        fn TISSelectInputSource(src: *const c_void) -> i32;
+    }
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFEqual(a: *const c_void, b: *const c_void) -> u8;
+    }
+
+    /// 切之前的输入法（已 retain，存成整数）
+    static SAVED: Mutex<Option<usize>> = Mutex::new(None);
+
+    pub fn ascii(on: bool) {
+        let mut saved = SAVED.lock().unwrap();
+        unsafe {
+            if on {
+                if saved.is_some() {
+                    return;
+                }
+                let cur = TISCopyCurrentKeyboardInputSource();
+                let abc = TISCopyCurrentASCIICapableKeyboardInputSource();
+                if cur.is_null() || abc.is_null() || CFEqual(cur, abc) != 0 {
+                    // 本来就是英文键盘
+                    if !cur.is_null() {
+                        CFRelease(cur);
+                    }
+                    if !abc.is_null() {
+                        CFRelease(abc);
+                    }
+                    return;
+                }
+                TISSelectInputSource(abc);
+                CFRelease(abc);
+                *saved = Some(cur as usize);
+            } else if let Some(cur) = saved.take() {
+                let cur = cur as *const c_void;
+                TISSelectInputSource(cur);
+                CFRelease(cur);
+            }
+        }
     }
 }

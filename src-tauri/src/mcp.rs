@@ -48,7 +48,9 @@ fn tools() -> Value {
         tool("drag", "Press at (x, y), move to (to_x, to_y) and release (screenshot pixels): move windows, select text, drag files.", json!({ "computer": computer.clone(), "screen": screen.clone(), "x": num.clone(), "y": num.clone(), "to_x": num.clone(), "to_y": num.clone(), "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" } }), &["computer", "x", "y", "to_x", "to_y"]),
         tool("scroll", "Scroll on that computer, optionally after moving the pointer to (x, y).", json!({ "computer": computer.clone(), "screen": screen.clone(), "x": num.clone(), "y": num.clone(), "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3, "description": "Wheel notches" } }), &["computer", "direction"]),
         tool("press_keys", "Press a key or shortcut on that computer, e.g. \"enter\", \"ctrl+c\", \"cmd+space\", \"alt+tab\", \"primary+s\" (primary = ⌘ on a Mac, Ctrl elsewhere). Keys are the real keys of THAT computer. Names: ctrl, shift, alt/option, cmd/win, enter, esc, tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1–f24, letters, digits, punctuation.", json!({ "computer": computer.clone(), "keys": { "type": "string" }, "repeat": { "type": "integer", "minimum": 1, "maximum": 50, "default": 1 } }), &["computer", "keys"]),
-        tool("type_text", "Type text into whatever has focus on that computer. Any language works (it is pasted, so input methods don't interfere, and the clipboard is put back afterwards). Click the field first.", json!({ "computer": computer.clone(), "text": { "type": "string" } }), &["computer", "text"]),
+        tool("type_text", "Type text on that computer by pressing real keys, one key down and up per character, exactly like a keyboard plugged into it (works in games and apps that ignore paste). Only characters on a US keyboard; a Chinese or Japanese input method is switched to English while typing and back afterwards. For Chinese, emoji and other characters use paste_text. Click the field first.", json!({ "computer": computer.clone(), "text": { "type": "string" } }), &["computer", "text"]),
+        tool("paste_text", "Put text into whatever has focus on that computer through the clipboard (presses paste, then puts the clipboard back). For text type_text can't press: Chinese, emoji, any language.", json!({ "computer": computer.clone(), "text": { "type": "string" } }), &["computer", "text"]),
+        tool("move_mouse_by", "Move the mouse on that computer by (dx, dy) points, like pushing a real mouse: relative movement, so games turn the camera. Positive dx = right, positive dy = down.", json!({ "computer": computer.clone(), "dx": num.clone(), "dy": num.clone() }), &["computer", "dx", "dy"]),
         tool("read_clipboard", "Read the text on that computer's clipboard. Needs 'control' access.", json!({ "computer": computer.clone() }), &["computer"]),
         tool("write_clipboard", "Put text on that computer's clipboard. Needs 'control' access.", json!({ "computer": computer.clone(), "text": { "type": "string" } }), &["computer", "text"]),
         tool("done_operating", "Hand the keyboard and mouse back to the person right away (otherwise this happens after 10 seconds without actions).", json!({}), &[]),
@@ -141,7 +143,7 @@ fn route(name: &str, a: &Value) -> Result<(&'static str, Value), String> {
         }
         "read_clipboard" => ("agentClipboard", json!({ "id": computer(a)? })),
         "write_clipboard" => ("agentClipboard", json!({ "id": computer(a)?, "text": s("text")? })),
-        "click" | "move_pointer" | "drag" | "scroll" | "press_keys" | "type_text" => {
+        "click" | "move_pointer" | "drag" | "scroll" | "press_keys" | "type_text" | "paste_text" | "move_mouse_by" => {
             let action = match name {
                 "click" => match a.get("clicks").and_then(Value::as_u64).unwrap_or(1) {
                     2 => "double_click",
@@ -152,10 +154,12 @@ fn route(name: &str, a: &Value) -> Result<(&'static str, Value), String> {
                 "drag" => "drag",
                 "scroll" => "scroll",
                 "press_keys" => "key",
+                "paste_text" => "paste",
+                "move_mouse_by" => "move_by",
                 _ => "type",
             };
             let mut v = json!({ "id": computer(a)?, "action": action });
-            copy(a, &mut v, &["screen:display", "x", "y", "to_x", "to_y", "button", "direction", "amount", "keys", "repeat", "text"]);
+            copy(a, &mut v, &["screen:display", "x", "y", "to_x", "to_y", "button", "direction", "amount", "keys", "repeat", "text", "dx", "dy"]);
             ("agentAct", v)
         }
         _ => return Err(format!("unknown tool {name}")),
@@ -208,7 +212,7 @@ fn handle(msg: &Value) -> Option<Value> {
                 "protocolVersion": if asked < "2024-11-05" { PROTOCOL } else { asked },
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "ultralinking", "title": "UltraLinking Multi PC", "version": crate::cli::build_tag() },
-                "instructions": "Controls UltraLinking Multi PC on this computer: list and pair computers, arrange their screens, turn shared keyboard and mouse on or off. Through this one computer you can also see and operate every connected computer (screenshot, click, drag, scroll, press_keys, type_text, clipboard), whatever their arrangement, if the person allowed it (agent_access; only they can change it, in the panel; request_access opens it for them). Work in a loop: screenshot, act, screenshot again. Pairing codes appear only on the other computer's screen: ask the person to read them, never guess. Only pair or control computers the person asked for.",
+                "instructions": "Controls UltraLinking Multi PC on this computer: list and pair computers, arrange their screens, turn shared keyboard and mouse on or off. Through this one computer you can also see and operate every connected computer (screenshot, click, drag, scroll, press_keys, type_text, move_mouse_by, clipboard); keys and mouse arrive as real input, the same as a keyboard and mouse plugged into it, whatever their arrangement, if the person allowed it (agent_access; only they can change it, in the panel; request_access opens it for them). Work in a loop: screenshot, act, screenshot again. Pairing codes appear only on the other computer's screen: ask the person to read them, never guess. Only pair or control computers the person asked for.",
             })
         }
         "ping" => json!({}),

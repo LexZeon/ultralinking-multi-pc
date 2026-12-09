@@ -43,7 +43,8 @@ irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts
 - **看得见**：助手在操作哪台，那台四周亮框、顶上写「“X”上的 AI 助手正在操作本机」，不管蓝框开关开没开；助手所在的电脑顶上也写着它在操作哪台。10 秒没动作就把键鼠还回去。
 - **急停**：在助手所在的电脑或被操作的那台按 Ctrl+Alt+Esc（Mac ⌃⌥⎋），立刻停下，所有「操作」授权降为「只看」，要你重新打开。
 - **日志**：每次截屏和操作（包括被拒的和原因）都记在本机 `agent-log.jsonl`（打字只记字数，不记内容），面板里能看最近几条，`ultralinking agent log` 看更多。
-- MCP 工具：`request_access`、`screenshot`、`click`、`move_pointer`、`drag`、`scroll`、`press_keys`、`type_text`、`read_clipboard`、`write_clipboard`、`done_operating`、`agent_access`。坐标是那块屏最近一张截图里的像素（长边最多 1400）。
+- MCP 工具：`request_access`、`screenshot`、`click`、`move_pointer`、`drag`、`scroll`、`press_keys`、`type_text`、`paste_text`、`move_mouse_by`、`read_clipboard`、`write_clipboard`、`done_operating`、`agent_access`。坐标是那块屏最近一张截图里的像素（长边最多 1400）。
+- 键鼠和人用的跨屏键鼠走同一条路，就像那台电脑接了键盘鼠标：`press_keys` 按真实快捷键；`type_text` 逐键按下抬起（只限键盘上的字符，中文/日文输入法打字时临时切英文、打完切回）；`move_mouse_by` 相对移动，游戏里能转视角；中文、表情等用 `paste_text`（剪贴板粘贴，用完还原）。
 - 要开着协同模式（它是所有电脑一起的总开关）。
 - 读剪贴板、粘贴文字、「AI 正在操作」提示和对方急停需要两边都是这一版；旧版的电脑只能截屏、点按、打英文。
 

@@ -73,6 +73,8 @@ pub trait Platform: Send + Sync + 'static {
     }
     /// 把本机光标移到 (x, y)（不交出控制）。用来把光标挡在「给别的电脑用」的屏外
     fn warp(&self, _x: i32, _y: i32) {}
+    /// on：把前台的输入法临时切到英文（中文/日文输入法不再把字母当拼音），记下原来的；off：切回原来的
+    fn ascii_input(&self, _on: bool) {}
     /// 现在不该从屏边交出键鼠：前台程序把光标藏起来了或者锁在窗口里（全屏游戏、绘图软件拖动时）。
     /// 只在光标顶到通往别的电脑的边时才问，不影响平时的开销
     fn edge_blocked(&self) -> bool {

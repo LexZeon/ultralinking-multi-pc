@@ -341,6 +341,11 @@ impl Platform for Win {
         }
     }
 
+    fn ascii_input(&self, on: bool) {
+        // 不在引擎线程里等别的程序回消息（它卡住时最多等 150 ms × 几次）
+        std::thread::spawn(move || ime::ascii(on));
+    }
+
     fn set_esc_hotkey(&self, on: bool) {
         let tid = HOOK_TID.load(Ordering::Acquire);
         if tid != 0 {
@@ -598,4 +603,57 @@ fn read_game_store() -> Vec<String> {
         RegCloseKey(key);
     }
     out
+}
+
+/// AI 逐键打字时把前台窗口的输入法临时切到英文（微软拼音等：去掉「中文」转换模式；日文等：关掉输入法），打完恢复。
+/// 和输入法自带的 Shift 切换效果一样，只是不用猜现在是中还是英
+mod ime {
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK};
+
+    const WM_IME_CONTROL: u32 = 0x0283;
+    const IMC_GETCONVERSIONMODE: usize = 0x0001;
+    const IMC_SETCONVERSIONMODE: usize = 0x0002;
+    const IMC_GETOPENSTATUS: usize = 0x0005;
+    const IMC_SETOPENSTATUS: usize = 0x0006;
+    const IME_CMODE_NATIVE: isize = 0x0001;
+
+    /// 切之前的样子：输入法窗口（存成整数）、转换模式、开关
+    static SAVED: Mutex<Option<(usize, isize, isize)>> = Mutex::new(None);
+
+    fn ctl(w: HWND, cmd: usize, val: isize) -> Option<isize> {
+        let mut out: usize = 0;
+        let ok = unsafe { SendMessageTimeoutW(w, WM_IME_CONTROL, cmd, val, SMTO_ABORTIFHUNG | SMTO_BLOCK, 150, &mut out) };
+        (ok != 0).then_some(out as isize)
+    }
+
+    pub fn ascii(on: bool) {
+        let mut saved = SAVED.lock().unwrap();
+        if on {
+            if saved.is_some() {
+                return;
+            }
+            let ime = unsafe { ImmGetDefaultIMEWnd(GetForegroundWindow()) };
+            if ime.is_null() {
+                return;
+            }
+            let (Some(mode), Some(open)) = (ctl(ime, IMC_GETCONVERSIONMODE, 0), ctl(ime, IMC_GETOPENSTATUS, 0)) else { return };
+            if open == 0 || mode & IME_CMODE_NATIVE == 0 {
+                return; // 本来就是英文
+            }
+            ctl(ime, IMC_SETCONVERSIONMODE, mode & !IME_CMODE_NATIVE);
+            // 有的输入法（日文）不认转换模式，只能整个关掉
+            if ctl(ime, IMC_GETCONVERSIONMODE, 0).is_some_and(|m| m & IME_CMODE_NATIVE != 0) {
+                ctl(ime, IMC_SETOPENSTATUS, 0);
+            }
+            log::debug!("输入法临时切到英文（原转换模式 {mode:#x}）");
+            *saved = Some((ime as usize, mode, open));
+        } else if let Some((ime, mode, open)) = saved.take() {
+            let ime = ime as HWND;
+            ctl(ime, IMC_SETOPENSTATUS, open);
+            ctl(ime, IMC_SETCONVERSIONMODE, mode);
+        }
+    }
 }

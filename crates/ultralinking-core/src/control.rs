@@ -319,7 +319,8 @@ async fn agent_act(h: &Handle, id: String, display: Option<String>, a: &Value) -
     }
     let mut detail = json!({});
     match action.as_str() {
-        "type" => detail = json!({ "chars": a.get("text").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0) }),
+        "type" | "paste" => detail = json!({ "chars": a.get("text").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0) }),
+        "move_by" => detail = json!({ "dx": num(a, "dx"), "dy": num(a, "dy") }),
         "key" => detail = json!({ "keys": a.get("keys") }),
         _ => {
             if let Some((x, y)) = at {
@@ -438,16 +439,53 @@ async fn agent_act(h: &Handle, id: String, display: Option<String>, a: &Value) -
             }
         }
         "type" => {
+            // 真按键：一个字符一次按下、抬起，和接在那台电脑上的键盘一样
             let text = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
             if text.is_empty() {
                 return json!({ "ok": false, "error": "text is empty" });
             }
-            run!(AgentOp::Text(text));
+            if let Some(c) = text.chars().find(|c| *c != '\r' && crate::agent::char_hid(*c).is_none()) {
+                return json!({ "ok": false, "error": "notOnKeyboard", "hint": format!("{c:?} is not a key on the keyboard; type_text presses real keys only. Use paste_text for Chinese, emoji and other characters") });
+            }
+            // 中文/日文输入法开着时字母会变成拼音：先临时切到英文，打完切回
+            run!(AgentOp::Ascii(true));
+            pause(80).await;
+            let chars: Vec<char> = text.chars().collect();
+            let mut res = json!({ "ok": true });
+            for chunk in chars.chunks(32) {
+                res = ask(h, op(AgentOp::Text(chunk.iter().collect()))).await;
+                if res["ok"] != true {
+                    break;
+                }
+                pause(20 + 6 * chunk.len() as u64).await;
+            }
+            // 等对方把键都送进程序再切回输入法，不然最后几个键会被当成拼音
+            pause(150).await;
+            let _ = ask(h, op(AgentOp::Ascii(false))).await;
+            if res["ok"] != true {
+                return res;
+            }
+        }
+        "paste" => {
+            let text = a.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            if text.is_empty() {
+                return json!({ "ok": false, "error": "text is empty" });
+            }
+            run!(AgentOp::Paste(text));
             // 粘贴在对方那边异步完成：等它按完粘贴键再回，助手接着截屏才看得到字
             pause(250).await;
         }
+        "move_by" => {
+            // 相对移动，和真鼠标一样（游戏里转视角）；分几步走，每步不超过 40 点
+            let (dx, dy) = (num(a, "dx").unwrap_or(0.0), num(a, "dy").unwrap_or(0.0));
+            let steps = ((dx.abs().max(dy.abs()) / 40.0).ceil() as u32).clamp(1, 200);
+            for _ in 0..steps {
+                run!(AgentOp::Motion { dx: (dx / steps as f64) as f32, dy: (dy / steps as f64) as f32 });
+                pause(8).await;
+            }
+        }
         _ => {
-            return json!({ "ok": false, "error": "unknownAction", "hint": "move, click, double_click, triple_click, right_click, middle_click, mouse_down, mouse_up, drag, scroll, key, type" });
+            return json!({ "ok": false, "error": "unknownAction", "hint": "move, move_by, click, double_click, triple_click, right_click, middle_click, mouse_down, mouse_up, drag, scroll, key, type, paste" });
         }
     }
     json!({ "ok": true, "id": dev, "display": disp, "space": begin["space"] })
