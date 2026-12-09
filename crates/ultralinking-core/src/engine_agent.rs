@@ -274,6 +274,10 @@ impl Engine {
             if !local && !self.sessions.contains_key(&dev) {
                 return err("offline", format!("{} is offline", self.name_of(&dev)));
             }
+            if local && !self.collab {
+                // 协同关着时本机的键鼠注入没启动
+                return err("collabOff", "shared control is off; ask the person whether to turn it on (set_collaboration)");
+            }
             if local && !self.input_ok {
                 return err("permission", "this computer has not given UltraLinking permission to control the keyboard and mouse");
             }
