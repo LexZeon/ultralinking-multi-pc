@@ -36,11 +36,13 @@ pub(super) struct FilesState {
     pub out: HashMap<u64, String>,
     /// 最近的传输（`ultralinking transfers`、界面）
     pub recent: Vec<serde_json::Value>,
+    /// 拖放每一步的诊断（status.drag），远程排查用
+    pub trace: std::collections::VecDeque<String>,
 }
 
 impl FilesState {
     pub fn new() -> FilesState {
-        FilesState { reg: files::Registry::new(), incoming: None, out: HashMap::new(), recent: Vec::new() }
+        FilesState { reg: files::Registry::new(), incoming: None, out: HashMap::new(), recent: Vec::new(), trace: std::collections::VecDeque::new() }
     }
 }
 
@@ -55,6 +57,20 @@ fn label(offer: &DragOffer) -> String {
 }
 
 impl Engine {
+    /// 记一步拖放诊断（带时间），平台代码记下的那一步也一并收进来
+    pub(super) fn dtrace(&mut self, what: impl AsRef<str>) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000_000).unwrap_or(0);
+        let note = std::mem::take(&mut *crate::input::DRAG_NOTE.lock().unwrap());
+        let tr = &mut self.files.trace;
+        if !note.is_empty() {
+            tr.push_back(format!("{t} {note}"));
+        }
+        tr.push_back(format!("{t} {}", what.as_ref()));
+        while tr.len() > 16 {
+            tr.pop_front();
+        }
+    }
+
     pub(super) fn files_sync_trusted(&self) {
         self.files.reg.set_trusted(self.trusted.keys().cloned());
     }
@@ -158,6 +174,7 @@ impl Engine {
         let ok = self.cfg.platform.drag_source(paths.clone(), x, y, Box::new(move |dropped| {
             let _ = tx.send(Ev::DragEnded { id, dropped });
         }));
+        self.dtrace(format!("DragIn {id}: source window at {x},{y} {}, files {}", if ok { "ok" } else { "FAILED" }, if ready { "local" } else { "fetching" }));
         if !ok {
             if let Some(dl) = dl {
                 dl.cancel();
@@ -181,6 +198,12 @@ impl Engine {
     fn take_drag_here(&mut self, local: bool) -> Option<DragOffer> {
         let carried = self.files.incoming.as_ref().filter(|i| i.session && i.local == local && i.overview.is_none()).map(|i| i.offer.clone());
         let probe = self.cfg.platform.drag_probe();
+        let what = match (&carried, &probe) {
+            (Some(o), _) => format!("edge: carrying offer {}", o.id),
+            (None, DragProbe::Drag(p)) => format!("edge: probe found {} files", p.len()),
+            (None, DragProbe::None) => "edge: probe found no file drag".into(),
+        };
+        self.dtrace(what);
         let offer = match (carried, probe) {
             (Some(o), _) => {
                 // 本机拖着的本来就是别处来的文件：照原样交下去（下一台直接从来源取），本机不再取
@@ -204,6 +227,7 @@ impl Engine {
         if !self.hub.is_down(0) {
             return;
         }
+        self.dtrace("crossed with left button down");
         let Some(offer) = self.take_drag_here(true) else { return };
         let Focus::Remote { peer, .. } = &self.focus else { return };
         let peer = peer.clone();
@@ -213,6 +237,7 @@ impl Engine {
         }
         // 物理左键松开时要交给那台（它在那里放下），不再还给本机
         self.hub.adopt_button(0);
+        self.dtrace(format!("sent DragIn {} to {peer}", offer.id));
         self.send(&peer, Msg::DragIn { offer });
     }
 
@@ -253,6 +278,7 @@ impl Engine {
     pub(super) fn drag_button_up(&mut self) -> bool {
         let Some(inc) = self.files.incoming.as_mut().filter(|i| i.session && !i.local) else { return false };
         if inc.ready {
+            self.dtrace("button up: dropping now");
             return false; // 照常松开：系统在这里放下
         }
         inc.pending_drop = Some(self.injector.pos());
@@ -357,6 +383,7 @@ impl Engine {
 
     /// 系统拖放结束了（放下了，或者取消了）
     pub(super) fn on_drag_ended(&mut self, id: u64, dropped: bool) {
+        self.dtrace(format!("drag {id} ended, dropped={dropped}"));
         let Some(inc) = self.files.incoming.as_mut().filter(|i| i.offer.id == id && i.session) else { return };
         inc.session = false;
         let pending = inc.pending_drop.take().is_some();

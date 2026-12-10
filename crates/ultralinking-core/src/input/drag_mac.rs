@@ -114,7 +114,10 @@ thread_local! {
 
 /// 正在拖放就读出文件、在挡板上结束这次拖放。post(kind, x, y)：注入鼠标事件（0 拖动 1 松开）
 pub fn probe(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> Option<Vec<PathBuf>> {
-    let files = dragging_files()?;
+    let Some(files) = dragging_files() else {
+        super::drag_note(format!("macProbe: no drag (base {} now {})", DOWN_COUNT.load(Ordering::Acquire), drag_pb().changeCount()));
+        return None;
+    };
     let shown = on_main(
         move |mtm| {
             let p = panel(mtm, x, y);
@@ -128,6 +131,7 @@ pub fn probe(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> Option<Vec<PathBuf>
         Duration::from_millis(400),
     );
     if shown.is_none() {
+        super::drag_note(format!("macProbe: {} files, shield not shown (main thread busy)", files.len()));
         return Some(files);
     }
     // 让系统的拖放发现光标下换成了挡板，再在上面松开
@@ -136,6 +140,7 @@ pub fn probe(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> Option<Vec<PathBuf>
     post(0, x, y);
     std::thread::sleep(Duration::from_millis(30));
     post(1, x, y);
+    super::drag_note(format!("macProbe: {} files, released on shield at {x},{y}", files.len()));
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(600));
         dispatch2::DispatchQueue::main().exec_async(|| {

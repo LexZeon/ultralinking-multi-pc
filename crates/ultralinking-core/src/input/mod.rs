@@ -174,6 +174,13 @@ pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub fn edge_reason(code: u8) -> &'static str {
     ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack"].get(code as usize).copied().unwrap_or("none")
 }
+/// 拖放诊断：平台代码记下最近一步做了什么（status.drag 里能看到），远程排查用
+pub static DRAG_NOTE: Mutex<String> = Mutex::new(String::new());
+
+pub(crate) fn drag_note(s: impl Into<String>) {
+    *DRAG_NOTE.lock().unwrap() = s.into();
+}
+
 pub(crate) fn note_edge(code: u8) {
     EDGE_LAST.store(code, Ordering::Relaxed);
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);

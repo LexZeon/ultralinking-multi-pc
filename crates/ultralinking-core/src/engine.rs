@@ -215,6 +215,9 @@ pub struct Status {
     pub loop_stats: LoopStats,
     /// Windows：Wi-Fi 低延迟模式开着（几块无线网卡）
     pub wifi_low_latency: Option<u32>,
+    /// 拖放传文件最近几步（诊断）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drag: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1442,6 +1445,7 @@ impl Engine {
             inject: self.injector.stats,
             loop_stats: self.loop_stats.clone(),
             wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
+            drag: self.files.trace.iter().cloned().collect(),
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;
@@ -2650,7 +2654,9 @@ impl Engine {
             Msg::PointerHere => self.on_pointer_here(&peer),
             // —— 拖放传文件 ——
             Msg::DragIn { offer } => {
-                if self.controlled_by.as_deref() == Some(&peer) {
+                let ok = self.controlled_by.as_deref() == Some(&peer);
+                self.dtrace(format!("got DragIn {} from {peer}{}", offer.id, if ok { "" } else { " (ignored: not controlled by it)" }));
+                if ok {
                     self.begin_incoming(offer, false);
                 }
             }

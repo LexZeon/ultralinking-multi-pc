@@ -151,6 +151,7 @@ pub fn probe(x: i32, y: i32, nudge: &dyn Fn(), release: &dyn Fn()) -> Option<Vec
         Err(_) => {
             // 不是系统拖放（选文字、拖窗口……）：什么都不动
             quit();
+            super::drag_note("winProbe: nothing entered the shield");
             return None;
         }
     };
@@ -178,6 +179,7 @@ unsafe extern "system" fn source_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             let _ = ShowWindow(h, SW_HIDE);
             let r = SHDoDragDrop(Some(h), &st.data, None::<&IDropSource>, DROPEFFECT_COPY);
             let dropped = matches!(r, Ok(e) if e != DROPEFFECT_NONE);
+            super::drag_note(format!("winSource: drag finished {r:?}"));
             if let Some(done) = st.done.take() {
                 done(dropped);
             }
@@ -237,6 +239,7 @@ pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + 
         let _ = KillTimer(Some(h), 1);
         let _ = DestroyWindow(h);
         if let Some(mut st) = SOURCE.with(|s| s.borrow_mut().take()) {
+            super::drag_note("winSource: the button never came down on the source window (5 s)");
             if let Some(done) = st.done.take() {
                 done(false);
             }
