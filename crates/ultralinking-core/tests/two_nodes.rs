@@ -1019,3 +1019,33 @@ async fn keyboard_follows_the_mouse_that_clicked() {
     ha.on_key(keymap::L_CTRL, false);
     assert!(!ha.on_key(0x04, true));
 }
+
+/// 键鼠交给了 B，但 A 的光标在 A 上被别的鼠标（或别的程序）挪动了：冻结已经失效，
+/// A 要自己收回来，A 的状态、B 的「被控制」一起回到正确的样子，键盘也回 A
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_heals_when_the_local_cursor_moves() {
+    let a = node("A", tmpdir("hla"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("hlb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 被 A 控制", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    // 交出后停一会儿，光标不动：不能误收回
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(a.h.status().focus.as_deref(), Some(bid.as_str()), "光标没动就不该收回");
+    // A 的光标在 A 上动了 300 像素
+    a.v.set_cursor(1600, 300);
+    until("A 收回键鼠", || a.h.status().focus.is_none() && !ha.grabbed()).await;
+    until("B 不再被控制", || b.h.status().controlled_by.is_none()).await;
+    assert!(!ha.on_key(0x04, true), "A 的键盘回到 A");
+    ha.on_key(0x04, false);
+    assert_eq!(a.h.status().edge.unwrap()["last"], "localMouseTookBack");
+}

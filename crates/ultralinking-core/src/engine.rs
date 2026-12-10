@@ -560,6 +560,9 @@ struct Engine {
     kb_to: Option<String>,
     /// 上次告诉别的电脑「这台刚点过」的时间：连点时不重复发
     click_said: Option<Instant>,
+    /// 键鼠交出去以后本机光标该停在的位置（交出后第一次 tick 记下）。光标离开这里 = 冻结失效了
+    /// （别的程序重新关联了光标、系统卸了钩子……），本机鼠标其实在本机上动：立刻收回
+    park: Option<(i32, i32)>,
 
     pairing: Option<PairState>,
     clip: Option<std::sync::mpsc::Sender<ClipReq>>,
@@ -721,6 +724,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         controlled_by: None,
         kb_to: None,
         click_said: None,
+        park: None,
         pairing: None,
         clip,
         clip_known: HashMap::new(),
@@ -1409,6 +1413,32 @@ impl Engine {
         self.notify(Notice::Keyboard { dev: Some(peer.to_string()), name: Some(name) });
     }
 
+    /// 状态自检（每 0.25 秒，只在键鼠交出去时做事）：显示「在别的电脑上」，但本机光标其实在本机动了，
+    /// 或者钩子已经不拦了，就收回来，状态、键盘、对方的提示一起回到本机，不卡在错的那台上
+    fn check_handoff(&mut self) {
+        if !matches!(self.focus, Focus::Remote { .. }) {
+            self.park = None;
+            return;
+        }
+        if !self.hub.grabbed() {
+            log::warn!("显示键鼠在别的电脑上，但本机已经不拦键鼠了：收回");
+            self.park = None;
+            self.release_local(None);
+            return;
+        }
+        let c = self.cfg.platform.cursor();
+        match self.park {
+            None => self.park = Some(c),
+            Some(p) if (c.0 - p.0).abs() > 40 || (c.1 - p.1).abs() > 40 => {
+                log::warn!("键鼠交出去了，本机光标却从 {p:?} 动到了 {c:?}：本机鼠标在本机用，收回");
+                crate::input::note_edge(5);
+                self.park = None;
+                self.release_local(None);
+            }
+            _ => {}
+        }
+    }
+
     /// 只交出去的键盘收回本机
     fn kb_back(&mut self) {
         let Some(p) = self.kb_to.take() else { return };
@@ -1461,6 +1491,7 @@ impl Engine {
     fn tick(&mut self, n: u64) {
         let now = Instant::now();
         self.agent_tick();
+        self.check_handoff();
         // 断线检测和测延迟
         if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;

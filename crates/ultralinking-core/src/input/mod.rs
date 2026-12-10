@@ -147,9 +147,9 @@ pub static GAME_EDGE: AtomicBool = AtomicBool::new(false);
 pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn edge_reason(code: u8) -> &'static str {
-    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame"].get(code as usize).copied().unwrap_or("none")
+    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack"].get(code as usize).copied().unwrap_or("none")
 }
-fn note_edge(code: u8) {
+pub(crate) fn note_edge(code: u8) {
     EDGE_LAST.store(code, Ordering::Relaxed);
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     EDGE_AT.store(ms, Ordering::Relaxed);
