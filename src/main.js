@@ -133,8 +133,9 @@ function loadGroups(stored) {
 const devIndex = (id) => devices.findIndex((d) => d.id === id);
 const localDev = () => devices.find((d) => d.local)?.id ?? devices[0]?.id;
 const key = () => JSON.stringify([positionsOf(rects), groups, [...disabled].sort(), [...away].sort()]);
-// 参与互联的屏：「给别的电脑用」的屏占着位置，但不和任何屏相通
-const inUse = () => rects.filter((r) => !away.has(r.id));
+// 参与互联的屏：「给别的电脑用」的屏（标的或自动认出的）占着位置，但不和任何屏相通
+const isOff = (r) => away.has(r.id) || !!showsElsewhere(devices[devIndex(r.dev)], devices[devIndex(r.dev)]?.displays[r.di] ?? {});
+const inUse = () => rects.filter((r) => !isOff(r));
 
 // 读已保存的布局。v3 存每块屏的位置和大小（实际物理大小，可被用户调过）。
 // v1/v2 是按像素记的电脑偏移，单位不同：按实际大小重新排一次。新出现的电脑放到最右边。
@@ -340,6 +341,7 @@ function schedule() {
 }
 
 function render() {
+  alignTwins();
   build();
   renderSide();
 }
@@ -348,7 +350,8 @@ function build() {
   stage.querySelectorAll(".monitor").forEach((m) => m.remove());
   els.clear();
   const frag = document.createDocumentFragment();
-  for (const r of rects) {
+  // 给别的电脑用的屏先画：同一块显示器的两份叠在一起时，正在用的那份在上面
+  for (const r of [...rects].sort((a, b) => isOff(b) - isOff(a))) {
     const d = devices[devIndex(r.dev)];
     const s = d.displays[r.di];
     const n = devIndex(r.dev) + 1;
@@ -381,10 +384,11 @@ function build() {
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
+    const twin = twinOf(r); // 同一块显示器在另一台电脑上的那份（叠在它下面）
     const inch = inches(s);
     const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) && !shows ? " · " + t("awayTag") : ""}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) && !shows ? " · " + t("awayTag") : ""}${twin && !isOff(r) ? " · " + t("twinAlso", { name: devices[devIndex(twin.dev)].name }) : ""}`;
     el.querySelector(".meta").title = el.querySelector(".meta").textContent; // 屏小被截断时，悬停看全
     // 左上角：「这块屏现在给别的电脑用」开关（显示器切到了另一台电脑的输入）
     const ab = document.createElement("button");
@@ -631,7 +635,9 @@ function startDrag(e, r) {
   // 每块屏可以单独挪（多屏电脑也一样）。按住 Option/Alt 拖 = 整台电脑一起挪；编了组的整组一起挪
   const u = unit(r);
   const whole = e.altKey || u !== r.dev;
-  const group = whole ? rects.filter((x) => unit(x) === u) : [r];
+  const base = whole ? rects.filter((x) => unit(x) === u) : [r];
+  // 同一块显示器接在两台电脑上（已经分清给谁用了）：两份叠在一起，一起挪
+  const group = [...base, ...base.map(twinOf).filter((t) => t && !base.includes(t))];
   const others = rects.filter((x) => !group.includes(x));
   const gEls = group.map((g) => els.get(g.id));
   els.forEach((m, id) => m.classList.toggle("selected", selected.has(rects.find((x) => x.id === id)?.dev)));
@@ -1050,6 +1056,43 @@ function showsElsewhere(d, s) {
   return who.length === 1 ? who[0].name : true;
 }
 
+// 另一台电脑上同一块显示器的那份（每台各只有一块这个型号时才认），而且已经分清了现在给谁用
+// （一边标了「给别的电脑用」或自动认出来了）。这样的两份在排列里叠在同一个位置
+function twinOf(r) {
+  const d = devices[devIndex(r.dev)];
+  const s = d?.displays[r.di];
+  if (!s) return null;
+  for (const [a, b] of sharedMonitors()) {
+    const [me, other] = a.id === r.id ? [a, b] : b.id === r.id ? [b, a] : [null, null];
+    if (!me) continue;
+    if (sharedMonitors().filter(([x, y]) => [x.id, y.id].includes(me.id) || [x.id, y.id].includes(other.id)).length !== 1) return null;
+    const t = rects.find((x) => x.id === other.id);
+    if (t && (isOff(r) !== isOff(t))) return t;
+  }
+  return null;
+}
+
+// 分清了给谁用的同一块显示器，两份放到同一个位置（真实世界里本来就是同一块）。
+// 放到哪份的位置：没和别的屏叠着、贴着别的电脑的屏多的那份（用户当初认真摆过的那份），一样就按电脑顺序
+function alignTwins() {
+  const score = (r, t) =>
+    -1000 * rects.filter((o) => o !== r && o !== t && !isOff(o) && overlaps(r, o)).length +
+    rects.filter((o) => o !== r && o !== t && o.dev !== r.dev && !isOff(o) && touches(r, o)).length;
+  for (const r of rects) {
+    const t = twinOf(r);
+    if (!t || rects.indexOf(t) < rects.indexOf(r)) continue;
+    if (r.x === t.x && r.y === t.y && r.w === t.w && r.h === t.h) continue;
+    const [from, to] = score(t, r) > score(r, t) ? [t, r] : [r, t];
+    Object.assign(to, { x: from.x, y: from.y, w: from.w, h: from.h });
+  }
+}
+
+const touches = (a, b) => {
+  const v = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  const h = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  return ((a.x + a.w === b.x || b.x + b.w === a.x) && v > 0) || ((a.y + a.h === b.y || b.y + b.h === a.y) && h > 0);
+};
+
 function sharedMonitors() {
   const out = [];
   const all = devices.flatMap((d) => d.displays.map((s) => ({ id: `${d.id}/${s.id}`, dev: d, s })));
@@ -1068,7 +1111,24 @@ function renderShared() {
   // 已经有一边标了的就不再提示
   // 自动认出来了（读到了显示器的输入源）也不再问
   const pending = sharedMonitors().filter(([a, b]) => !away.has(a.id) && !away.has(b.id) && !showsElsewhere(a.dev, a.s) && !showsElsewhere(b.dev, b.s));
-  box.hidden = !pending.length;
+  // 手动分过的：写明现在给谁用，一键换给另一台（显示器切了输入之后点一下）
+  const manual = sharedMonitors().filter(([a, b]) => away.has(a.id) !== away.has(b.id) && !showsElsewhere(a.dev, a.s) && !showsElsewhere(b.dev, b.s));
+  box.hidden = !pending.length && !manual.length;
+  for (const [a, b] of manual) {
+    const [use, other] = away.has(a.id) ? [b, a] : [a, b];
+    const p = document.createElement("p");
+    p.className = "hint shared-now";
+    p.textContent = t("sharedNow", { screen: use.s.name, name: use.dev.name });
+    const btn = document.createElement("button");
+    btn.className = "btn small";
+    btn.textContent = t("sharedUseOn", { name: other.dev.name });
+    btn.addEventListener("click", () => {
+      away.delete(other.id);
+      toggleAway(use.id, true);
+    });
+    p.append(" ", btn);
+    box.append(p);
+  }
   for (const [a, b] of pending) {
     const p = document.createElement("p");
     p.className = "hint";
@@ -1596,7 +1656,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.local, d.os]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.local, d.os, d.elsewhere ?? []]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

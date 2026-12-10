@@ -160,6 +160,8 @@
   "awayLast": "Each computer needs at least one screen.",
   "awayWin": "{name} will take this screen off its desktop for now and move its windows to the other screens. Unmark it to bring the old arrangement back.",
   "sharedMonitor": "{screen} is connected to both {a} and {b}. Which one is using it now?",
+  "sharedNow": "{screen} is in use by {name}.",
+  "twinAlso": "also on {name}",
   "sharedUseOn": "Use on {name}",
   "parkFailed": "Couldn't take this screen off the desktop. The pointer still stays out of it; you can also press Win+P on that computer and pick the other screens.",
   "inputLearn": "Press the input button on {screen} to switch it to this computer. Once it's remembered, switching takes one click.",
