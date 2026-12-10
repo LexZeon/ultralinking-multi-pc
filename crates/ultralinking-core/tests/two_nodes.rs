@@ -190,6 +190,10 @@ async fn pair_cross_and_return() {
     let p99 = lat[lat.len() * 99 / 100];
     println!("本机回环延迟：p50 {p50:.3} ms，p99 {p99:.3} ms，最大 {:.3} ms", lat.last().unwrap());
     assert!(p99 < 8.0, "p99 {p99} ms 超过 8 ms");
+    // 每次位移 TCP、UDP 各一份，用先到的；另一份丢掉，不会重复移动
+    let ls = b.h.status().loop_stats;
+    println!("位移先到：UDP {} 次，TCP {} 次，等点击 {} 次", ls.udp_first, ls.tcp_first, ls.udp_held);
+    assert!(ls.udp_first + ls.tcp_first >= 1000 && ls.udp_first > 0, "{ls:?}");
 
     // —— 推回左边 → 回到 A ——
     hub.on_motion(0, 0, -3000.0, 0.0);
@@ -954,6 +958,29 @@ async fn agent_screenshot_while_overview_watches() {
     until("总览回到小画面", || frames.lock().unwrap()[n..].iter().any(|d| *d == (400, 250))).await;
     let r = ask(AgentCmd::Shot { dev: aid, display: None, zoom: None }).await;
     assert_eq!(r["width"], 1400, "{r}");
+}
+
+/// `ultralinking probe`：每条路的往返时间、抖动、丢包
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_measures_each_path() {
+    let a = node("A", tmpdir("pa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("pb"), vec![disp("2", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    let bid = b.h.status().id;
+    until("连上", || online(&a, &bid)).await;
+    let v = a.h.probe("B", 1000).await.unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let paths = v["paths"].as_array().unwrap();
+    let p = paths.iter().find(|p| p["via"] == "lan").unwrap();
+    // 局域网上还有一条 UDP 快速通道
+    let u = paths.iter().find(|p| p["via"] == "udp").expect("应该有 UDP 快速通道");
+    assert!(u["received"].as_u64().unwrap() >= 150, "{v}");
+    assert!(p["sent"].as_u64().unwrap() >= 150, "{v}");
+    assert_eq!(p["lossPct"], 0.0, "{v}");
+    assert!(p["p50"].as_f64().unwrap() < 20.0, "{v}");
+    assert_eq!(a.h.probe("nobody", 100).await.unwrap()["error"], "notConnected");
+    a.h.shutdown();
+    b.h.shutdown();
 }
 
 /// 鼠标在 A（Windows）上、键盘接在 B（Mac）上：用 A 的鼠标点一下，B 的键盘就打到 A 上；

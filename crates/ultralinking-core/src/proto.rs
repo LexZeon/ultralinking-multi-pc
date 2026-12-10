@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -17,6 +17,8 @@ pub const VERSION_AGENT: u16 = 5;
 pub const VERSION_ASCII: u16 = 6;
 /// 从这一版起认 PointerHere（键盘跟着最后点击的那台电脑走）
 pub const VERSION_KB_FOLLOW: u16 = 7;
+/// 从这一版起鼠标位移改发 Mv（累计位置，局域网上同时走 TCP 和 UDP，谁先到用谁）
+pub const VERSION_UDP: u16 = 8;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -110,6 +112,14 @@ pub enum Msg {
     /// 本机的人刚用本机的鼠标点了一下（不是别的电脑注入的）：别的电脑上的键盘应该跟过来，
     /// 就像一套键盘鼠标接在这台上一样。收到的电脑把自己的键盘交过来（EnterHere + Key），自己的鼠标不动
     PointerHere,
+
+    // —— 版本 ≥ 8 ——
+    /// 局域网 UDP 快速通道：往这个端口发、包头带这个令牌（令牌只在这条加密连接里说过）
+    UdpHello { token: u64, port: u16 },
+    /// 鼠标位移（取代 Motion）。x/y 是这条连接上累计的位移，s 是序号：同一个包 TCP 和 UDP 各发一份，
+    /// 收方只认序号更大的，丢了的由下一个补上（累计值），所以 Wi-Fi 丢包时不用等 TCP 重传。
+    /// b = 发它之前这条 TCP 连接上发过多少条别的消息：UDP 先到的位移要等它前面的点击、按键都到了才用，次序不乱
+    Mv { s: u32, b: u32, x: f64, y: f64 },
 }
 
 /// 介绍一台电脑：公钥决定 id（id = 公钥哈希），换不了钥匙就冒充不了

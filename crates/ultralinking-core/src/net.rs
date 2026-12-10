@@ -105,6 +105,49 @@ async fn write_frame(w: &mut (impl AsyncWriteExt + Unpin), data: &[u8]) -> Resul
     w.write_all(&out).await.map_err(err)
 }
 
+/// 同一条 Noise 会话的密钥，给局域网 UDP 快速通道用（只用来发鼠标位移和测延迟这类丢了也无妨、重放也无害的消息）。
+/// UDP 的 nonce 从 2^62 起，和 TCP 那边从 0 数起的错开，永远不会重用
+#[derive(Clone)]
+pub struct Cipher(Arc<StatelessTransportState>);
+
+pub const UDP_NONCE_BASE: u64 = 1 << 62;
+/// UDP 包：魔数 3 字节 + 收方给的令牌 8 字节 + nonce 8 字节 + 密文
+pub const UDP_MAGIC: &[u8; 3] = b"UL\x01";
+const UDP_HEAD: usize = 3 + 8 + 8;
+
+impl Cipher {
+    pub fn seal(&self, token: u64, nonce: u64, m: &Msg) -> Option<Vec<u8>> {
+        let plain = m.encode();
+        if plain.len() > 1200 {
+            return None;
+        }
+        let mut out = vec![0u8; UDP_HEAD + plain.len() + TAG];
+        out[..3].copy_from_slice(UDP_MAGIC);
+        out[3..11].copy_from_slice(&token.to_be_bytes());
+        out[11..19].copy_from_slice(&nonce.to_be_bytes());
+        let n = self.0.write_message(nonce, &plain, &mut out[UDP_HEAD..]).ok()?;
+        out.truncate(UDP_HEAD + n);
+        Some(out)
+    }
+    pub fn open(&self, pkt: &[u8]) -> Option<Msg> {
+        let nonce = u64::from_be_bytes(pkt.get(11..19)?.try_into().ok()?);
+        if nonce < UDP_NONCE_BASE {
+            return None;
+        }
+        let mut out = vec![0u8; pkt.len()];
+        let n = self.0.read_message(nonce, &pkt[UDP_HEAD..], &mut out).ok()?;
+        Msg::decode(&out[..n]).ok()
+    }
+}
+
+/// UDP 包是给哪个令牌的（还没解密）
+pub fn udp_token(pkt: &[u8]) -> Option<u64> {
+    if pkt.len() < UDP_HEAD + TAG || &pkt[..3] != UDP_MAGIC {
+        return None;
+    }
+    Some(u64::from_be_bytes(pkt[3..11].try_into().ok()?))
+}
+
 pub struct Link {
     /// 对方的长期公钥
     pub remote_static: Vec<u8>,
@@ -113,6 +156,7 @@ pub struct Link {
     pub reader: LinkReader,
     pub writer: LinkWriter,
     pub via: Via,
+    pub cipher: Cipher,
 }
 
 pub async fn handshake(stream: Wire, private: &[u8], initiator: bool) -> Result<Link> {
@@ -153,8 +197,9 @@ async fn handshake_inner(stream: Wire, private: &[u8], initiator: bool) -> Resul
         remote_static,
         handshake_hash,
         reader: LinkReader { r, state: state.clone(), nonce: 0, plain: Vec::new(), frame: Vec::new(), out: vec![0; MAX_FRAME] },
-        writer: LinkWriter { w, state, nonce: 0, buf: Vec::new(), enc: vec![0; MAX_FRAME] },
+        writer: LinkWriter { w, state: state.clone(), nonce: 0, buf: Vec::new(), enc: vec![0; MAX_FRAME] },
         via,
+        cipher: Cipher(state),
     })
 }
 
