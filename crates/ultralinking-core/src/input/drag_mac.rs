@@ -21,7 +21,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const SIZE: f64 = 48.0;
-/// 最近一次左键按下时拖放剪贴板的改动计数
+/// 拖放剪贴板的「基准」改动计数：最近一次左键松开后（或第一次按下时）记下的。
+/// 不在按下时记：有的程序一按下就开始拖放（不等鼠标移动），后台线程读到的已经是拖放之后的计数
 static DOWN_COUNT: AtomicIsize = AtomicIsize::new(isize::MIN);
 static GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -29,8 +30,12 @@ fn drag_pb() -> Retained<NSPasteboard> {
     unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) }
 }
 
-/// 左键按下（真鼠标或注入的）：在后台记下拖放剪贴板的改动计数（不在钩子线程里做跨进程调用）
-pub fn note_left_down() {
+/// 左键按下/松开（真鼠标或注入的）：在后台记下拖放剪贴板的改动计数（不在钩子线程里做跨进程调用）。
+/// 松开时记作下一次拖放的基准；还没有基准时，按下也记一次
+pub fn note_left(down: bool) {
+    if down && DOWN_COUNT.load(Ordering::Acquire) != isize::MIN {
+        return;
+    }
     std::thread::spawn(|| {
         let n = drag_pb().changeCount();
         DOWN_COUNT.store(n, Ordering::Release);

@@ -289,10 +289,13 @@ fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
                 hub.on_motion(p.x.floor() as i32, p.y.floor() as i32, dx, dy)
             }
             LEFT_DOWN => {
-                super::drag_mac::note_left_down();
+                super::drag_mac::note_left(true);
                 hub.on_button(0, true)
             }
-            LEFT_UP => hub.on_button(0, false),
+            LEFT_UP => {
+                super::drag_mac::note_left(false);
+                hub.on_button(0, false)
+            }
             RIGHT_DOWN => hub.on_button(1, true),
             RIGHT_UP => hub.on_button(1, false),
             OTHER_DOWN | OTHER_UP => {
@@ -641,8 +644,8 @@ impl Platform for Mac {
     }
 
     fn inject_button(&self, b: u8, down: bool, x: i32, y: i32) {
-        if b == 0 && down {
-            super::drag_mac::note_left_down();
+        if b == 0 {
+            super::drag_mac::note_left(down);
         }
         let (ty, btn) = match (b, down) {
             (0, true) => (LEFT_DOWN, 0),
