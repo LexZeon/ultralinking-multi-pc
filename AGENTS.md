@@ -70,6 +70,8 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking collab on\|off` | Turn shared control on or off |
 | `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
 | `ultralinking forget <id>` | Unpair a computer |
+| `ultralinking send <id\|name> <file>... [--at nx,ny] [--screen id]` | Drop files on that computer at that spot (0..1 of the screen, default the middle of its main screen), like dragging them onto its picture in Overview. It fetches them over an encrypted data connection, then does a real system drag-and-drop there, so they land in whatever folder or app is under that point. Shared control must be on there |
+| `ultralinking transfers` / `ultralinking transfer cancel <id>` | Recent file transfers with progress and state (`receiving`, `retrying`, `done`, `dropped`, `cancelled`, `failed`) / cancel one |
 | `ultralinking agent access` | What the person allows assistants to do on each computer: `off`, `view`, `control` |
 | `ultralinking agent shot <id\|name> [screen] [--out file.jpg]` | Screenshot of any connected computer (needs `view`) |
 | `ultralinking agent request [id\|name] [view\|control]` | Open the panel on the person's screen at "What assistants may do", with that computer highlighted; only the person can allow it there |
