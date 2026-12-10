@@ -14,7 +14,11 @@ use std::sync::{
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
+mod drag_mac;
+#[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod drag_win;
 #[cfg(target_os = "windows")]
 mod win_display;
 #[cfg(target_os = "windows")]
@@ -36,6 +40,19 @@ pub enum Captured {
     Key { hid: u16, down: bool },
     /// 急停：Ctrl+Alt+Esc（Mac 上 Ctrl+Option+Esc），立刻回到本机
     Escape,
+    /// 本机物理鼠标在本机点了一下（键鼠没交出去时）：键盘该回到/跟到这台
+    LocalClick,
+    /// 拖着别的电脑传来的文件时本机物理左键松开了（先拦下：文件没取完就等取完再放下）
+    DropRelease,
+}
+
+/// 光标拖着东西离开本机屏边时，本机系统里有没有一次拖放
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragProbe {
+    /// 没在拖放（选文字、拖窗口之类）：什么都没动
+    None,
+    /// 在拖放：拖着这些文件（可能为空 = 拖的不是文件）。本机这次拖放已经安全结束在一个不接收的小窗口上
+    Drag(Vec<std::path::PathBuf>),
 }
 
 pub trait Platform: Send + Sync + 'static {
@@ -73,6 +90,8 @@ pub trait Platform: Send + Sync + 'static {
     }
     /// 把本机光标移到 (x, y)（不交出控制）。用来把光标挡在「给别的电脑用」的屏外
     fn warp(&self, _x: i32, _y: i32) {}
+    /// on：把前台的输入法临时切到英文（中文/日文输入法不再把字母当拼音），记下原来的；off：切回原来的
+    fn ascii_input(&self, _on: bool) {}
     /// 现在不该从屏边交出键鼠：前台程序把光标藏起来了或者锁在窗口里（全屏游戏、绘图软件拖动时）。
     /// 只在光标顶到通往别的电脑的边时才问，不影响平时的开销
     fn edge_blocked(&self) -> bool {
@@ -90,6 +109,16 @@ pub trait Platform: Send + Sync + 'static {
     fn restore_displays(&self) -> Result<(), String> {
         Err("unsupported".into())
     }
+    /// 光标拖着东西要离开本机（左键按着）：本机正在拖放吗？拖的是哪些文件？
+    /// 在拖放时要把它安全结束（不能落进光标下的程序里），最多阻塞几百毫秒
+    fn drag_probe(&self) -> DragProbe {
+        DragProbe::None
+    }
+    /// 在 (x, y) 放一个小窗口：下一次左键按在它上面时，从它发起一次系统拖放，拖着这些文件（只许复制）。
+    /// 返回时窗口已经就绪；拖放结束时调 done(放下了没有)。不支持时返回 false
+    fn drag_source(&self, _paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, _done: Box<dyn FnOnce(bool) + Send>) -> bool {
+        false
+    }
     /// DDC/CI：显示器现在的输入源（VCP 0x60）。慢（几十毫秒），不要在钩子或引擎线程里调
     fn ddc_input(&self, _id: &str) -> Option<u16> {
         None
@@ -98,6 +127,15 @@ pub trait Platform: Send + Sync + 'static {
     fn ddc_set_input(&self, _id: &str, _code: u16) -> bool {
         false
     }
+}
+
+/// 出错退出前调用（panic 钩子里）：把透明的系统光标换回来、解开光标冻结。
+/// 不经过引擎，也不需要 Platform 实例；没交出控制时调用也无害
+pub fn emergency_restore() {
+    #[cfg(target_os = "macos")]
+    macos::emergency_restore();
+    #[cfg(target_os = "windows")]
+    windows::emergency_restore();
 }
 
 /// 当前平台的实现；不支持的平台（Linux 等）用虚拟实现，只能当被测对象
@@ -128,12 +166,22 @@ pub static ESC_MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 pub static ESC_WATCH: AtomicBool = AtomicBool::new(false);
 /// 最近一次光标顶到通往别的电脑的边时怎么处理的（`status` 里的 edge）：0 没有、1 交出去了、
 /// 2 屏幕刚变过、3 光标被藏起或锁住、4 前台是全屏游戏。EDGE_AT 是那一刻（Unix 毫秒）
+/// 设置「玩游戏时也能从屏边切走」（只存本机，默认关）。关着时，全屏游戏或藏起 / 锁住光标的程序在前台，
+/// 键鼠不会从屏边离开这台电脑——不管键鼠是本机的，还是别的电脑交过来的；要走就按急停键
+pub static GAME_EDGE: AtomicBool = AtomicBool::new(false);
 pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn edge_reason(code: u8) -> &'static str {
-    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame"].get(code as usize).copied().unwrap_or("none")
+    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack"].get(code as usize).copied().unwrap_or("none")
 }
-fn note_edge(code: u8) {
+/// 拖放诊断：平台代码记下最近一步做了什么（status.drag 里能看到），远程排查用
+pub static DRAG_NOTE: Mutex<String> = Mutex::new(String::new());
+
+pub(crate) fn drag_note(s: impl Into<String>) {
+    *DRAG_NOTE.lock().unwrap() = s.into();
+}
+
+pub(crate) fn note_edge(code: u8) {
     EDGE_LAST.store(code, Ordering::Relaxed);
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     EDGE_AT.store(ms, Ordering::Relaxed);
@@ -163,6 +211,10 @@ pub struct Hub {
     fs_cache: Mutex<Option<(std::time::Instant, String, bool)>>,
     /// 屏幕刚变过（插拔、显示器唤醒、改分辨率）：系统会把光标挪到别处，可能正好压在屏边上，这一小会儿不从屏边交出键鼠
     displays_at: Mutex<Option<std::time::Instant>>,
+    /// 只把键盘交给别的电脑（鼠标留在本机）：别的电脑上的鼠标刚点过，键盘跟着它走
+    kb_follow: AtomicBool,
+    /// 本机正拖着别的电脑传来的文件：物理左键松开先拦下交给引擎
+    hold_up: AtomicBool,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
@@ -179,6 +231,8 @@ impl Hub {
             esc_watch: AtomicBool::new(false),
             fs_cache: Mutex::new(None),
             displays_at: Mutex::new(None),
+            kb_follow: AtomicBool::new(false),
+            hold_up: AtomicBool::new(false),
             tx,
             platform,
         })
@@ -207,6 +261,35 @@ impl Hub {
             ESC_MODS.store(0x13, Ordering::Relaxed); // 0x10 = 由系统热键触发
             let _ = self.tx.send(Captured::Escape);
         }
+    }
+
+    /// 键盘跟到别的电脑（on）/ 回到本机。开的那一刻按着的键，松开时还给本机
+    pub fn set_kb_follow(&self, on: bool) {
+        let mut h = self.held.lock().unwrap();
+        if on && !self.kb_follow.load(Ordering::Acquire) && !self.grabbed() {
+            h.pass_up = h.down.iter().copied().filter(|&c| c < BUTTON_BASE).collect();
+        } else if !on && !self.grabbed() {
+            h.pass_up.clear();
+        }
+        self.kb_follow.store(on, Ordering::Release);
+    }
+
+    pub fn set_hold_up(&self, on: bool) {
+        self.hold_up.store(on, Ordering::Release);
+    }
+
+    /// 本机物理上按着这个鼠标键吗
+    pub fn is_down(&self, b: u8) -> bool {
+        self.held.lock().unwrap().down.contains(&(BUTTON_BASE + b as u16))
+    }
+
+    /// 交出控制时就按着的这个鼠标键，松开时也交给对方（拖着文件过去了：在那边放下），不还给本机
+    pub fn adopt_button(&self, b: u8) {
+        self.held.lock().unwrap().pass_up.remove(&(BUTTON_BASE + b as u16));
+    }
+
+    pub fn kb_follow(&self) -> bool {
+        self.kb_follow.load(Ordering::Acquire)
     }
 
     pub fn grabbed(&self) -> bool {
@@ -296,6 +379,27 @@ impl Hub {
         }
     }
 
+    /// 键鼠该不该留在这台电脑上：1 可以走；3 光标被藏起或锁住；4 前台是全屏游戏。
+    /// 设置里开了「玩游戏时也能从屏边切走」就总是 1。本机交出去、别的电脑交过来的键鼠离开，都按这个判断
+    pub fn game_holds(&self, x: i32, y: i32) -> u8 {
+        if GAME_EDGE.load(Ordering::Relaxed) {
+            1
+        } else if self.platform.edge_blocked() {
+            3
+        } else if self.fullscreen(x, y) {
+            4
+        } else {
+            1
+        }
+    }
+
+    /// 别的电脑交过来的键鼠推到了本机的屏边：前台在玩游戏就留下（记进诊断），返回 false
+    pub fn may_leave(&self, x: i32, y: i32) -> bool {
+        let why = self.game_holds(x, y);
+        note_edge(if why == 1 { 1 } else { why });
+        why == 1
+    }
+
     /// 光标所在那块屏上是不是全屏游戏。查一次要几毫秒（窗口列表），按屏缓存半秒：
     /// 光标换到另一块屏就重新查，不会拿别的屏的结果
     fn fullscreen(&self, x: i32, y: i32) -> bool {
@@ -323,8 +427,7 @@ impl Hub {
     pub fn on_motion(&self, x: i32, y: i32, dx: f64, dy: f64) -> bool {
         if self.grabbed() {
             let s = *self.scale.lock().unwrap();
-            let _ = self.tx.send(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
-            return true;
+            return self.forward(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
         }
         // 进了「给别的电脑用」的屏：当成顶在原来那块屏的边上（那条边通往别的电脑就照常交出去）
         let confined = self.confine(x, y, dx, dy);
@@ -343,15 +446,7 @@ impl Hub {
         });
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
         let hit = hit.cloned().filter(|_| {
-            let why = if self.displays_settling() {
-                2
-            } else if self.platform.edge_blocked() {
-                3
-            } else if self.fullscreen(x, y) {
-                4
-            } else {
-                1
-            };
+            let why = if self.displays_settling() { 2 } else { self.game_holds(x, y) };
             note_edge(why);
             why == 1
         });
@@ -400,6 +495,38 @@ impl Hub {
                 | (has(keymap::L_GUI, keymap::R_GUI) as u8) << 3;
             ESC_MODS.store(m, Ordering::Relaxed);
         }
+        if !self.grabbed() && code == BUTTON_BASE && !down && self.hold_up.load(Ordering::Acquire) {
+            drop(h);
+            if self.tx.send(Captured::DropRelease).is_ok() {
+                return true;
+            }
+            self.hold_up.store(false, Ordering::Release);
+            return false;
+        }
+        if !self.grabbed() && code >= BUTTON_BASE {
+            // 本机物理鼠标在本机点了一下：键盘回到这台；别的电脑的键盘也跟过来（引擎决定发不发）
+            if down {
+                drop(h);
+                let _ = self.tx.send(Captured::LocalClick);
+            }
+            return false;
+        }
+        if !self.grabbed() && self.kb_follow.load(Ordering::Acquire) {
+            if !down && h.pass_up.remove(&code) {
+                return false;
+            }
+            if down && code == keymap::ESC {
+                let ctrl = h.down.contains(&keymap::L_CTRL) || h.down.contains(&keymap::R_CTRL);
+                let alt = h.down.contains(&keymap::L_ALT) || h.down.contains(&keymap::R_ALT);
+                if ctrl && alt {
+                    drop(h);
+                    let _ = self.tx.send(Captured::Escape);
+                    return true;
+                }
+            }
+            drop(h);
+            return self.forward(ev);
+        }
         if !self.grabbed() {
             if down && code == keymap::ESC && self.esc_watch.load(Ordering::Acquire) {
                 let ctrl = h.down.contains(&keymap::L_CTRL) || h.down.contains(&keymap::R_CTRL);
@@ -425,16 +552,28 @@ impl Hub {
             }
         }
         drop(h);
-        let _ = self.tx.send(ev);
-        true
+        self.forward(ev)
     }
 
     pub fn on_wheel(&self, dx: i32, dy: i32) -> bool {
         if !self.grabbed() {
             return false;
         }
-        let _ = self.tx.send(Captured::Wheel { dx, dy });
-        true
+        self.forward(Captured::Wheel { dx, dy })
+    }
+
+    /// 交出控制期间把事件交给引擎。引擎已经不在了（出错退出）时，键鼠不能继续被吞掉：
+    /// 立刻收回、恢复光标，这个事件也还给本机，不然这台电脑就点不动、打不了字了
+    fn forward(&self, ev: Captured) -> bool {
+        if self.tx.send(ev).is_ok() {
+            return true;
+        }
+        self.held.lock().unwrap().pass_up.clear();
+        self.kb_follow.store(false, Ordering::Release);
+        if self.grabbed.swap(false, Ordering::AcqRel) {
+            self.platform.ungrab(None);
+        }
+        false
     }
 }
 
@@ -447,7 +586,28 @@ pub struct Injector {
     wheel_acc: (i32, i32),
     /// 已经报告过推出边了，等光标往回走或下一次 Enter 再报告
     leaving: bool,
+    /// 相对位移取整后剩下的零头，攒到下一次：游戏里慢慢转视角不丢（缩放 1.25 时每次 1 像素会被吃掉两成）
+    frac: (f64, f64),
+    /// 最近注入过的光标位置。系统光标比注入慢一拍（Mac 事件异步投递、Windows SendInput 还要过钩子），
+    /// 读到的是几帧前的位置时不能当成「本机的人动了鼠标」把位置拽回去，不然光标会往回跳（抽搐）
+    recent: std::collections::VecDeque<(i32, i32)>,
+    pub stats: InjectStats,
 }
+
+/// 被控方注入统计：`status.inject`，看抽搐是不是光标被拽回
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectStats {
+    /// 收到的位移
+    pub moves: u64,
+    /// 系统光标落后于注入、没有拽回（以前每次都会往回跳）
+    pub lag_skips: u64,
+    /// 以系统光标为准重新对齐（本机的人动了鼠标、或被别的程序挪了）
+    pub resyncs: u64,
+}
+
+/// 记住最近多少个注入位置（1000Hz 鼠标约 32ms）
+const RECENT: usize = 32;
 
 /// 推出边：从哪块屏的哪条边、边上的哪个点（系统坐标）
 #[derive(Debug, Clone, PartialEq)]
@@ -460,7 +620,17 @@ pub struct Push {
 
 impl Injector {
     pub fn new(p: Arc<dyn Platform>) -> Injector {
-        Injector { p, pos: (0.0, 0.0), buttons: 0, keys: HashSet::new(), wheel_acc: (0, 0), leaving: false }
+        Injector {
+            p,
+            pos: (0.0, 0.0),
+            buttons: 0,
+            keys: HashSet::new(),
+            wheel_acc: (0, 0),
+            leaving: false,
+            frac: (0.0, 0.0),
+            recent: std::collections::VecDeque::with_capacity(RECENT),
+            stats: InjectStats::default(),
+        }
     }
 
     pub fn pos(&self) -> (i32, i32) {
@@ -471,6 +641,7 @@ impl Injector {
         self.pos = (x as f64, y as f64);
         self.leaving = false;
         self.p.show_cursor();
+        self.remember(x, y);
         self.p.inject_move(x, y, 0, 0, self.buttons);
     }
 
@@ -479,6 +650,7 @@ impl Injector {
         let (ox, oy) = self.pos();
         self.pos = (x as f64, y as f64);
         self.leaving = false;
+        self.remember(x, y);
         self.p.inject_move(x, y, x - ox, y - oy, self.buttons);
     }
 
@@ -486,10 +658,19 @@ impl Injector {
         if displays.is_empty() {
             return None;
         }
-        // 这台电脑的人也可能动了自己的鼠标：以系统光标为准
+        self.stats.moves += 1;
+        // 这台电脑的人也可能动了自己的鼠标：以系统光标为准。
+        // 但系统光标常常还停在前几次注入的位置上（还没处理完），那不是人动的，不能拽回去
         let (sx, sy) = self.p.cursor();
         if (sx as f64 - self.pos.0).abs() > 2.0 || (sy as f64 - self.pos.1).abs() > 2.0 {
-            self.pos = (sx as f64, sy as f64);
+            let near = |p: &(i32, i32)| (p.0 - sx).abs() <= 2 && (p.1 - sy).abs() <= 2;
+            if self.recent.iter().any(near) {
+                self.stats.lag_skips += 1;
+            } else {
+                self.stats.resyncs += 1;
+                self.pos = (sx as f64, sy as f64);
+                self.recent.clear();
+            }
         }
         let (cx, cy) = self.pos();
         let d = displays.iter().find(|d| d.contains(cx, cy)).unwrap_or_else(|| {
@@ -524,11 +705,36 @@ impl Injector {
             }
         }
         let (px, py) = self.pos();
-        self.p.inject_move(px, py, ndx.round() as i32, ndy.round() as i32, self.buttons);
+        let (rx, ry) = (ndx + self.frac.0, ndy + self.frac.1);
+        let (ix, iy) = (rx.round(), ry.round());
+        self.frac = (rx - ix, ry - iy);
+        self.remember(px, py);
+        self.p.inject_move(px, py, ix as i32, iy as i32, self.buttons);
         if push.is_some() {
             self.leaving = true;
         }
         push
+    }
+
+    fn remember(&mut self, x: i32, y: i32) {
+        if self.recent.back() == Some(&(x, y)) {
+            return;
+        }
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((x, y));
+    }
+
+    pub fn left_down(&self) -> bool {
+        self.buttons & 1 != 0
+    }
+
+    /// 这个键已经由别处放开了（拖放结束在小窗口上）：记成松开，不再注入
+    pub fn forget_button(&mut self, b: u8) {
+        if b < 8 {
+            self.buttons &= !(1 << b);
+        }
     }
 
     /// 报告的边没有通往别处（或对方不接），允许下次再报告
@@ -581,11 +787,38 @@ impl Injector {
 
 #[cfg(test)]
 mod tests {
+    /// 改全局设置 GAME_EDGE、读诊断 EDGE_LAST 的测试排着队跑，免得互相干扰
+    static GAME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::virt::{Injected, Virtual};
     use super::*;
 
     fn disp(id: &str, w: u32, h: u32, x: i32, y: i32, scale: f64) -> Display {
         Display { id: id.into(), name: id.into(), width: w, height: h, x, y, physical_mm: [0, 0], scale }
+    }
+
+    /// 系统光标落后几拍时光标不能往回跳（以前每次都被拽回旧位置 = 抽搐）；本机的人真动了鼠标时仍以系统光标为准
+    #[test]
+    fn lagging_cursor_does_not_snap_back() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let mut inj = Injector::new(v.clone());
+        inj.enter(100, 500);
+        v.cursor_lag.store(3, std::sync::atomic::Ordering::Relaxed);
+        let ds = v.displays();
+        let mut xs = vec![];
+        for _ in 0..50 {
+            inj.motion(&ds, 4.0, 0.0);
+            xs.push(inj.pos().0);
+        }
+        assert!(xs.windows(2).all(|w| w[1] > w[0]), "光标往回跳了：{xs:?}");
+        assert_eq!(*xs.last().unwrap(), 300);
+        assert_eq!(inj.stats.resyncs, 0);
+        assert!(inj.stats.lag_skips > 40);
+        // 本机的人把鼠标挪到别处
+        v.cursor_lag.store(0, std::sync::atomic::Ordering::Relaxed);
+        v.set_cursor(1500, 200);
+        inj.motion(&ds, 1.0, 0.0);
+        assert_eq!(inj.pos(), (1501, 200));
+        assert_eq!(inj.stats.resyncs, 1);
     }
 
     #[test]
@@ -621,6 +854,7 @@ mod tests {
 
     #[test]
     fn fullscreen_answer_is_per_screen_and_status_says_why() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // 一块屏上是全屏游戏，另一块屏上不是：缓存不能把前一块屏的结果用到这一块
         let v = Arc::new(Virtual::new(vec![disp("a", 1920, 1080, 0, 0, 1.0), disp("b", 1920, 1080, 1920, 0, 1.0)]));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -640,7 +874,39 @@ mod tests {
     }
 
     #[test]
+    fn engine_gone_gives_keys_back() {
+        // 引擎出错退出后，钩子不能继续吞键鼠：立刻收回、恢复光标
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        assert!(hub.on_motion(1919, 500, 8.0, 0.0));
+        assert!(hub.grabbed());
+        drop(rx);
+        assert!(!hub.on_key(0x04, true), "按键要还给本机");
+        assert!(!hub.grabbed());
+        assert!(!hub.on_motion(1000, 500, 3.0, 0.0));
+    }
+
+    #[test]
+    fn game_setting_lets_the_edge_work_in_games() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // 设置里开了「玩游戏时也能从屏边切走」：游戏在前台也照常交出
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        v.fullscreen.store(true, Ordering::Relaxed);
+        assert_eq!(hub.game_holds(1919, 500), 4);
+        assert!(!hub.may_leave(1919, 500), "别的电脑的键鼠在游戏里推屏边也不走");
+        GAME_EDGE.store(true, Ordering::Relaxed);
+        assert_eq!(hub.game_holds(1919, 500), 1);
+        assert!(hub.may_leave(1919, 500));
+        GAME_EDGE.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn fullscreen_app_keeps_keys_local() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // 游戏里把光标推到屏边拖视角，不能把键鼠交给隔壁电脑
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -659,6 +925,7 @@ mod tests {
 
     #[test]
     fn no_handoff_while_a_game_hides_or_locks_the_cursor() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
@@ -673,6 +940,7 @@ mod tests {
 
     #[test]
     fn no_handoff_right_after_the_screens_change() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // 显示器插拔 / 唤醒时系统把光标挪到屏边：不能顺势把键鼠交出去
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

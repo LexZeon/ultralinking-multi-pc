@@ -19,6 +19,7 @@ use ultralinking_core::screen::Want;
 use ultralinking_core::{DeviceView, FoundView, Handle, Notice, Status};
 
 mod border;
+mod transfer;
 
 /// 布局按原样存取（JSON）。v2：{"version":2,"devices":[{"id","x","y","pose":null}],"links":{...},"rev":...}，
 /// pose 留给 VR/AR 版放三维位置和朝向；rev 由核心库维护，用于多台电脑之间同步。
@@ -185,6 +186,19 @@ fn shared_prefs(app: AppHandle) -> serde_json::Value {
     engine(&app).map(|e| e.prefs()).unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// 「玩游戏时也能从屏边切走」：只存本机，默认关
+#[tauri::command]
+fn get_game_edge(app: AppHandle) -> bool {
+    engine(&app).is_some_and(|e| e.game_edge())
+}
+
+#[tauri::command]
+fn set_game_edge(app: AppHandle, on: bool) {
+    if let Some(e) = engine(&app) {
+        e.set_game_edge(on);
+    }
+}
+
 #[tauri::command]
 fn set_shared_pref(app: AppHandle, key: String, value: serde_json::Value) {
     if let Some(e) = engine(&app) {
@@ -246,6 +260,27 @@ fn refresh_perms(app: AppHandle) {
 async fn fix_firewall(app: AppHandle) -> firewall::State {
     let _ = tauri::async_runtime::spawn_blocking(firewall::setup).await;
     firewall_status(app).await
+}
+
+/// 给 AI 助手的授权：每台电脑 off / view / control（面板「连接 AI 助手」里的「助手能做什么」）
+#[tauri::command]
+async fn agent_access(app: AppHandle) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Access).await.unwrap_or_default()
+}
+
+/// 人在面板里改授权。id = 电脑 id 或 "all"；hours：0 = 一直有效
+#[tauri::command]
+async fn agent_allow(app: AppHandle, id: String, level: String, hours: Option<f64>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    let Some(level) = ultralinking_core::agent::Level::parse(&level) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Allow { dev: id, level, hours, by: "panel".into() }).await.unwrap_or_default()
+}
+
+#[tauri::command]
+async fn agent_log(app: AppHandle, n: Option<usize>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Log { n: n.unwrap_or(20) }).await.unwrap_or_default()
 }
 
 /// 本机的 AI 助手和接入状态（面板「连接 AI 助手」）
@@ -338,6 +373,21 @@ fn view_input(app: AppHandle, dev: String, input: ViewInput) {
     }
 }
 
+/// 总览：把文件放到那台电脑画面里的这个位置（nx, ny：0..1）
+#[tauri::command]
+async fn drop_files(app: AppHandle, dev: String, display: String, nx: f32, ny: f32, paths: Vec<String>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::json!({ "ok": false, "error": "notRunning" }) };
+    let rx = e.drop_files(&dev, &display, nx, ny, paths.into_iter().map(std::path::PathBuf::from).collect());
+    rx.await.unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "engine" }))
+}
+
+#[tauri::command]
+fn cancel_transfer(app: AppHandle, id: u64) {
+    if let Some(e) = engine(&app) {
+        e.cancel_transfer(id);
+    }
+}
+
 /// 本机能否截屏（Mac：屏幕录制）。prompt=true：用户刚打开「实时画面」，请求权限
 #[tauri::command]
 fn screen_permission(app: AppHandle, prompt: bool) -> bool {
@@ -419,14 +469,21 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PairDone { ok: true, .. } => reflect_collab(&h, true),
             // 被看、被操控时在本机屏幕四周亮一圈边框
             // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
-            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } => border::update(&h, Some(n2)),
+            // 收文件：屏幕下方的进度提示
+            Notice::Transfer { .. } => transfer::update(&h, &n2),
+            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } | Notice::Keyboard { .. } | Notice::AgentDriving { .. } | Notice::AgentHere { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             // 别的电脑请本机弹授权：把面板叫出来，说明是谁请求的、要打开什么
             Notice::PermRequested { .. } => show_panel(&h),
+            // 助手请求授权：把面板叫出来，打开「助手能做什么」
+            Notice::AgentAccessRequested { .. } => show_panel(&h),
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
+            Notice::LocalPref { key, value } if key == "gameEdge" => {
+                let _ = h.emit("prefs-changed", serde_json::json!({ "gameEdge": value }));
+            }
             Notice::LocalPref { key, value } if key == "ring" => {
                 let on = value.as_bool().unwrap_or(false);
                 apply_border(&h, on);
@@ -518,6 +575,9 @@ pub fn run() {
             border: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
+            agent_access,
+            agent_allow,
+            agent_log,
             list_devices,
             load_layout,
             save_layout,
@@ -541,6 +601,8 @@ pub fn run() {
             unwatch_screen,
             frame_ack,
             view_input,
+            drop_files,
+            cancel_transfer,
             screen_permission,
             open_screen_settings,
             relaunch,
@@ -548,6 +610,8 @@ pub fn run() {
             set_border_pref,
             shared_prefs,
             set_shared_pref,
+            get_game_edge,
+            set_game_edge,
             firewall_status,
             fix_firewall,
             request_perm,
@@ -563,6 +627,8 @@ pub fn run() {
                 let file = dir.join("panic.log");
                 let prev = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
+                    // 交出键鼠时光标是透明、冻结的：先恢复，免得出错后本机看不见光标
+                    ultralinking_core::input::emergency_restore();
                     let bt = std::backtrace::Backtrace::force_capture();
                     let thread = std::thread::current().name().unwrap_or("?").to_string();
                     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);

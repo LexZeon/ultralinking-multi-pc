@@ -74,3 +74,22 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.tar.gz
           if-no-files-found: ignore
+
+  # 开发版只留最新 5 个（用户 2026-12-09 定）：每出一个新的内测版，删掉更早的 build 版连同标签。正式版 v*（不带 -build.）不动
+  prune:
+    needs: build
+    if: github.ref_type != 'tag' && contains(github.event.head_commit.message, '[build]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep only the newest 5 preview builds
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          KEEP: 5
+        run: |
+          gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.tag_name | test("-build\\.[0-9]+$")) | "\(.tag_name | capture("-build\\.(?<n>[0-9]+)$").n) \(.id) \(.tag_name)"' \
+            | sort -n -r | tail -n +$((KEEP + 1)) | while read -r n id tag; do
+              echo "delete $tag"
+              gh api -X DELETE "repos/$REPO/releases/$id" || true
+              gh api -X DELETE "repos/$REPO/git/refs/tags/$tag" >/dev/null 2>&1 || true
+            done

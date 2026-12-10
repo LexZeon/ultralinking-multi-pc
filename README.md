@@ -1,115 +1,274 @@
+<div align="center">
+
+<p align="right"><a href="#zh"><img src="docs/images/lang-zh.svg" alt="中文" height="30"></a></p>
+
+<img src="design/app-icon.svg" alt="UltraLinking Multi PC icon" width="96">
+
 # UltraLinking Multi PC
 
-把你登录过的几台电脑连成一套：在托盘里打开「协同模式」，鼠标键盘就能像多显示器一样从一台电脑划到另一台。
-现在是预览版，Windows（x64 / ARM64）和 macOS 都能用，三台电脑互联已在真机上测通。主要有三块：
+<b>Several computers, one keyboard and mouse. Use them like one multi-monitor desk.</b><br>
+<b>电脑好几台，键鼠只要一套：把它们当成一张多显示器的桌子来用。</b>
 
-1. **托盘**：图标常驻托盘（Windows）/ 菜单栏（Mac）。右键菜单里可以开关协同模式、打开排列面板、退出；左键单击直接打开面板。关闭面板窗口只是隐藏，程序留在托盘。
-2. **排列页**：每块显示器按实际物理大小画出来，可以单独拖动（按住 Option/Alt 拖整台电脑），拖右下角调大小，拖动中靠近边线、中线会吸住并显示参考线。只有挨着的电脑之间鼠标才会穿过去。两台电脑挨着的地方有连接按钮，可以单独断开；多选后可以编组一起移动。侧栏写出鼠标路线，比如「DELL U2723QE 从右边出去 → MacBook Pro · Studio Display」。改动自动保存并同步到其他电脑，放错了按 ⌘Z / Ctrl+Z 撤销。附近还没连上的电脑直接出现在侧栏，点「连接」就开始配对；装好的版本默认开机自动运行（托盘菜单里可关）。
-3. **总览页**（和排列分开）：所有电脑一张地图，不管挨不挨着。这里不改摆放，只看和操控：打开「实时画面」后每块屏显示那台电脑此刻的画面，点一块屏放大，直接在画面上操作；侧栏的「操控」把键盘鼠标整个交给那台电脑；点侧栏的电脑地图会飞过去。托盘菜单可以直接打开排列或总览。
-   两页都能像地图一样缩放和平移：滚轮或双指捏合缩放，拖动或双指滑动平移，`+` `-` `0` 快捷键；两页各记各的视角。
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1d1d1f" alt="Apache-2.0"></a>
+<img src="https://img.shields.io/badge/macOS-13%2B-1d1d1f?logo=apple" alt="macOS 13+">
+<img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20·%20x64%20%2B%20ARM64-1d1d1f?logo=windows" alt="Windows 10 / 11, x64 and ARM64">
+<a href="https://github.com/LexZeon/ultralinking-multi-pc/releases"><img src="https://img.shields.io/github/v/release/LexZeon/ultralinking-multi-pc?include_prereleases&label=preview&color=1d1d1f" alt="Latest preview"></a>
 
-第一次打开会有一页「开始前」：逐项打开需要的系统权限（Mac 的辅助功能、Windows 防火墙），状态一目了然；别的电脑缺权限时，侧栏里可以直接让那台弹出授权。
+<img src="docs/images/hero.jpg" alt="The Arrange page: five displays from four computers laid out the way they sit on the desk, shared control on" width="100%">
 
-## 一句话安装
+<a href="#install">🚀 Install</a> · <a href="#features">✨ What it feels like</a> · <a href="#agents">🤖 For AI agents</a> · <a href="#safety">🛡️ Safety</a> · <a href="#thanks">🙏 Thanks</a> · <a href="#zh">📖 中文</a>
 
-把仓库地址发给任何 AI 助手（Claude、Codex、Cursor……）说「帮我装上」就行，它会照 [AGENTS.md](AGENTS.md) 运行安装命令。自己装也只要一条：
+<!-- DEMO VIDEO: replace the next line with the link (or an embedded video) once the new demo is ready. -->
+**▶ Demo video: coming soon · 演示视频：制作中**
+
+</div>
+
+> **Preview.** UltraLinking Multi PC works across the Macs and Windows PCs on one home or office network, and is tested daily on three of them (a Mac, a Windows ARM64 PC and a Windows x64 PC). Expect rough edges, and press **Ctrl+Alt+Esc** whenever you want your keyboard and mouse back.
+>
+> **预览版。** 同一个家庭或办公网络里的 Mac 和 Windows 电脑都能连，每天在三台电脑上实测（一台 Mac、一台 Windows ARM64、一台 Windows x64）。还会有毛糙的地方；随时按 **Ctrl+Alt+Esc** 就能把键盘鼠标收回来。
+
+<a id="en"></a>
+
+## 🌍 English
+
+You have a Mac for one thing and a PC for another, maybe a laptop on the side, and a keyboard and mouse in front of each. UltraLinking Multi PC turns them into one desk: lay out every screen the way it really sits, turn on **shared control** in the tray, and push the pointer off an edge onto the next computer. Your keyboard follows. Push back and you are home.
+
+And when a computer is not next to you, open **Overview**: every computer's screen on one map, live, and you can work on any of them right in the picture.
+
+<a id="features"></a>
+
+### ✨ What it feels like
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/arrange-en.jpg" alt="The Arrange page with every display at its real size" width="100%"><br><sub><b>🖥️ Arrange like monitors</b><br>Each display at its real physical size; drag it to where it sits on your desk. Displays snap, show guides, and only the ones that touch let the pointer through.</sub></td>
+<td width="50%" valign="top"><img src="docs/images/overview-en.jpg" alt="Overview: live pictures of every computer, and a note that the keyboard and mouse are now on the MacBook Pro" width="100%"><br><sub><b>🗺️ Overview, live</b><br>Every computer on one map, touching or not, showing what it shows right now. Click Control and the keyboard and mouse go there.</sub></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/closeup-en.jpg" alt="One display opened from Overview, with Operate and Look modes" width="100%"><br><sub><b>🔍 Work right in the picture</b><br>Click a display to open it. Operate to click and type on it, Look to just watch. Zoom like a camera; only the part you see is sent, so it stays sharp.</sub></td>
+<td width="50%" valign="top"><img src="docs/images/pair-en.jpg" alt="Entering the 6-digit code shown on the other computer" width="100%"><br><sub><b>🔗 Pair with a code</b><br>Computers nearby show up by themselves. A 6-digit code appears on the other computer; type it once and the two remember each other.</sub></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/assistant-en.jpg" alt="Connect an AI assistant: Claude Code connected, per-computer See and Operate access" width="100%"><br><sub><b>🤖 Hand it to your AI assistant</b><br>Connect Claude, Cursor, Codex and others in one click. Choose per computer whether an assistant may see or operate it, and for how long.</sub></td>
+<td width="50%" valign="top"><img src="docs/images/welcome-en.jpg" alt="Before You Start: network access, keyboard and mouse, open at login" width="100%"><br><sub><b>👋 One short setup</b><br>"Before You Start" asks for the few permissions it needs, once. A computer can even ask another one to show its permission prompt.</sub></td>
+</tr>
+</table>
+
+<p align="center"><sub>Pictures from the panel's preview with sample computers. Interface in English, 简体中文 and 日本語; it follows your system language.</sub></p>
+
+Also in the box:
+
+- 📁 **Drag files across.** Drag a file from Finder or Explorer over the screen edge and drop it anywhere on the next computer: the desktop, a folder, a chat window, any app. It is a real system drag on that computer, so it lands exactly where you let go. Or drop files onto a computer's live picture in Overview and they land at that spot. Encrypted, with progress at the bottom of the screen; Esc cancels, and a big file picks up where it stopped if the connection drops.
+- ⌨️ **Mac ↔ Windows feels native.** ⌘ and Ctrl swap when you cross, so copy and paste stay where your fingers expect. Text you copy on one computer pastes on the next.
+- 🖥️ **One monitor, two computers.** A screen wired to two computers can be marked as "in use by another computer", so the pointer and windows stay off it.
+- 🎮 **Games are safe.** While a full-screen game holds the pointer, the screen edges don't hand off.
+- 🔁 **Comes back by itself.** Opens at login and reconnects after a restart. Layout changes save automatically, sync to your other computers, and can be undone.
+- 🪟 **Lives in the tray / menu bar.** Turn shared control on or off, open Arrange or Overview, and that's it.
+
+<a id="install"></a>
+
+### 🚀 Install: give the address to your AI agent
+
+Send this to Claude Code, Codex, Cursor or any agent that can run commands on your computer:
+
+> Please install UltraLinking Multi PC from https://github.com/LexZeon/ultralinking-multi-pc by following its AGENTS.md, then tell me where the tray icon is.
+
+It reads [AGENTS.md](AGENTS.md), downloads the prebuilt installer for your system and starts the app. Nothing is compiled and no developer tools are installed. Do the same on each computer you want to link.
+
+Or run one line yourself:
 
 ```bash
-# macOS
+# macOS 13+ (Apple silicon or Intel)
 curl -fsSL https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.sh | bash
 ```
 ```powershell
-# Windows（PowerShell）
+# Windows 10 1809+ / 11, x64 or ARM64 (PowerShell)
 irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 | iex
 ```
 
-脚本直接下载对应系统和 CPU 的预编译安装包（Windows x64/ARM64、macOS 通用包），不用装任何开发工具；想从源码编译设 `ULTRALINKING_FROM_SOURCE=1`。
+- **Windows** shows one administrator prompt at the end: it lets your other computers through Windows Firewall. Choose Yes.
+- **Mac**: turn on UltraLinking under System Settings › Privacy & Security › Accessibility when asked. Screen Recording is only asked for when someone first wants to see that Mac's screen.
+- Linux is not supported yet.
 
-## 让 AI 助手帮你连电脑
+<a id="agents"></a>
 
-接上以后，可以直接跟 Claude、Cursor、Codex 这类助手说「把那台电脑连上」「把 Mac 挪到左边」「打开协同」。配对码只显示在被连的那台电脑屏幕上，助手会问你要。三种接法，任选一种：
+### 🤖 For AI agents
 
-1. **装的时候**：让 agent 照 [AGENTS.md](AGENTS.md) 安装，装完它会问你要不要把软件接到它自己身上，说「要」就行。
-2. **在软件里**：侧栏底部（或托盘菜单）点「连接 AI 助手」，本机装了的助手一键接入；别的助手点「复制提示词」粘给它，或者「复制路径」把程序路径发给它，它会自己接好。
-3. **命令行**：`ultralinking mcp install <助手>`，助手可以是 `claude-desktop`、`claude-code`、`cursor`、`windsurf`、`codex`、`gemini`、`vscode`（`auto` = 本机装了的全部）；`ultralinking mcp clients` 看装了哪些、接没接上。
+Agents can do more than install it. The app is also a command-line tool that prints JSON, and an MCP server (`ultralinking mcp`), so an assistant can list computers, pair a new one, rearrange screens, hand the keyboard over, and, if you allow it, see and operate any connected computer through this one.
 
-手动配置也可以：在助手的 MCP 设置里加一个 stdio 服务，命令是程序路径（Windows `%LOCALAPPDATA%\UltraLinking Multi PC\ultralinking.exe`，Mac `/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking`），参数 `mcp`。只改 `ultralinking` 这一项，原来的设置都保留，第一次改之前会留一份 `.ultralinking-backup`。
+```text
+ultralinking devices        computers, paired and this one
+ultralinking found          computers nearby, not paired yet
+ultralinking pair <id>      shows a code on that computer; the person reads it to the agent
+ultralinking layout set -   replace the arrangement
+ultralinking take <id>      hand the keyboard and mouse over   ·   ultralinking release
+ultralinking send <id> <file>... [--at 0.5,0.5]   drop files at that spot on that computer
+```
 
-## 排列和总览
+The full list is in [AGENTS.md](AGENTS.md). Pairing always needs the code from the other computer's screen, so an agent can't pair a computer you didn't ask for.
 
-- **排列**：每块屏按实际物理大小显示（系统报的毫米数），可以单独拖动，一台电脑的几块屏也能分开摆；按住 Option/Alt 拖动整台电脑。选中后拖右下角调大小，双击把手回到实际大小。只有挨着的屏之间鼠标会穿过去，跨电脑时按比例换算位置。
-- **总览**：打开「实时画面」后，每块屏显示那台电脑此刻的画面（只请求看得见的屏，清晰度跟着地图缩放走）。点一块屏放大来看：「操作」模式下直接在画面上点击、滚动、打字，操作那台电脑，不要求挨着；「查看」模式下只看。⌘/Ctrl+滚轮或双指捏合像摄像头一样放大缩小，放大时只传看得见的那一块，所以是清楚的。Ctrl+Alt+Esc 立刻停止操作。被看、被操作的电脑四周会亮一圈蓝边。
-- 看屏需要被看的电脑开着协同模式；Mac 还要允许「屏幕与系统录音」（打开实时画面、或第一次有人来看时才请求）。
-- 画面目前是系统截屏 + JPEG，按对方处理的节奏发（慢了自动降帧，画面不变不发）。下一步换成硬件 H.264/HEVC 编码以达到 60 帧、低于 50 毫秒。
+<a id="safety"></a>
 
-## 开发运行
+### 🛡️ Safety
 
-需要 Rust（stable）和 Node 18+。Windows 需要 WebView2（Win10/11 一般自带），Mac 需要 Xcode 命令行工具。
+- **Ctrl+Alt+Esc** brings your keyboard and mouse back at once, from anywhere. It also stops an AI assistant on the spot.
+- Computers talk directly over your local network, encrypted end to end (Noise, the same family of protocol as WireGuard). No account, no cloud, no relay server.
+- Pairing uses a one-time 6-digit code checked with SPAKE2; a wrong guess ends the attempt.
+- A computer that is being watched or controlled can glow a blue border, so nobody uses it behind your back.
+- Assistants only reach the app on the same computer, and only with the access you gave, per computer and for as long as you chose. Every action is in a log you can read.
+
+<details>
+<summary>🛠️ <b>Build from source</b></summary>
+
+You need Rust (stable) and Node 18+. Windows needs WebView2 (built into Windows 10/11); a Mac needs the Xcode Command Line Tools.
 
 ```bash
 npm install
-npm run dev      # 启动后看托盘/菜单栏图标
+npm run dev        # then look for the tray / menu bar icon
+npm run preview    # just the panel, in a browser, with sample computers
 ```
 
-只想看面板，不装 Rust 也行：用任意静态服务器打开 `src/` 目录（`npm run preview`），浏览器里会出现一个模拟的托盘按钮在右下角，布局存在 localStorage。
+Or let the installer build it: `ULTRALINKING_FROM_SOURCE=1 bash scripts/install.sh` (macOS) or set the same variable before `scripts\install.ps1` (Windows).
 
-## 目录
+- `crates/ultralinking-core`: discovery, pairing, encrypted links, keyboard and mouse capture and injection, screen pictures.
+- `src-tauri`: the tray app, the command line and the MCP server.
+- `src`: the panel (plain HTML, CSS and JavaScript). Each language is one file in `src/locales/`; to add one, copy `en.json`, translate it and send a pull request. No code changes needed.
+- Design rules are in [DESIGN.md](DESIGN.md); icon sources in `design/`.
 
+</details>
+
+<a id="thanks"></a>
+
+### 🙏 Thanks
+
+- **[Oink](https://github.com/oinkvm/oink)** (Oink Is Not only a KVM) inspired this project: peer-to-peer keyboard and mouse sharing across Windows and Mac, with a desktop app built on Tauri. UltraLinking Multi PC was written independently from scratch; it contains no Oink code and is not affiliated with or endorsed by Oink or its author. Thank you for showing it can be done well.<br>
+  Where they differ: UltraLinking arranges every display at its real size and only links the ones that touch; adds Overview, a live map where you can operate any computer from inside its picture; is built to be installed and driven by AI agents (command line, MCP, per-computer access); runs natively on Windows ARM64; and is Apache-2.0. Files are dragged as a real system drag on the receiving computer, so they land exactly where you let go, in any app, and can also be dropped onto a computer's live picture. Oink shares audio, which UltraLinking does not do yet. If that is what you need, go look at Oink.
+- UI ideas from [apple-design-skill](https://github.com/dickwu/apple-design-skill) (MIT, Peilin Wu) and [glisse](https://github.com/0kzh/glisse) (MIT, Kelvin Zhang). No code was copied.
+
+License: [Apache-2.0](LICENSE). See [NOTICE](NOTICE). macOS and Windows are trademarks of Apple and Microsoft; this project is not affiliated with them.
+
+---
+
+<a id="zh"></a>
+
+## 🀄 中文
+
+<p align="right"><a href="#top"><img src="docs/images/lang-en.svg" alt="English" height="30"></a></p>
+
+<p align="center"><a href="#zh-install">🚀 安装</a> · <a href="#zh-features">✨ 用起来是什么样</a> · <a href="#zh-agents">🤖 给 AI agent</a> · <a href="#zh-safety">🛡️ 安全</a> · <a href="#zh-thanks">🙏 鸣谢</a></p>
+
+一台 Mac 干这个，一台 PC 干那个，旁边可能还有台笔记本，每台面前都摆一套键盘鼠标。UltraLinking Multi PC 把它们变成一张桌子：照真实位置把每块屏摆好，在托盘里打开**协同模式**，把鼠标推出屏幕边缘，就到了旁边那台电脑，键盘也跟着过去；推回来就回到本机。
+
+不在手边的电脑，打开**总览**：所有电脑的屏幕在一张地图上实时显示，直接在画面上就能操作。
+
+<a id="zh-features"></a>
+
+### ✨ 用起来是什么样
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/arrange-zh.jpg" alt="排列页：每块屏按真实大小摆放，协同模式已打开" width="100%"><br><sub><b>🖥️ 像排显示器一样排电脑</b><br>每块屏按真实物理尺寸显示，拖到它在桌上的位置。会吸附、有参考线；只有挨着的屏之间鼠标才会穿过去。</sub></td>
+<td width="50%" valign="top"><img src="docs/images/overview-zh.jpg" alt="总览：每台电脑的实时画面，提示键盘鼠标已交给 MacBook Pro" width="100%"><br><sub><b>🗺️ 总览，实时画面</b><br>所有电脑一张地图，挨不挨着都在，显示它们此刻的画面。点「操控」，键盘鼠标就交给那台电脑。</sub></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/closeup-zh.jpg" alt="从总览点开一块屏，有操作和查看两种模式" width="100%"><br><sub><b>🔍 直接在画面上干活</b><br>点一块屏放大。「操作」模式下直接点击、打字，「查看」模式下只看。像摄像头一样缩放，只传看得见的那块，所以是清楚的。</sub></td>
+<td width="50%" valign="top"><img src="docs/images/pair-zh.jpg" alt="输入另一台电脑上显示的 6 位配对码" width="100%"><br><sub><b>🔗 一个配对码连上</b><br>附近的电脑自己会出现。另一台电脑上弹出 6 位码，输一次，两台电脑就记住彼此了。</sub></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/assistant-zh.jpg" alt="连接 AI 助手：Claude Code 已接入，可逐台设置查看和操作权限" width="100%"><br><sub><b>🤖 交给你的 AI 助手</b><br>Claude、Cursor、Codex 等一键接入。每台电脑单独决定助手能不能看、能不能操作，给多久。</sub></td>
+<td width="50%" valign="top"><img src="docs/images/welcome-zh.jpg" alt="开始之前：网络访问、键盘和鼠标、开机时自动运行" width="100%"><br><sub><b>👋 只设置一次</b><br>「开始之前」把需要的几个权限一次问完。一台电脑还能让另一台弹出它的授权窗口。</sub></td>
+</tr>
+</table>
+
+<p align="center"><sub>图片来自面板的预览模式，电脑都是示例。界面有简体中文、English、日本語，默认跟随系统语言。</sub></p>
+
+另外还有：
+
+- 📁 **拖着文件过去。** 在 Finder 或资源管理器里拖起一个文件，划过屏幕边缘，放在另一台电脑的任何地方：桌面、文件夹、聊天窗口、任何程序。那台电脑上发起的是一次真正的系统拖放，松手在哪就落在哪。也可以把文件拖到总览里某台电脑的实时画面上，落在画面里松手的位置。全程加密，屏幕下方显示进度，按 Esc 取消；大文件断线了会接着传。
+- ⌨️ **Mac 和 Windows 互相操作很顺手。** 跨过去时 ⌘ 和 Ctrl 自动对调，复制粘贴还在手指习惯的位置。一台电脑上复制的文字，到另一台直接粘贴。
+- 🖥️ **一台显示器接两台电脑。** 可以标成「正在给别的电脑用」，鼠标和窗口就不会跑到那块屏上。
+- 🎮 **打游戏不误交。** 全屏游戏锁住鼠标时，推到屏幕边也不会交出去。
+- 🔁 **自己回来。** 开机自动运行，重启后自动重连。排列改动自动保存、同步到其他电脑，可以撤销。
+- 🪟 **住在托盘 / 菜单栏里。** 开关协同模式、打开排列或总览，就这些。
+
+<a id="zh-install"></a>
+
+### 🚀 安装：把仓库地址交给你的 AI agent
+
+把下面这句话发给 Claude Code、Codex、Cursor，或者任何能在你电脑上运行命令的 agent：
+
+> 请按照 https://github.com/LexZeon/ultralinking-multi-pc 里的 AGENTS.md 帮我装上 UltraLinking Multi PC，装好后告诉我托盘图标在哪。
+
+它会读 [AGENTS.md](AGENTS.md)，下载适合你系统的预编译安装包并启动。不用编译，也不会给你装开发工具。每台想连起来的电脑都这样装一次。
+
+也可以自己运行一行：
+
+```bash
+# macOS 13+（Apple 芯片或 Intel）
+curl -fsSL https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.sh | bash
 ```
-src/                 面板前端（纯 HTML/CSS/JS，无框架）
-  layout.js          吸附、对齐、邻接边、连通性检查
-  i18n.js            读取语言文件
-  locales/*.json     每种语言一个文件（托盘菜单也用它）
-  api.js             在 Tauri 里调 Rust 命令；在浏览器里用 localStorage 模拟
-  main.js            拖动、渲染、保存
-src-tauri/src/lib.rs 托盘菜单、协同模式状态、模拟设备、布局读写
-src-tauri/src/i18n.rs 托盘菜单读语言文件
-scripts/install.*   一键安装（macOS / Windows）
-AGENTS.md           给 AI 助手看的安装说明
+```powershell
+# Windows 10 1809+ / 11，x64 或 ARM64（PowerShell）
+irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 | iex
 ```
 
-布局保存位置：系统的应用配置目录下 `dev.ultralinking.multipc/layout.json`
-（Windows：`%APPDATA%`，Mac：`~/Library/Application Support`）。
-格式（v2）：`{"version":2,"devices":[{"id","x","y","pose":null}]}`，每台电脑一个偏移，单位是虚拟桌面像素，本机第一块屏左上角为 (0,0)。
-每块屏的位置 = 电脑偏移 + 它在系统设置里的位置。显示器还带 `physicalMm`（实际尺寸），`pose` 留给以后的 VR/AR 版放三维位置和朝向。
+- **Windows** 最后会弹一次管理员确认：让你的其他电脑能穿过 Windows 防火墙连进来。选「是」。
+- **Mac**：提示时在「系统设置 › 隐私与安全性 › 辅助功能」里打开 UltraLinking。「屏幕录制」只在第一次有人要看这台 Mac 的屏幕时才问。
+- 暂不支持 Linux。
 
-## 性能
+<a id="zh-agents"></a>
 
-`node scripts/perf.mjs <面板地址>` 用无头 Chrome 测首屏、平移缩放的帧间隔、事件处理耗时、拖动松手的重排耗时和内存，输出 JSON 方便前后对比。加 `?stress=30` 可以模拟 30 台电脑、60 块屏。
+### 🤖 给 AI agent
 
-做法：元素只在结构变化时重建；平移缩放只改 `transform`，每帧最多算一次；滚轮里不读排版信息。
+agent 不只能帮你装。程序本身也是一个输出 JSON 的命令行工具，还是一个 MCP 服务器（`ultralinking mcp`）：助手可以列出电脑、配对新电脑、重新摆屏幕、把键盘交出去；你允许的话，还能经由这台电脑查看和操作任何一台连着的电脑。
 
-## 技术选型（目前是猜测，欢迎推翻）
+```text
+ultralinking devices        已配对的电脑和本机
+ultralinking found          附近还没配对的电脑
+ultralinking pair <id>      在那台电脑上显示配对码，由你念给 agent
+ultralinking layout set -   替换排列
+ultralinking take <id>      把键盘鼠标交过去   ·   ultralinking release 收回
+ultralinking send <id> <文件>... [--at 0.5,0.5]   把文件放到那台电脑屏上的这个位置
+```
 
-| 选择 | 为什么 | 待确认 |
-|---|---|---|
-| Tauri 2（Rust + 系统 WebView） | 一套代码出 Windows 和 Mac；安装包小；Rust 适合以后写底层的键鼠捕获和网络 | 是否接受 Rust |
-| 前端不用框架 | 原型只有一个面板，框架是负担 | 面板变复杂后可能换 Svelte 或 React |
-| 布局存本地 JSON | 原型够用 | 以后要在各台电脑之间同步布局 |
-| 「登录过的电脑」= 模拟列表 | 还没决定账号体系 | 用账号登录同步设备列表，还是局域网自动发现 + 配对码 |
+完整列表见 [AGENTS.md](AGENTS.md)。配对一定要另一台电脑屏幕上的码，所以 agent 没法连你没让它连的电脑。
 
-后面真正连接电脑时还要定：键鼠捕获方式（Windows 低级钩子 / Mac CGEventTap + 辅助功能权限）、传输（局域网 QUIC 或 TCP+TLS）、点对点还是主从。
+<a id="zh-safety"></a>
 
-## 语言
+### 🛡️ 安全
 
-界面和托盘菜单默认跟随系统语言，面板左下角可以切换。现在有简体中文、English、日本語。
+- 任何时候按 **Ctrl+Alt+Esc**，键盘鼠标立刻回到本机；正在操作的 AI 助手也会马上停下。
+- 电脑之间在局域网里直连，端到端加密（Noise，和 WireGuard 同一族的协议）。没有账号、没有云、没有中转服务器。
+- 配对用一次性 6 位码，SPAKE2 校验；猜错一次这次配对就作废。
+- 被看或被操作的电脑可以亮一圈蓝边，没人能背着你用它。
+- 助手只能在同一台电脑上和本程序说话，并且只有你给的权限：逐台给、给多久你定。每个动作都记在日志里，随时能看。
 
-**加一种语言不用改代码**：复制 `src/locales/en.json`，改名成新语言代码（如 `ko.json`、`fr.json`、`zh-TW.json`），翻译里面的文字，`_name` 写这种语言自己的名字，提交即可。没翻译的词自动用英文。桌面版编译时会自动把所有语言文件打进程序；浏览器预览运行 `npm run locales` 刷新语言列表。
+<details>
+<summary>🛠️ <b>从源码编译</b></summary>
 
-## 设计
+需要 Rust（stable）和 Node 18+。Windows 需要 WebView2（Win10/11 自带），Mac 需要 Xcode 命令行工具。
 
-完整规范见 [DESIGN.md](DESIGN.md)，图标源文件在 `design/`。
+```bash
+npm install
+npm run dev        # 启动后看托盘 / 菜单栏图标
+npm run preview    # 只看面板：浏览器里打开，用示例电脑
+```
 
-面板按「极简、像艺术品」的方向做：界面本身近乎无彩，排列区像一间安静的展厅，每台电脑是一块发光的画布，颜色只留给画面和一个主按钮。
-分层遵循 Apple 的人机界面指南：侧栏、开关、托盘菜单属于功能层，用玻璃材质；排列区属于内容层，不用玻璃。
-桌面版窗口底材用系统材质（Mac 毛玻璃，Win11 Mica），通过 `window-vibrancy` 实现；浏览器预览里用 CSS `backdrop-filter` 近似。
-支持深色模式、减少透明度、增强对比度、减少动态效果。
+也可以让安装脚本来编译：`ULTRALINKING_FROM_SOURCE=1 bash scripts/install.sh`（macOS），Windows 上设同样的环境变量再运行 `scripts\install.ps1`。
 
-## 鸣谢
+- `crates/ultralinking-core`：发现、配对、加密连接、键鼠捕获和注入、屏幕画面。
+- `src-tauri`：托盘程序、命令行和 MCP 服务器。
+- `src`：面板（纯 HTML、CSS、JavaScript）。每种语言一个文件，在 `src/locales/`；想加一种语言，复制 `en.json` 翻译后提 PR 就行，不用改代码。
+- 设计规范见 [DESIGN.md](DESIGN.md)，图标源文件在 `design/`。
 
-- UI 设计参考了 [apple-design-skill](https://github.com/dickwu/apple-design-skill)（MIT，Peilin Wu）整理的 Apple HIG 与 Liquid Glass 跨平台做法，以及 [glisse](https://github.com/0kzh/glisse)（MIT，Kelvin Zhang）的 Liquid Glass 网页实现思路。没有复制它们的代码。
-- 产品思路参考了 [Oink](https://github.com/oinkvm/oink)（Oink Is Not only a KVM）：点对点、跨 Windows/Mac、用 Tauri 做桌面外壳。本项目没有使用 Oink 的任何代码，与 Oink 无隶属关系。谢谢 Oink 的作者。
+</details>
 
-## 许可证
+<a id="zh-thanks"></a>
 
-[Apache-2.0](LICENSE)。
+### 🙏 鸣谢
+
+- 本项目受 **[Oink](https://github.com/oinkvm/oink)**（Oink Is Not only a KVM）启发：点对点、跨 Windows 和 Mac 共享键盘鼠标，用 Tauri 做桌面程序。UltraLinking Multi PC 是从零独立写的，不含 Oink 的任何代码，与 Oink 及其作者没有关联，也没有得到其认可。谢谢 Oink 证明了这件事能做好。<br>
+  不一样的地方：UltraLinking 按真实尺寸摆每一块屏，只连挨着的屏；多了「总览」，一张实时地图，能在画面里直接操作任何一台电脑；从一开始就为 AI agent 安装和操控而做（命令行、MCP、逐台授权）；原生支持 Windows ARM64；许可证是 Apache-2.0。拖文件时在接收的电脑上发起一次真正的系统拖放，松手在哪就落在哪、任何程序都能接，还能直接拖到总览里某台电脑的画面上。Oink 能共享声音，这个 UltraLinking 还没有；需要的话可以去看看 Oink。
+- 界面思路参考了 [apple-design-skill](https://github.com/dickwu/apple-design-skill)（MIT，Peilin Wu）和 [glisse](https://github.com/0kzh/glisse)（MIT，Kelvin Zhang），没有复制它们的代码。
+
+许可证：[Apache-2.0](LICENSE)，另见 [NOTICE](NOTICE)。macOS 和 Windows 分别是 Apple 和 Microsoft 的商标，本项目与它们无关。
