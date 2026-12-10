@@ -259,6 +259,8 @@ pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + 
     )
     .unwrap_or(false);
     if ok {
+        // 窗口刚 orderFront，窗口服务器还没把它放到屏幕上：马上按下的话点会穿过去落到下面的窗口
+        std::thread::sleep(Duration::from_millis(60));
         // 左键一直没按下来：5 秒后收掉（拖放开始了就不管，结束时自己收）
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(5));

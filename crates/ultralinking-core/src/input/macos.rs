@@ -349,6 +349,8 @@ unsafe impl Sync for Src {}
 
 pub struct Mac {
     src: Src,
+    /// 「硬件」状态的事件源：用它松开左键，系统记的按键状态才真的变成松开（结束本机正在进行的拖放要靠这个）
+    hid: Src,
     /// 双击判断：上次按下的键、时间、位置、连击数
     clicks: Mutex<(u8, Instant, (i32, i32), i64)>,
     wheel: Mutex<(i32, i32)>,
@@ -360,7 +362,18 @@ impl Mac {
         if !src.is_null() {
             unsafe { CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0) };
         }
-        Mac { src: Src(src), clicks: Mutex::new((255, Instant::now(), (0, 0), 0)), wheel: Mutex::new((0, 0)) }
+        let hid = unsafe { CGEventSourceCreate(1) }; // HIDSystemState
+        Mac { src: Src(src), hid: Src(hid), clicks: Mutex::new((255, Instant::now(), (0, 0), 0)), wheel: Mutex::new((0, 0)) }
+    }
+
+    /// 像真鼠标那样松开/按下左键（改的是系统记的硬件按键状态）
+    fn hid_left(&self, down: bool, x: i32, y: i32) {
+        super::drag_mac::note_left(down);
+        let src = if self.hid.0.is_null() { self.src.0 } else { self.hid.0 };
+        unsafe {
+            let e = CGEventCreateMouseEvent(src, if down { LEFT_DOWN } else { LEFT_UP }, CGPoint { x: x as f64 + 0.5, y: y as f64 + 0.5 }, 0);
+            self.post(e);
+        }
     }
 
     unsafe fn post(&self, e: CGEventRef) {
@@ -582,7 +595,7 @@ impl Platform for Mac {
             if kind == 0 {
                 self.inject_move(px, py, px - x, py - y, 1);
             } else {
-                self.inject_button(0, false, px, py);
+                self.hid_left(false, px, py);
             }
         };
         match super::drag_mac::probe(x, y, &post) {

@@ -101,6 +101,8 @@ impl IDropTarget_Impl for Shield_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> WinResult<()> {
+        // 拒收的挡板上松开时系统调的是 DragLeave，不是 Drop：一样算结束，探测不用干等
+        let _ = self.dropped.send(());
         Ok(())
     }
     fn Drop(&self, _obj: Ref<IDataObject>, _k: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> WinResult<()> {
