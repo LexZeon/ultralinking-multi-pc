@@ -37,6 +37,12 @@ pub fn note_left_down() {
     });
 }
 
+/// 左键按下以来拖放剪贴板变过 = 正在系统拖放（跨进程查一次，只在光标顶到屏边时用）
+pub fn drag_in_progress() -> bool {
+    let before = DOWN_COUNT.load(Ordering::Acquire);
+    before != isize::MIN && drag_pb().changeCount() != before
+}
+
 fn dragging_files() -> Option<Vec<PathBuf>> {
     let pb = drag_pb();
     let before = DOWN_COUNT.load(Ordering::Acquire);

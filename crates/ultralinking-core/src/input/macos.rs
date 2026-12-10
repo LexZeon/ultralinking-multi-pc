@@ -76,6 +76,7 @@ extern "C" {
 
     fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
     fn CGCursorIsVisible() -> u8;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> u8;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGDisplayHideCursor(d: CGDirectDisplayID) -> i32;
     fn CGDisplayShowCursor(d: CGDirectDisplayID) -> i32;
@@ -549,8 +550,14 @@ impl Platform for Mac {
     }
 
     fn edge_blocked(&self) -> bool {
-        // 全屏游戏会藏起系统光标；我们自己交出控制时也会藏，但那时已经不走到这里
-        unsafe { CGCursorIsVisible() == 0 }
+        // 全屏游戏会藏起系统光标；我们自己交出控制时也会藏，但那时已经不走到这里。
+        // 系统拖放文件时光标也会被报成「看不见」（拖着的是文件图标）：左键按着、正在拖文件就照常交出去
+        if unsafe { CGCursorIsVisible() } != 0 {
+            return false;
+        }
+        // 1 = kCGEventSourceStateHIDSystemState，0 = 左键
+        let left_down = unsafe { CGEventSourceButtonState(1, 0) } != 0;
+        !(left_down && super::drag_mac::drag_in_progress())
     }
 
     fn ascii_input(&self, on: bool) {
