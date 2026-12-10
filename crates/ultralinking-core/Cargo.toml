@@ -16,7 +16,7 @@ getrandom = "0.2"
 mdns-sd = "0.20"
 if-addrs = "0.13"
 socket2 = { version = "0.5", features = ["all"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
 arboard = { version = "3", default-features = false }
 log = "0.4"
 jpeg-encoder = "0.7"
@@ -30,7 +30,9 @@ uuid = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSUUID", "NSObject", "NSValue"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSUUID", "NSObject", "NSValue", "NSURL", "NSGeometry"] }
+# 拖放传文件：在光标下发起系统拖放、认出正在进行的拖放
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow", "NSPanel", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSPasteboard", "NSPasteboardItem", "NSEvent", "NSImage", "NSWorkspace", "NSColor", "NSGraphics", "objc2-core-foundation"] }
 objc2-core-bluetooth = "0.3"
 dispatch2 = "0.3"
 
@@ -58,6 +60,15 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_SystemServices",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
   "Foundation",
   "Foundation_Collections",
   "Devices_Bluetooth",

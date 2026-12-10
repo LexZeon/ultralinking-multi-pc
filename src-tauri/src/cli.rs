@@ -282,6 +282,29 @@ pub fn main(args: &[String]) -> i32 {
         ["perm", "request", id, kind] => live("permRequest", serde_json::json!({ "id": id, "kind": kind })),
         ["found"] => live("found", serde_json::json!({})),
         ["stats"] => live("stats", serde_json::json!({})),
+        // 把文件放到那台电脑上（和总览里拖到它的画面上一样）：默认放在主屏正中，--at 0.2,0.8 指定位置，--screen 指定屏
+        ["send", id, rest @ ..] if !rest.is_empty() => {
+            let (mut paths, mut at, mut screen) = (Vec::new(), (0.5f64, 0.5f64), String::new());
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match *a {
+                    "--at" => {
+                        if let Some((x, y)) = it.next().and_then(|v| v.split_once(',')) {
+                            at = (x.trim().parse().unwrap_or(0.5), y.trim().parse().unwrap_or(0.5));
+                        }
+                    }
+                    "--screen" => screen = it.next().map(|s| s.to_string()).unwrap_or_default(),
+                    p => {
+                        let pb = std::path::PathBuf::from(p);
+                        let abs = if pb.is_absolute() { pb } else { std::env::current_dir().map(|d| d.join(&pb)).unwrap_or(pb) };
+                        paths.push(abs.to_string_lossy().to_string());
+                    }
+                }
+            }
+            live("send", serde_json::json!({ "id": id, "paths": paths, "nx": at.0, "ny": at.1, "screen": screen }))
+        }
+        ["transfers"] => live("transfers", serde_json::json!({})),
+        ["transfer", "cancel", id] => live("cancelTransfer", serde_json::json!({ "id": id.parse::<u64>().unwrap_or(0) })),
         ["probe", id, rest @ ..] => {
             let secs = rest.first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(10.0);
             live("probe", serde_json::json!({ "id": id, "seconds": secs }))

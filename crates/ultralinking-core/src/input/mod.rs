@@ -14,7 +14,11 @@ use std::sync::{
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
+mod drag_mac;
+#[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod drag_win;
 #[cfg(target_os = "windows")]
 mod win_display;
 #[cfg(target_os = "windows")]
@@ -38,6 +42,17 @@ pub enum Captured {
     Escape,
     /// 本机物理鼠标在本机点了一下（键鼠没交出去时）：键盘该回到/跟到这台
     LocalClick,
+    /// 拖着别的电脑传来的文件时本机物理左键松开了（先拦下：文件没取完就等取完再放下）
+    DropRelease,
+}
+
+/// 光标拖着东西离开本机屏边时，本机系统里有没有一次拖放
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragProbe {
+    /// 没在拖放（选文字、拖窗口之类）：什么都没动
+    None,
+    /// 在拖放：拖着这些文件（可能为空 = 拖的不是文件）。本机这次拖放已经安全结束在一个不接收的小窗口上
+    Drag(Vec<std::path::PathBuf>),
 }
 
 pub trait Platform: Send + Sync + 'static {
@@ -93,6 +108,16 @@ pub trait Platform: Send + Sync + 'static {
     /// 把摘掉的屏全部恢复到原来的排列
     fn restore_displays(&self) -> Result<(), String> {
         Err("unsupported".into())
+    }
+    /// 光标拖着东西要离开本机（左键按着）：本机正在拖放吗？拖的是哪些文件？
+    /// 在拖放时要把它安全结束（不能落进光标下的程序里），最多阻塞几百毫秒
+    fn drag_probe(&self) -> DragProbe {
+        DragProbe::None
+    }
+    /// 在 (x, y) 放一个小窗口：下一次左键按在它上面时，从它发起一次系统拖放，拖着这些文件（只许复制）。
+    /// 返回时窗口已经就绪；拖放结束时调 done(放下了没有)。不支持时返回 false
+    fn drag_source(&self, _paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, _done: Box<dyn FnOnce(bool) + Send>) -> bool {
+        false
     }
     /// DDC/CI：显示器现在的输入源（VCP 0x60）。慢（几十毫秒），不要在钩子或引擎线程里调
     fn ddc_input(&self, _id: &str) -> Option<u16> {
@@ -181,6 +206,8 @@ pub struct Hub {
     displays_at: Mutex<Option<std::time::Instant>>,
     /// 只把键盘交给别的电脑（鼠标留在本机）：别的电脑上的鼠标刚点过，键盘跟着它走
     kb_follow: AtomicBool,
+    /// 本机正拖着别的电脑传来的文件：物理左键松开先拦下交给引擎
+    hold_up: AtomicBool,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
@@ -198,6 +225,7 @@ impl Hub {
             fs_cache: Mutex::new(None),
             displays_at: Mutex::new(None),
             kb_follow: AtomicBool::new(false),
+            hold_up: AtomicBool::new(false),
             tx,
             platform,
         })
@@ -237,6 +265,20 @@ impl Hub {
             h.pass_up.clear();
         }
         self.kb_follow.store(on, Ordering::Release);
+    }
+
+    pub fn set_hold_up(&self, on: bool) {
+        self.hold_up.store(on, Ordering::Release);
+    }
+
+    /// 本机物理上按着这个鼠标键吗
+    pub fn is_down(&self, b: u8) -> bool {
+        self.held.lock().unwrap().down.contains(&(BUTTON_BASE + b as u16))
+    }
+
+    /// 交出控制时就按着的这个鼠标键，松开时也交给对方（拖着文件过去了：在那边放下），不还给本机
+    pub fn adopt_button(&self, b: u8) {
+        self.held.lock().unwrap().pass_up.remove(&(BUTTON_BASE + b as u16));
     }
 
     pub fn kb_follow(&self) -> bool {
@@ -445,6 +487,14 @@ impl Hub {
                 | (has(keymap::L_SHIFT, keymap::R_SHIFT) as u8) << 2
                 | (has(keymap::L_GUI, keymap::R_GUI) as u8) << 3;
             ESC_MODS.store(m, Ordering::Relaxed);
+        }
+        if !self.grabbed() && code == BUTTON_BASE && !down && self.hold_up.load(Ordering::Acquire) {
+            drop(h);
+            if self.tx.send(Captured::DropRelease).is_ok() {
+                return true;
+            }
+            self.hold_up.store(false, Ordering::Release);
+            return false;
         }
         if !self.grabbed() && code >= BUTTON_BASE {
             // 本机物理鼠标在本机点了一下：键盘回到这台；别的电脑的键盘也跟过来（引擎决定发不发）
@@ -667,6 +717,17 @@ impl Injector {
             self.recent.pop_front();
         }
         self.recent.push_back((x, y));
+    }
+
+    pub fn left_down(&self) -> bool {
+        self.buttons & 1 != 0
+    }
+
+    /// 这个键已经由别处放开了（拖放结束在小窗口上）：记成松开，不再注入
+    pub fn forget_button(&mut self, b: u8) {
+        if b < 8 {
+            self.buttons &= !(1 << b);
+        }
     }
 
     /// 报告的边没有通往别处（或对方不接），允许下次再报告

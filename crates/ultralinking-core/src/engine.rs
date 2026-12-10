@@ -14,6 +14,8 @@ use crate::perms::{self, PermState};
 #[path = "engine_agent.rs"]
 mod agent_impl;
 pub use agent_impl::{AgentCmd, AgentOp};
+#[path = "engine_files.rs"]
+mod files_impl;
 
 use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_PERMS, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
@@ -125,6 +127,8 @@ pub enum Notice {
     AgentStopped,
     /// 助手请人给授权：打开面板的「助手能做什么」，标出那台（None = 所有电脑）
     AgentAccessRequested { dev: Option<String>, name: Option<String>, level: String, why: String },
+    /// 拖放传文件的进度。incoming：本机在收（dev = 文件来自哪台）；否则是本机在总览里发给 dev 的
+    Transfer { id: u64, dev: String, name: String, label: String, done: u64, total: u64, state: crate::files::State, incoming: bool, reason: String },
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -256,6 +260,10 @@ enum Cmd {
     Probe { peer: String, ms: u64, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     ProbeTick,
     ProbeEnd,
+    /// 总览：把文件放到那台电脑那块屏的 (nx, ny) 处
+    DropFiles { dev: String, display: String, nx: f32, ny: f32, paths: Vec<PathBuf>, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
+    CancelXfer(u64),
+    Transfers(tokio::sync::oneshot::Sender<serde_json::Value>),
 }
 
 #[derive(Clone)]
@@ -411,6 +419,20 @@ impl Handle {
         rx
     }
     /// 本机能不能截屏（Mac：屏幕录制权限）。prompt=true 时请求（用户在总览里打开「实时画面」时）
+    /// 总览：把文件放到 dev 的 display 上 (nx, ny)（0..1）处。dev 可以是 id 或名字
+    pub fn drop_files(&self, dev: &str, display: &str, nx: f32, ny: f32, paths: Vec<PathBuf>) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::DropFiles { dev: dev.into(), display: display.into(), nx, ny, paths, reply: tx });
+        rx
+    }
+    pub fn cancel_transfer(&self, id: u64) {
+        self.cmd(Cmd::CancelXfer(id));
+    }
+    pub fn transfers(&self) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::Transfers(tx));
+        rx
+    }
     pub fn screen_permission(&self, prompt: bool) -> bool {
         self.screen.permitted(prompt)
     }
@@ -441,6 +463,10 @@ enum Ev {
     PasteKeys { mac: bool },
     /// 局域网 UDP 快速通道收到的（已解密、只会是 Mv / Ping / Pong）
     Udp { conn: u64, msg: Msg },
+    /// 取文件的进度
+    Xfer(crate::files::Progress),
+    /// 本机发起的系统拖放结束了
+    DragEnded { id: u64, dropped: bool },
 }
 
 fn ev_kind(ev: &Ev) -> &'static str {
@@ -468,6 +494,8 @@ fn ev_kind(ev: &Ev) -> &'static str {
         Ev::Fetched { .. } => "fetched",
         Ev::PasteKeys { .. } => "paste",
         Ev::Udp { .. } => "udp",
+        Ev::Xfer(_) => "xfer",
+        Ev::DragEnded { .. } => "dragEnded",
     }
 }
 
@@ -684,6 +712,8 @@ struct Engine {
     wifi_tried: bool,
     /// 引擎主循环有没有被慢操作卡住（键鼠事件都要排在它后面）
     loop_stats: LoopStats,
+    /// 拖放传文件
+    files: files_impl::FilesState,
 }
 
 struct ProbeRun {
@@ -903,6 +933,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         wifi: None,
         wifi_tried: false,
         loop_stats: LoopStats::default(),
+        files: files_impl::FilesState::new(),
         screen_asked: false,
         my_perms: Vec::new(),
         peer_perms: HashMap::new(),
@@ -966,6 +997,11 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         });
     }
     e.ensure_input(false);
+    e.files_sync_trusted();
+    {
+        let d = e.cfg.dir.clone();
+        std::thread::spawn(move || crate::files::cleanup(&d));
+    }
     e.my_perms = e.compute_perms();
     e.publish();
     tokio::spawn(e.run(ev_rx));
@@ -1077,6 +1113,9 @@ impl Engine {
             self.loop_stats.gaps += 1;
         }
         self.loop_stats.last_motion = Some(now);
+        if self.drag_holding() {
+            return; // 已经松手，正等文件取完在松手处放下：光标不动
+        }
         if let Some(push) = self.injector.motion(&self.hub.usable_displays(), dx, dy) {
             // 这台电脑上在玩游戏（全屏游戏、光标被藏起或锁住）：别的电脑的键鼠推到屏边也不走，
             // 不然游戏里推屏边拖视角就回去了。要回去按急停键（设置里可以放开）
@@ -1088,7 +1127,12 @@ impl Engine {
             let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
             match landing {
                 Some(l) => {
+                    // 拖着文件出去：本机这边的拖放先安全结束，文件清单随后交给控制方
+                    let carry = self.drag_leaving_here();
                     self.send(peer, Msg::Leave { dev: l.dev, display: l.display, x: l.x, y: l.y });
+                    if let Some(offer) = carry {
+                        self.send(peer, Msg::DragOut { offer });
+                    }
                     if let Some(c) = &self.clip {
                         let _ = c.send(ClipReq::Read { peer: peer.to_string() });
                     }
@@ -1528,6 +1572,8 @@ impl Engine {
                 }
             }
             Ev::Down { conn } => self.on_down(conn),
+            Ev::Xfer(p) => self.on_xfer(p),
+            Ev::DragEnded { id, dropped } => self.on_drag_ended(id, dropped),
             Ev::Fetched { peer, text } => {
                 if peer.is_empty() {
                     self.agent_clip_text("", text);
@@ -1565,6 +1611,7 @@ impl Engine {
         let ev = self.ev_tx.clone();
         let private = self.private.clone();
         let hello = self.hello(pair);
+        let reg = self.files.reg.clone();
         let bt = matches!(dial, Some(Dial::Bt(_))) || matches!(stream, Some(Wire::Bluetooth(_)));
         let radio = if matches!(dial, Some(Dial::Bt(_))) { self.bt.as_ref().map(|b| b.handle()) } else { None };
         let h = tokio::spawn(async move {
@@ -1586,7 +1633,7 @@ impl Engine {
                 },
                 (None, None) => return fail("unreachable"),
             };
-            run_conn(ev, id, stream, private, initiator, expect, hello, pair).await
+            run_conn(ev, id, stream, private, initiator, expect, hello, pair, reg).await
         });
         self.tasks.insert(id, h.abort_handle());
     }
@@ -1859,6 +1906,7 @@ impl Engine {
         self.agent_tick();
         self.loop_stats.record("tick.agent", t);
         self.check_handoff();
+        self.files_sync_trusted();
         // 断线检测和测延迟
         if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
@@ -2001,6 +2049,15 @@ impl Engine {
             Cmd::SetCollab(on) => self.set_collab_everywhere(on),
             Cmd::Probe { peer, ms, reply } => self.probe_start(peer, ms, reply),
             Cmd::ProbeTick => self.probe_tick(),
+            Cmd::DropFiles { dev, display, nx, ny, paths, reply } => {
+                let dev = self.agent_resolve(&dev).unwrap_or(dev);
+                let r = self.drop_files(dev, display, nx, ny, paths);
+                let _ = reply.send(r);
+            }
+            Cmd::CancelXfer(id) => self.cancel_xfer(id, None),
+            Cmd::Transfers(reply) => {
+                let _ = reply.send(self.transfers());
+            }
             Cmd::ProbeEnd => self.probe_end(),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
             Cmd::GameEdge(on) => {
@@ -2574,7 +2631,7 @@ impl Engine {
             Msg::Motion { dx, dy } => self.motion_in(&peer, dx, dy),
             Msg::Mv { s, x, y, .. } => self.on_mv(conn, s, x, y, false),
             Msg::Button { b, down } => {
-                if self.controlled_by.as_deref() == Some(&peer) {
+                if self.controlled_by.as_deref() == Some(&peer) && !(b == 0 && !down && self.drag_button_up()) {
                     self.injector.button(b, down);
                 }
             }
@@ -2591,8 +2648,20 @@ impl Engine {
                 }
             }
             Msg::PointerHere => self.on_pointer_here(&peer),
+            // —— 拖放传文件 ——
+            Msg::DragIn { offer } => {
+                if self.controlled_by.as_deref() == Some(&peer) {
+                    self.begin_incoming(offer, false);
+                }
+            }
+            Msg::DragOut { offer } => self.on_drag_out(&peer, offer),
+            Msg::DropAt { offer, display: _, x, y } => self.begin_overview(offer, peer.clone(), x, y),
+            Msg::XferState { id, done, total, state, reason } => self.on_xfer_state(&peer, id, done, total, state, reason),
+            Msg::XferCancel { id } => self.cancel_xfer(id, Some(&peer)),
+            Msg::FileGet { .. } | Msg::FileHead { .. } | Msg::FileData(_) | Msg::FileErr { .. } => {}
             Msg::Release => {
                 if self.controlled_by.as_deref() == Some(&peer) {
+                    self.drag_abort_on_release();
                     self.injector.release_all();
                     self.controlled_by = None;
                     self.notify(Notice::ControlledBy { dev: None, name: None });
@@ -2897,11 +2966,15 @@ impl Engine {
                 }
                 let sessions = &self.sessions;
                 match self.world().cross(&self.me.id, &display, side, x, y, &|d| sessions.contains_key(d)) {
-                    Some(l) => self.enter_remote(l.dev, l.display, l.x, l.y, (x, y)),
+                    Some(l) => {
+                        self.enter_remote(l.dev, l.display, l.x, l.y, (x, y));
+                        self.drag_crossed_local();
+                    }
                     None => self.hub.release(None),
                 }
             }
             Captured::LocalClick => self.on_local_click(),
+            Captured::DropRelease => self.local_drop_release(),
             Captured::Key { hid, down } if matches!(self.focus, Focus::Local) && self.kb_to.is_some() => {
                 let p = self.kb_to.clone().unwrap();
                 if !self.send(&p, Msg::Key { hid, down }) {
@@ -3269,7 +3342,7 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Option<TcpStream> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<Vec<u8>>, initiator: bool, expect: Option<String>, hello: Msg, pair: bool) {
+async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<Vec<u8>>, initiator: bool, expect: Option<String>, hello: Msg, pair: bool, reg: Arc<crate::files::Registry>) {
     let bt = matches!(stream, Wire::Bluetooth(_));
     let fail = |reason: String| {
         let _ = ev.send(Ev::Failed { conn: id, peer: expect.clone(), reason, bt });
@@ -3288,6 +3361,12 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
     }
     let their = match tokio::time::timeout(Duration::from_secs(if bt { 8 } else { 3 }), r.recv()).await {
         Ok(Ok(m @ Msg::Hello { .. })) => m,
+        // 数据连接：对方来取拖放的文件（握手后第一条就是 FileGet）。和键鼠连接分开，交给文件服务
+        Ok(Ok(m @ Msg::FileGet { .. })) if !initiator && !bt => {
+            let _ = ev.send(Ev::Failed { conn: id, peer: None, reason: "dataConnection".into(), bt });
+            crate::files::serve(reg, peer, r, w, m).await;
+            return;
+        }
         _ => return fail("没有收到问候".into()),
     };
     let their_pair = matches!(their, Msg::Hello { pair: true, .. });

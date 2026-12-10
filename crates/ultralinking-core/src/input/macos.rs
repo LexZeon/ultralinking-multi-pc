@@ -287,7 +287,10 @@ fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
                 let dy = CGEventGetIntegerValueField(ev, F_DELTA_Y) as f64;
                 hub.on_motion(p.x.floor() as i32, p.y.floor() as i32, dx, dy)
             }
-            LEFT_DOWN => hub.on_button(0, true),
+            LEFT_DOWN => {
+                super::drag_mac::note_left_down();
+                hub.on_button(0, true)
+            }
             LEFT_UP => hub.on_button(0, false),
             RIGHT_DOWN => hub.on_button(1, true),
             RIGHT_UP => hub.on_button(1, false),
@@ -370,6 +373,11 @@ impl Default for Mac {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 主屏高度（点）
+pub(super) fn main_height() -> f64 {
+    unsafe { CGDisplayBounds(CGMainDisplayID()).size.height }
 }
 
 fn hide() {
@@ -558,6 +566,25 @@ impl Platform for Mac {
         }
     }
 
+    fn drag_probe(&self) -> super::DragProbe {
+        let (x, y) = self.cursor();
+        let post = |kind: u8, px: i32, py: i32| {
+            if kind == 0 {
+                self.inject_move(px, py, px - x, py - y, 1);
+            } else {
+                self.inject_button(0, false, px, py);
+            }
+        };
+        match super::drag_mac::probe(x, y, &post) {
+            Some(p) => super::DragProbe::Drag(p),
+            None => super::DragProbe::None,
+        }
+    }
+
+    fn drag_source(&self, paths: Vec<std::path::PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+        super::drag_mac::source(paths, x, y, done)
+    }
+
     fn ungrab(&self, warp: Option<(i32, i32)>) {
         unsafe {
             if let Some((x, y)) = warp {
@@ -607,6 +634,9 @@ impl Platform for Mac {
     }
 
     fn inject_button(&self, b: u8, down: bool, x: i32, y: i32) {
+        if b == 0 && down {
+            super::drag_mac::note_left_down();
+        }
         let (ty, btn) = match (b, down) {
             (0, true) => (LEFT_DOWN, 0),
             (0, false) => (LEFT_UP, 0),

@@ -373,3 +373,12 @@ async function fakeDesktop(d, s, want, cursor) {
   g.fillText(now.toLocaleTimeString(), 6 * u, (s.height / u - 6) * u);
   return c.convertToBlob({ type: "image/jpeg", quality: 0.8 });
 }
+
+// 总览：把文件放到那台电脑某块屏的 (nx, ny) 处
+export async function dropFiles(dev, display, nx, ny, paths) {
+  if (inTauri) return tauri.core.invoke("drop_files", { dev, display, nx, ny, paths });
+  return { ok: false, error: "preview" };
+}
+export async function cancelTransfer(id) {
+  if (inTauri) return tauri.core.invoke("cancel_transfer", { id });
+}

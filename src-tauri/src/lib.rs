@@ -19,6 +19,7 @@ use ultralinking_core::screen::Want;
 use ultralinking_core::{DeviceView, FoundView, Handle, Notice, Status};
 
 mod border;
+mod transfer;
 
 /// 布局按原样存取（JSON）。v2：{"version":2,"devices":[{"id","x","y","pose":null}],"links":{...},"rev":...}，
 /// pose 留给 VR/AR 版放三维位置和朝向；rev 由核心库维护，用于多台电脑之间同步。
@@ -372,6 +373,21 @@ fn view_input(app: AppHandle, dev: String, input: ViewInput) {
     }
 }
 
+/// 总览：把文件放到那台电脑画面里的这个位置（nx, ny：0..1）
+#[tauri::command]
+async fn drop_files(app: AppHandle, dev: String, display: String, nx: f32, ny: f32, paths: Vec<String>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::json!({ "ok": false, "error": "notRunning" }) };
+    let rx = e.drop_files(&dev, &display, nx, ny, paths.into_iter().map(std::path::PathBuf::from).collect());
+    rx.await.unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "engine" }))
+}
+
+#[tauri::command]
+fn cancel_transfer(app: AppHandle, id: u64) {
+    if let Some(e) = engine(&app) {
+        e.cancel_transfer(id);
+    }
+}
+
 /// 本机能否截屏（Mac：屏幕录制）。prompt=true：用户刚打开「实时画面」，请求权限
 #[tauri::command]
 fn screen_permission(app: AppHandle, prompt: bool) -> bool {
@@ -453,6 +469,8 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PairDone { ok: true, .. } => reflect_collab(&h, true),
             // 被看、被操控时在本机屏幕四周亮一圈边框
             // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
+            // 收文件：屏幕下方的进度提示
+            Notice::Transfer { .. } => transfer::update(&h, &n2),
             Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } | Notice::Keyboard { .. } | Notice::AgentDriving { .. } | Notice::AgentHere { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
@@ -583,6 +601,8 @@ pub fn run() {
             unwatch_screen,
             frame_ack,
             view_input,
+            drop_files,
+            cancel_transfer,
             screen_permission,
             open_screen_settings,
             relaunch,

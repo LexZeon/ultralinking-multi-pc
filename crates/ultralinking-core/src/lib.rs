@@ -6,6 +6,7 @@ pub mod bluetooth;
 pub mod control;
 pub mod discovery;
 pub mod engine;
+pub mod files;
 pub mod geometry;
 pub mod input;
 pub mod keymap;

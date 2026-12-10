@@ -2,6 +2,7 @@ import * as api from "./api.js";
 import { t, apply, setLang, lang, languages, load as loadLocales } from "./i18n.js";
 import { adjacency, isolated, reconnect, normalize, defaultRects, displayRects, deviceRects, positionsOf, baseSize, inches, shift, liveSnap, overlaps, snapGroup } from "./layout.js";
 import * as live from "./live.js";
+import * as drop from "./drop.js";
 
 // 「3 小时前」：离线电脑上次在线的时间
 function ago(ms) {
@@ -82,6 +83,7 @@ async function init() {
     escKey,
     control: controlFromMap,
   });
+  drop.init({ stage, mode: () => mode, devices: () => devices, rects: () => rects, viewerTarget: live.dropTarget, toast: showToast });
   setupViews();
   fitView();
   render();
@@ -1459,6 +1461,8 @@ async function onEngine(n) {
       showToast(t("agentStopped"), 5000);
       if (!$("ai-sheet").hidden) renderAgent();
       return;
+    case "transfer":
+      return drop.onEngine(n);
     case "watchError":
     case "viewEnded":
     case "screenPermissionNeeded":

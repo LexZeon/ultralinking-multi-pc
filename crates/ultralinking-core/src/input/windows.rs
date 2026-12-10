@@ -425,6 +425,25 @@ impl Platform for Win {
         super::win_display::set_input(id, code)
     }
 
+    fn drag_probe(&self) -> super::DragProbe {
+        let (x, y) = cursor_pos();
+        // 挪一下光标（再挪回来），系统的拖放才会发现光标下换成了挡板
+        let nudge = || {
+            self.inject_move(x + 2, y, 2, 0, 1);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.inject_move(x, y, -2, 0, 1);
+        };
+        let release = || self.inject_button(0, false, x, y);
+        match super::drag_win::probe(x, y, &nudge, &release) {
+            Some(p) => super::DragProbe::Drag(p),
+            None => super::DragProbe::None,
+        }
+    }
+
+    fn drag_source(&self, paths: Vec<std::path::PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+        super::drag_win::source(paths, x, y, done)
+    }
+
     fn ungrab(&self, warp: Option<(i32, i32)>) {
         if let Some((x, y)) = warp {
             unsafe { SetCursorPos(x, y) };

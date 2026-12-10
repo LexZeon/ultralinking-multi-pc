@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -19,6 +19,8 @@ pub const VERSION_ASCII: u16 = 6;
 pub const VERSION_KB_FOLLOW: u16 = 7;
 /// 从这一版起鼠标位移改发 Mv（累计位置，局域网上同时走 TCP 和 UDP，谁先到用谁）
 pub const VERSION_UDP: u16 = 8;
+/// 从这一版起能拖放传文件（DragIn / DropAt，另开一条加密数据连接取文件）
+pub const VERSION_FILES: u16 = 9;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -120,6 +122,60 @@ pub enum Msg {
     /// 收方只认序号更大的，丢了的由下一个补上（累计值），所以 Wi-Fi 丢包时不用等 TCP 重传。
     /// b = 发它之前这条 TCP 连接上发过多少条别的消息：UDP 先到的位移要等它前面的点击、按键都到了才用，次序不乱
     Mv { s: u32, b: u32, x: f64, y: f64 },
+
+    // —— 版本 ≥ 9：拖放传文件 ——
+    /// 被控方 → 控制方：从我屏边拖出去的不只是光标，还拖着这些文件（控制方转给光标去的那台）
+    DragOut { offer: DragOffer },
+    /// 控制方 → 光标所在的那台：光标拖着这些文件进来了。在光标下发起一次真正的系统拖放，
+    /// 松手落在哪由那台的系统和程序决定；文件从 offer.src 另开数据连接去取
+    DragIn { offer: DragOffer },
+    /// 总览：把这些文件放到这块屏的这个点上（对方系统坐标）。对方先取完文件，再在那里拖放一次
+    DropAt { offer: DragOffer, display: String, x: i32, y: i32 },
+    /// 收文件的一方 → 发起的那台（总览里拖的那台）：进度。state 见 files::State
+    XferState { id: u64, done: u64, total: u64, state: u8, reason: String },
+    /// 取消这次传输（两个方向都可以发）
+    XferCancel { id: u64 },
+
+    // —— 数据连接（握手后第一条就是 FileGet，不发 Hello；只用来取文件，和键鼠互不排队）——
+    /// 取这次拖放里第 idx 个文件，从 offset 字节开始（续传）
+    FileGet { id: u64, idx: u32, offset: u64 },
+    /// 这个文件的总大小，随后是若干 FileData，直到文件末尾
+    FileHead { size: u64 },
+    FileData(Vec<u8>),
+    /// 取不了：notFound（拖放已过期或不认识）、changed（文件变了）、io
+    FileErr { reason: String },
+}
+
+/// 一次拖放里的文件：items 是拖着的那几项（文件或文件夹），文件夹展开成里面的每一项，
+/// rel 用 / 分隔、以拖着的那一项开头
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DragOffer {
+    /// 这次拖放的编号（随机）
+    pub id: u64,
+    /// 文件在哪台电脑上
+    pub src: String,
+    /// 那台的监听端口（数据连接连这里）
+    pub port: u16,
+    pub items: Vec<FileItem>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FileItem {
+    pub rel: String,
+    pub size: u64,
+    pub dir: bool,
+    /// 文件的指纹（来源、路径、大小、修改时间）：同一个文件再拖一次，按它找到上次没传完的部分接着传
+    pub fid: String,
+}
+
+impl DragOffer {
+    pub fn total(&self) -> u64 {
+        self.items.iter().filter(|i| !i.dir).map(|i| i.size).sum()
+    }
+    /// 拖着的那几项（顶层）在 items 里的下标
+    pub fn tops(&self) -> Vec<usize> {
+        self.items.iter().enumerate().filter(|(_, i)| !i.rel.contains('/')).map(|(n, _)| n).collect()
+    }
 }
 
 /// 介绍一台电脑：公钥决定 id（id = 公钥哈希），换不了钥匙就冒充不了

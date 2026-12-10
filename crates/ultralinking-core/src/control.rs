@@ -71,6 +71,20 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
+                        } else if cmd == "send" {
+                            // 把文件放到那台电脑某块屏的 (nx, ny) 处（和总览里拖过去一样）
+                            let paths: Vec<std::path::PathBuf> = args.get("paths").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect()).unwrap_or_default();
+                            let g = |k: &str, d: f64| args.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
+                            let st = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                            match tokio::time::timeout(Duration::from_secs(5), h.drop_files(&st("id"), &st("screen"), g("nx", 0.5), g("ny", 0.5), paths)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
+                        } else if cmd == "transfers" {
+                            match tokio::time::timeout(Duration::from_secs(3), h.transfers()).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
                         } else if cmd.starts_with("agent") {
                             agent_cmd(&h, cmd, &args).await
                         } else {
@@ -188,6 +202,10 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
         "perms" => json!({ "ok": true, "devices": h.devices().into_iter().map(|d| json!({ "id": d.id, "name": d.name, "online": d.online, "perms": d.perms })).collect::<Vec<_>>() }),
         "permRequest" => {
             h.request_perm(&s("id"), &s("kind"));
+            ok
+        }
+        "cancelTransfer" => {
+            h.cancel_transfer(a.get("id").and_then(Value::as_u64).unwrap_or(0));
             ok
         }
         "release" => {

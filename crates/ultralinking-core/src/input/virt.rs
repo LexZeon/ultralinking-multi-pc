@@ -14,7 +14,11 @@ pub enum Injected {
     Key { hid: u16, down: bool },
     /// 输入法临时切英文 / 切回
     Ascii(bool),
+    /// 系统拖放：在 (x, y) 放下了这些文件
+    Dropped { paths: Vec<std::path::PathBuf>, x: i32, y: i32 },
 }
+
+type DragDone = Box<dyn FnOnce(bool) + Send>;
 
 pub struct Virtual {
     displays: Mutex<Vec<Display>>,
@@ -38,6 +42,10 @@ pub struct Virtual {
     /// 模拟系统光标比注入慢几拍：读到的是倒数第 N+1 次注入的位置
     pub cursor_lag: std::sync::atomic::AtomicUsize,
     moved: Mutex<std::collections::VecDeque<(i32, i32)>>,
+    /// 模拟本机系统里正拖着这些文件（drag_probe 读一次就清掉）
+    pub dragging: Mutex<Option<Vec<std::path::PathBuf>>>,
+    /// 本机发起的系统拖放：左键按下开始，松开放下，Esc 取消
+    source: Mutex<Option<(Vec<std::path::PathBuf>, DragDone, bool)>>,
 }
 
 impl Virtual {
@@ -60,6 +68,8 @@ impl Virtual {
             cursor: Mutex::new((0, 0)),
             cursor_lag: std::sync::atomic::AtomicUsize::new(0),
             moved: Mutex::new(std::collections::VecDeque::new()),
+            dragging: Mutex::new(None),
+            source: Mutex::new(None),
             log: Mutex::new(Vec::new()),
             hub: Mutex::new(None),
             trusted: std::sync::atomic::AtomicBool::new(true),
@@ -193,6 +203,32 @@ impl Platform for Virtual {
     }
     fn inject_button(&self, b: u8, down: bool, _x: i32, _y: i32) {
         self.push(Injected::Button { b, down });
+        if b == 0 {
+            let mut src = self.source.lock().unwrap();
+            if down {
+                if let Some(s) = src.as_mut() {
+                    s.2 = true;
+                }
+            } else if src.as_ref().is_some_and(|s| s.2) {
+                let (paths, done, _) = src.take().unwrap();
+                drop(src);
+                let (x, y) = self.cursor();
+                self.push(Injected::Dropped { paths, x, y });
+                done(true);
+            }
+        }
+    }
+    fn drag_probe(&self) -> super::DragProbe {
+        match self.dragging.lock().unwrap().take() {
+            Some(p) => super::DragProbe::Drag(p),
+            None => super::DragProbe::None,
+        }
+    }
+    fn drag_source(&self, paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, done: DragDone) -> bool {
+        if let Some((_, old, _)) = self.source.lock().unwrap().replace((paths, done, false)) {
+            old(false);
+        }
+        true
     }
     fn inject_wheel(&self, dx: i32, dy: i32) {
         self.push(Injected::Wheel { dx, dy });
@@ -201,6 +237,14 @@ impl Platform for Virtual {
         self.push(Injected::Ascii(on));
     }
     fn inject_key(&self, hid: u16, down: bool, _held: &HashSet<u16>) {
+        if hid == crate::keymap::ESC && down {
+            let mut src = self.source.lock().unwrap();
+            if src.as_ref().is_some_and(|s| s.2) {
+                let (_, done, _) = src.take().unwrap();
+                drop(src);
+                done(false);
+            }
+        }
         self.push(Injected::Key { hid, down });
     }
 }
