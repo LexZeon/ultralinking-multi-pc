@@ -269,5 +269,8 @@
   "dropSending": "「{name}」に送信中",
   "dropDone": "「{name}」にドロップしました",
   "dropFailed": "「{name}」に送れませんでした",
-  "dropCancel": "キャンセル"
+  "dropCancel": "キャンセル",
+  "xferWhy_permission": "送信側のコンピュータで「許可」をクリックしてください",
+  "xferWhy_permissionDenied": "送信側のコンピュータにこのファイルを読む権限がありません（システム設定 › プライバシーとセキュリティ › ファイルとフォルダ）",
+  "xferWhy_timeout": "相手のコンピュータが応答しません"
 }

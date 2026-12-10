@@ -107,7 +107,7 @@ export function onEngine(n) {
     cancelled: t("xferCancelled"),
     failed: t("dropFailed", { name }),
   }[n.state];
-  const why = n.state === "failed" ? t(`xferWhy_${n.reason}`) : "";
+  const why = n.state === "failed" || (n.state === "retrying" && n.reason === "permission") ? t(`xferWhy_${n.reason}`) : "";
   s.node.querySelector(".xfer-text").textContent = `${text} · ${n.label}${why && !why.startsWith("xferWhy_") ? " · " + why : ""}`;
   s.node.querySelector(".xfer-bar span").style.width = `${Math.max(3, pct)}%`;
   s.node.className = `xfer-pill glass ${n.state}`;

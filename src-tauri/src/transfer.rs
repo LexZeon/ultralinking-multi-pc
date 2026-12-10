@@ -41,6 +41,7 @@ pub fn update(app: &AppHandle, n: &Notice) {
     let (title, sub) = match state {
         State::Receiving if reason == "waitDrop" => (t("xferWaitDrop").replace("{name}", name), format!("{} / {} · {}", size(*done), size(*total), t("xferCancelHint").replace("{keys}", esc))),
         State::Receiving => (t("xferReceiving").replace("{name}", name), format!("{} / {} · {}", size(*done), size(*total), t("xferCancelHint").replace("{keys}", esc))),
+        State::Retrying if reason == "permission" => (t("xferRetrying").replace("{name}", name), t("xferWhy_permission")),
         State::Retrying => (t("xferRetrying").replace("{name}", name), format!("{} / {}", size(*done), size(*total))),
         State::Done => (t("xferReady").replace("{name}", name), t("xferReadyHint")),
         State::Dropped => (t("xferDropped"), String::new()),

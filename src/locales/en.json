@@ -269,5 +269,8 @@
   "dropSending": "Sending to {name}",
   "dropDone": "Dropped on {name}",
   "dropFailed": "Couldn't send to {name}",
-  "dropCancel": "Cancel"
+  "dropCancel": "Cancel",
+  "xferWhy_permission": "Waiting for you to click Allow on the computer sending the files",
+  "xferWhy_permissionDenied": "The sending computer isn't allowed to read these files (System Settings › Privacy & Security › Files and Folders)",
+  "xferWhy_timeout": "The other computer stopped answering"
 }

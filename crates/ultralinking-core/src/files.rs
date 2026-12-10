@@ -27,6 +27,10 @@ const CHUNK: usize = 256 * 1024;
 const OFFER_TTL: Duration = Duration::from_secs(24 * 3600);
 /// 断线后最多等多久还连不上就算失败
 const RETRY_FOR: Duration = Duration::from_secs(60);
+/// 发送方的系统在等人点「允许」读文件（macOS 桌面/文稿/下载文件夹）：多等一会儿
+const PERMISSION_WAIT: Duration = Duration::from_secs(180);
+/// 打开文件超过这么久还没回来，就当是系统在弹授权框
+const OPEN_STALL: Duration = Duration::from_millis(1500);
 
 /// 传输的状态（线上 XferState.state）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -73,11 +77,13 @@ pub struct Registry {
     trusted: RwLock<HashSet<String>>,
     /// 本机发出去的字节（诊断）
     pub sent: AtomicU64,
+    /// 正卡在系统授权框上的文件（不重复开线程去等）
+    opening: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl Registry {
     pub fn new() -> Arc<Registry> {
-        Arc::new(Registry { offers: Mutex::new(HashMap::new()), trusted: RwLock::new(HashSet::new()), sent: AtomicU64::new(0) })
+        Arc::new(Registry { offers: Mutex::new(HashMap::new()), trusted: RwLock::new(HashSet::new()), sent: AtomicU64::new(0), opening: Arc::new(Mutex::new(HashSet::new())) })
     }
 
     pub fn set_trusted(&self, ids: impl IntoIterator<Item = String>) {
@@ -99,6 +105,7 @@ impl Registry {
         if items.is_empty() {
             return Err("empty".into());
         }
+        preflight(&paths);
         let id = rand_u64();
         let mut o = self.offers.lock().unwrap();
         o.retain(|_, v| v.at.elapsed() < OFFER_TTL);
@@ -181,6 +188,23 @@ fn safe_rel(rel: &str) -> Option<PathBuf> {
 // —— 发文件的一方：数据连接 ——
 
 /// 数据连接上第一条消息是 FileGet：一直服务到对方关掉连接
+/// macOS 读桌面、文稿、下载里的文件要先过系统授权框。拖起来那一刻就去打开一下，
+/// 框在人还在这台电脑前时就弹出来，不用等对方来要的时候才卡住。
+fn preflight(paths: &[PathBuf]) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let first: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).take(1).cloned().collect();
+    if first.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for p in first {
+            let _ = std::fs::File::open(&p);
+        }
+    });
+}
+
 pub async fn serve(reg: Arc<Registry>, peer: String, mut r: net::LinkReader, mut w: net::LinkWriter, first: Msg) {
     if !reg.trusts(&peer) {
         let _ = w.send(&Msg::FileErr { reason: "notPaired".into() }).await;
@@ -218,17 +242,50 @@ async fn send_file(reg: &Registry, w: &mut net::LinkWriter, path: &Path, item: &
         w.send(&Msg::FileErr { reason: "changed".into() }).await?;
         return Err("changed".into());
     }
+    // 先打开文件再回 FileHead：macOS 可能卡在「允许读取桌面文件」的系统框上，
+    // 这时告诉对方在等授权（对方会一直重试，界面上提示去这台电脑点允许），而不是让它干等到超时
+    if reg.opening.lock().unwrap().contains(path) {
+        w.send(&Msg::FileErr { reason: "permission".into() }).await?;
+        return Err("permission".into());
+    }
+    let (otx, orx) = tokio::sync::oneshot::channel::<std::io::Result<std::fs::File>>();
+    let p = path.to_path_buf();
+    let opening = reg.opening.clone();
+    std::thread::spawn(move || {
+        let f = std::fs::File::open(&p);
+        opening.lock().unwrap().remove(&p);
+        let _ = otx.send(f);
+    });
+    let mut orx = orx;
+    let f = match tokio::time::timeout(OPEN_STALL, &mut orx).await {
+        Ok(Ok(Ok(f))) => f,
+        Ok(Ok(Err(e))) => {
+            let reason = if e.kind() == std::io::ErrorKind::PermissionDenied { "permissionDenied" } else { "notFound" };
+            w.send(&Msg::FileErr { reason: reason.into() }).await?;
+            return Err(e.to_string());
+        }
+        Ok(Err(_)) => return Err("open".into()),
+        Err(_) => {
+            // 还卡着：记下来，后面的请求直接回「在等授权」；那个线程等人点完自己会走
+            {
+                let mut o = reg.opening.lock().unwrap();
+                o.insert(path.to_path_buf());
+            }
+            // 刚好在这一瞬间打开了的话，别把它留在名单里
+            if let Ok(Ok(_)) = orx.try_recv() {
+                reg.opening.lock().unwrap().remove(path);
+            }
+            w.send(&Msg::FileErr { reason: "permission".into() }).await?;
+            return Err("permission".into());
+        }
+    };
     w.send(&Msg::FileHead { size: item.size }).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(4);
-    let p = path.to_path_buf();
     let size = item.size;
     // 读盘放在单独的线程里，不占网络线程
     std::thread::spawn(move || {
         use std::io::{Read, Seek, SeekFrom};
-        let mut f = match std::fs::File::open(&p) {
-            Ok(f) => f,
-            Err(e) => return drop(tx.blocking_send(Err(e))),
-        };
+        let mut f = f;
         if let Err(e) = f.seek(SeekFrom::Start(offset)) {
             return drop(tx.blocking_send(Err(e)));
         }
@@ -385,6 +442,16 @@ async fn fetch_all(dir: &Path, private: &[u8], offer: &DragOffer, addrs: &[Socke
             match res {
                 Ok(()) => {}
                 Err(Fetch::Fatal(e)) => return Err(e),
+                Err(Fetch::Wait(e)) => {
+                    conn = None;
+                    let since = *stalled_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > PERMISSION_WAIT {
+                        return Err(e);
+                    }
+                    report(done_before + have, State::Retrying, &e);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 Err(Fetch::Net(e)) => {
                     conn = None;
                     let since = *stalled_since.get_or_insert_with(Instant::now);
@@ -415,6 +482,8 @@ async fn fetch_all(dir: &Path, private: &[u8], offer: &DragOffer, addrs: &[Socke
 enum Fetch {
     /// 连接断了：重连接着传
     Net(String),
+    /// 对方在等人点系统授权：多等一会儿再要
+    Wait(String),
     /// 对方说不行（文件变了、拖放过期）
     Fatal(String),
 }
@@ -451,6 +520,7 @@ async fn fetch_one(r: &mut net::LinkReader, w: &mut net::LinkWriter, id: u64, id
     match tokio::time::timeout(Duration::from_secs(10), r.recv()).await {
         Ok(Ok(Msg::FileHead { size: s })) if s == size => {}
         Ok(Ok(Msg::FileHead { .. })) => return Err(Fetch::Fatal("changed".into())),
+        Ok(Ok(Msg::FileErr { reason })) if reason == "permission" => return Err(Fetch::Wait(reason)),
         Ok(Ok(Msg::FileErr { reason })) => return Err(Fetch::Fatal(reason)),
         Ok(Ok(_)) => return Err(Fetch::Fatal("protocol".into())),
         Ok(Err(e)) => return Err(Fetch::Net(e)),
