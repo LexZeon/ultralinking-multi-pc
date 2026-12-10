@@ -17,7 +17,7 @@ pub use agent_impl::{AgentCmd, AgentOp};
 #[path = "engine_files.rs"]
 mod files_impl;
 
-use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_PERMS, VERSION_UDP, VERSION_WATCH};
+use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_PERMS, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -176,6 +176,8 @@ pub struct DeviceView {
     pub last_seen: Option<u64>,
     /// 这台电脑的系统权限（本机实时；别的电脑是它最后一次同步过来的，离线或旧版本为空）
     pub perms: Vec<PermState>,
+    /// 这台电脑上此刻在显示别的电脑的屏（同一块显示器接在两台电脑上、切到了另一路输入），自动识别的
+    pub elsewhere: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -239,6 +241,8 @@ enum Cmd {
     ParkDone { failed: Option<Vec<String>> },
     /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
     InputLearn { display: String, done: bool },
+    /// 本机读显示器输入源的结果变了（见 monitor.rs）
+    Showing(crate::monitor::Report),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -657,6 +661,11 @@ struct Engine {
     rev: u64,
     /// 「给别的电脑用」、已经从本机桌面上摘掉的屏（记住它们原来的样子，排列里照常显示）
     parked: Parked,
+    /// 每台电脑（含本机）报告的：哪些屏在显示自己、哪些在显示别人
+    showing: HashMap<String, crate::monitor::Report>,
+    /// 本机读输入源的线程该读哪些屏（别的电脑上有同型号显示器的屏）；空了它就睡着
+    monitor_ids: Arc<Mutex<Vec<String>>>,
+    monitor_thread: Option<std::thread::Thread>,
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
@@ -907,6 +916,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         layout,
         rev,
         parked,
+        showing: HashMap::new(),
+        monitor_ids: Arc::default(),
+        monitor_thread: None,
         collab,
         collab_rev,
         prefs,
@@ -1000,6 +1012,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         });
     }
     e.ensure_input(false);
+    e.start_monitor_watch();
     e.files_sync_trusted();
     {
         let d = e.cfg.dir.clone();
@@ -1391,6 +1404,7 @@ impl Engine {
             backup: false,
             last_seen: None,
             perms: self.my_perms.clone(),
+            elsewhere: Vec::new(),
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
         peers.sort_by_key(|p| p.paired_at);
@@ -1412,7 +1426,13 @@ impl Engine {
                 backup: c.is_some() && self.standby.get(&p.id).is_some_and(|s| self.conns.contains_key(s)),
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
+                elsewhere: Vec::new(),
             });
+        }
+        let away = self.elsewhere();
+        for d in devices.iter_mut() {
+            let prefix = format!("{}/", d.id);
+            d.elsewhere = d.displays.iter().filter(|s| away.contains(&format!("{prefix}{}", s.id))).map(|s| s.id.clone()).collect();
         }
         let mut found: Vec<FoundView> = self
             .found
@@ -1461,7 +1481,116 @@ impl Engine {
     }
 
     fn world(&self) -> World {
-        World::new(&self.layout, &self.device_infos())
+        let mut w = World::new(&self.layout, &self.device_infos());
+        let away = self.elsewhere();
+        for r in w.rects.iter_mut() {
+            if away.contains(&format!("{}/{}", r.dev, r.display)) {
+                r.away = true;
+            }
+        }
+        w
+    }
+
+    /// 此刻在显示别的电脑的屏（"电脑/屏"），按各台电脑读到的显示器输入源算（只算在线的）
+    fn elsewhere(&self) -> HashSet<String> {
+        if self.showing.is_empty() {
+            return HashSet::new();
+        }
+        let infos = self.device_infos();
+        let online: Vec<(&str, &[Display])> =
+            infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
+        crate::monitor::elsewhere(&online, &self.showing)
+    }
+
+    /// 读显示器输入源的线程（只有能读 DDC/CI 的系统有）。没有要读的屏时一直睡着，不花任何开销
+    fn start_monitor_watch(&mut self) {
+        if !self.cfg.platform.can_read_input() {
+            return;
+        }
+        let (ids, p, ev, inputs) = (self.monitor_ids.clone(), self.cfg.platform.clone(), self.ev_tx.clone(), self.parked.inputs.clone());
+        let h = std::thread::Builder::new()
+            .name("monitor-input".into())
+            .spawn(move || {
+                let mut last: Option<crate::monitor::Report> = None;
+                loop {
+                    let want = ids.lock().unwrap().clone();
+                    if want.is_empty() {
+                        if last.take().is_some_and(|l| l != crate::monitor::Report::default()) {
+                            let _ = ev.send(Ev::Cmd(Cmd::Showing(Default::default())));
+                        }
+                        std::thread::park();
+                        continue;
+                    }
+                    let learned = inputs.lock().unwrap().clone();
+                    let mut r = crate::monitor::Report::default();
+                    for id in &want {
+                        let e = learned.get(id).copied().unwrap_or_default();
+                        // 偶尔读错一次（显示器回的消息不对），读两次取一致的
+                        let a = p.ddc_input(id);
+                        let code = if a.is_some() { a } else { p.ddc_input(id) };
+                        match crate::monitor::verdict(p.monitor_link(id), code, e.here, e.away) {
+                            Some(true) => {
+                                r.here.insert(id.clone());
+                            }
+                            Some(false) => {
+                                r.away.insert(id.clone());
+                            }
+                            None => {}
+                        }
+                    }
+                    if last.as_ref() != Some(&r) {
+                        last = Some(r.clone());
+                        if ev.send(Ev::Cmd(Cmd::Showing(r))).is_err() {
+                            return;
+                        }
+                    }
+                    std::thread::park_timeout(Duration::from_secs(3));
+                }
+            })
+            .ok();
+        self.monitor_thread = h.map(|h| h.thread().clone());
+    }
+
+    /// 更新读输入源线程的屏单（显示器或配对的电脑变了时）
+    fn refresh_monitor_ids(&self) {
+        let Some(t) = &self.monitor_thread else { return };
+        let others: Vec<&[Display]> = self.trusted.values().map(|p| p.displays.as_slice()).collect();
+        let ids = crate::monitor::shared_candidates(&self.me.displays, &others);
+        let mut cur = self.monitor_ids.lock().unwrap();
+        if *cur != ids {
+            let wake = cur.is_empty() && !ids.is_empty();
+            *cur = ids;
+            if wake {
+                t.unpark();
+            }
+        }
+    }
+
+    fn showing_msg(&self) -> Option<Msg> {
+        let r = self.showing.get(&self.me.id)?;
+        let v = |s: &HashSet<String>| {
+            let mut v: Vec<String> = s.iter().cloned().collect();
+            v.sort();
+            v
+        };
+        Some(Msg::Showing { here: v(&r.here), away: v(&r.away) })
+    }
+
+    fn on_showing(&mut self, dev: String, r: crate::monitor::Report) {
+        let changed = if r == crate::monitor::Report::default() { self.showing.remove(&dev).is_some() } else { self.showing.insert(dev.clone(), r.clone()) != Some(r) };
+        if !changed {
+            return;
+        }
+        if dev == self.me.id {
+            let m = self.showing_msg().unwrap_or(Msg::Showing { here: vec![], away: vec![] });
+            for &cid in self.sessions.values() {
+                if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= VERSION_SHOWING) {
+                    let _ = c.tx.send(m.clone());
+                }
+            }
+        }
+        self.refresh_zones();
+        self.notify(Notice::Devices);
     }
 
     /// 重新计算本机通往别的电脑的边，交给钩子
@@ -1472,6 +1601,11 @@ impl Engine {
         let mut away_now = away.clone();
         away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| away.contains(old)).map(|(new, _)| new));
         self.parked.sync(&self.cfg.platform, &self.cfg.dir, &away_now, &claimed, &self.ev_tx);
+        self.refresh_monitor_ids();
+        // 本机自己读出「在显示别的电脑」的屏：光标也不进去（推出来的只影响连接，不挡本机光标，免得推错了挡住看得见的屏）
+        if let Some(r) = self.showing.get(&self.me.id) {
+            away_now.extend(r.away.iter().cloned());
+        }
         self.hub.set_away(away_now);
         if !self.collab || !self.input_ok || !self.permission {
             self.shared.lock().unwrap().edges.clear();
@@ -1720,6 +1854,7 @@ impl Engine {
                 }
                 self.sessions.remove(&c.peer);
                 self.peer_perms.remove(&c.peer);
+                self.showing.remove(&c.peer);
                 if let Some(p) = self.trusted.get_mut(&c.peer) {
                     p.last_seen = now_ms();
                     self.save_peers();
@@ -2171,6 +2306,10 @@ impl Engine {
             }
             Cmd::RefreshPerms => self.refresh_perms(),
             Cmd::InputLearn { display, done } => self.notify(Notice::InputLearn { display, done }),
+            Cmd::Showing(r) => {
+                let me = self.me.id.clone();
+                self.on_showing(me, r);
+            }
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
                 *self.parked.failed.lock().unwrap() = failed;
@@ -2483,6 +2622,11 @@ impl Engine {
             }
             let _ = conn.tx.send(self.peers_msg());
         }
+        if conn.version >= VERSION_SHOWING {
+            if let Some(m) = self.showing_msg() {
+                let _ = conn.tx.send(m);
+            }
+        }
         let mut conn = conn;
         if let (Some((_, port)), false, true) = (&self.udp, bt, conn.version >= VERSION_UDP) {
             let mut b = [0u8; 8];
@@ -2582,6 +2726,7 @@ impl Engine {
                 }
             }
             Msg::Peers { peers, forgotten } => self.on_peers(&peer, peers, forgotten),
+            Msg::Showing { here, away } => self.on_showing(peer.clone(), crate::monitor::Report { here: here.into_iter().collect(), away: away.into_iter().collect() }),
             Msg::Collab { on, rev } => {
                 if rev > self.collab_rev {
                     self.collab_rev = rev;

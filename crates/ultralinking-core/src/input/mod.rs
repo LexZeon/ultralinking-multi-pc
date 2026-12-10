@@ -127,6 +127,14 @@ pub trait Platform: Send + Sync + 'static {
     fn ddc_set_input(&self, _id: &str, _code: u16) -> bool {
         false
     }
+    /// 能不能读显示器的输入源（DDC/CI），用来自动识别一块接在两台电脑上的显示器此刻在显示谁
+    fn can_read_input(&self) -> bool {
+        false
+    }
+    /// 本机用什么接口接这块屏
+    fn monitor_link(&self, _id: &str) -> Option<crate::monitor::Link> {
+        None
+    }
 }
 
 /// 出错退出前调用（panic 钩子里）：把透明的系统光标换回来、解开光标冻结。

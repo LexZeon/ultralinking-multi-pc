@@ -36,6 +36,8 @@ pub struct Virtual {
     detached: Mutex<Vec<Display>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
     pub inputs: Mutex<std::collections::HashMap<String, u16>>,
+    /// 模拟本机用什么接口接每块屏
+    pub links: Mutex<std::collections::HashMap<String, crate::monitor::Link>>,
     /// 模拟前台有全屏程序（游戏）
     pub fullscreen: std::sync::atomic::AtomicBool,
     os: &'static str,
@@ -78,6 +80,7 @@ impl Virtual {
             cursor_locked: std::sync::atomic::AtomicBool::new(false),
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
+            links: Mutex::default(),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -177,6 +180,12 @@ impl Platform for Virtual {
             return None;
         }
         self.inputs.lock().unwrap().get(id).copied()
+    }
+    fn can_read_input(&self) -> bool {
+        true
+    }
+    fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
+        self.links.lock().unwrap().get(id).copied()
     }
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {

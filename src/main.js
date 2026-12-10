@@ -357,7 +357,10 @@ function build() {
     el.className = `monitor d${r.di}`;
     el.classList.toggle("selected", selected.has(r.dev));
     el.classList.toggle("offline", !d.online);
-    el.classList.toggle("away", away.has(r.id));
+    // 自动识别：同一块显示器接在两台电脑上，此刻切到了另一台（读显示器的输入源得知）
+    const shows = showsElsewhere(d, s);
+    el.classList.toggle("away", away.has(r.id) || !!shows);
+    el.classList.toggle("elsewhere", !!shows);
     el.dataset.id = r.id;
     el.innerHTML = `<span class="art a${(n - 1) % 5}"></span><span class="num"></span>
       <span class="label"><span class="name"></span><span class="meta"></span></span>`;
@@ -368,13 +371,20 @@ function build() {
       pill.textContent = offlineText(d);
       el.append(pill);
     }
+    if (shows && d.online) {
+      const pill = document.createElement("span");
+      pill.className = "off-pill";
+      pill.textContent = shows === true ? t("elsewhereAny") : t("elsewhereTag", { name: shows });
+      el.append(pill);
+      el.title = t("elsewhereTip", { screen: s.name });
+    }
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
     const inch = inches(s);
     const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) ? " · " + t("awayTag") : ""}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) && !shows ? " · " + t("awayTag") : ""}`;
     el.querySelector(".meta").title = el.querySelector(".meta").textContent; // 屏小被截断时，悬停看全
     // 左上角：「这块屏现在给别的电脑用」开关（显示器切到了另一台电脑的输入）
     const ab = document.createElement("button");
@@ -1033,6 +1043,13 @@ function sameMonitor(a, b) {
   return x === y || x.endsWith(y) || y.endsWith(x);
 }
 
+// 这块屏此刻在显示别的电脑吗（自动识别的）：返回在显示谁的名字，不知道是谁时 true，没有就 false
+function showsElsewhere(d, s) {
+  if (!d.elsewhere?.includes(s.id)) return false;
+  const who = devices.filter((o) => o.id !== d.id && o.online && o.displays.some((x) => sameMonitor(x.name, s.name) && !o.elsewhere?.includes(x.id)));
+  return who.length === 1 ? who[0].name : true;
+}
+
 function sharedMonitors() {
   const out = [];
   const all = devices.flatMap((d) => d.displays.map((s) => ({ id: `${d.id}/${s.id}`, dev: d, s })));
@@ -1049,7 +1066,8 @@ function renderShared() {
   const box = $("shared-note");
   box.replaceChildren();
   // 已经有一边标了的就不再提示
-  const pending = sharedMonitors().filter(([a, b]) => !away.has(a.id) && !away.has(b.id));
+  // 自动认出来了（读到了显示器的输入源）也不再问
+  const pending = sharedMonitors().filter(([a, b]) => !away.has(a.id) && !away.has(b.id) && !showsElsewhere(a.dev, a.s) && !showsElsewhere(b.dev, b.s));
   box.hidden = !pending.length;
   for (const [a, b] of pending) {
     const p = document.createElement("p");

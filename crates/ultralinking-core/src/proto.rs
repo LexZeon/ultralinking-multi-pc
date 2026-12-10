@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -21,6 +21,8 @@ pub const VERSION_KB_FOLLOW: u16 = 7;
 pub const VERSION_UDP: u16 = 8;
 /// 从这一版起能拖放传文件（DragIn / DropAt，另开一条加密数据连接取文件）
 pub const VERSION_FILES: u16 = 9;
+/// 显示器此刻在显示谁（Msg::Showing）
+pub const VERSION_SHOWING: u16 = 10;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -144,6 +146,10 @@ pub enum Msg {
     FileData(Vec<u8>),
     /// 取不了：notFound（拖放已过期或不认识）、changed（文件变了）、io
     FileErr { reason: String },
+
+    // —— 版本 10 ——
+    /// 本机读显示器输入源的结果：哪些屏此刻在显示本机、哪些在显示别的电脑（见 monitor.rs）。变了才发
+    Showing { here: Vec<String>, away: Vec<String> },
 }
 
 /// 一次拖放里的文件：items 是拖着的那几项（文件或文件夹），文件夹展开成里面的每一项，

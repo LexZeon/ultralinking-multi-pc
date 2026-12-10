@@ -1076,3 +1076,25 @@ async fn handoff_heals_when_the_local_cursor_moves() {
     ha.on_key(0x04, false);
     assert_eq!(a.h.status().edge.unwrap()["last"], "localMouseTookBack");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_monitor_showing_is_detected() {
+    // 同一块 ASUS 接在 A（DP）和 B 上。A 读显示器输入源：HDMI1 = 在显示别人，DP1 = 在显示 A
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let a = node("A", tmpdir("show-a"), vec![named("1", "Display 1", 0), named("2", "ASUS PA279", 2560)]).await;
+    let b = node("B", tmpdir("show-b"), vec![named("5", "ASUS PA279", 0)]).await;
+    a.v.links.lock().unwrap().insert("2".into(), ultralinking_core::monitor::Link::Dp);
+    a.v.inputs.lock().unwrap().insert("2".into(), 0x11);
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    let elsewhere = |n: &Node, dev: &str| n.h.devices().into_iter().find(|d| d.id == dev).map(|d| d.elsewhere).unwrap_or_default();
+    until("A 知道自己的 ASUS 在显示别人", || elsewhere(&a, &aid) == vec!["2".to_string()]).await;
+    until("B 也知道", || elsewhere(&b, &aid) == vec!["2".to_string()]).await;
+    assert!(elsewhere(&b, &bid).is_empty());
+    // 用户把 ASUS 切回 A：B 那边的同一块显示器就是在显示别人
+    a.v.inputs.lock().unwrap().insert("2".into(), 0x0F);
+    until("B 的 ASUS 在显示别人", || elsewhere(&b, &bid) == vec!["5".to_string()] && elsewhere(&b, &aid).is_empty()).await;
+    until("A 也知道", || elsewhere(&a, &bid) == vec!["5".to_string()]).await;
+    a.h.shutdown();
+    b.h.shutdown();
+}

@@ -516,6 +516,9 @@ body.view-arrange .monitor.tiny .away-btn svg { width: 14px; height: 14px; }
 body.view-arrange .monitor.selected .away-btn, body.view-arrange .monitor.away .away-btn { display: flex; }
 body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px; top: 3px; padding: 2px; }
 .monitor.away .art { filter: grayscale(1); opacity: .35; }
+/* 自动认出在显示别的电脑：实时画面也变淡（这块屏上其实看不到它），牌子写明在显示谁 */
+.monitor.elsewhere canvas.live, .monitor.elsewhere .rcursor { filter: grayscale(1); opacity: .3; }
+.monitor.elsewhere .off-pill ~ .num { opacity: 0; }
 .monitor.away::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
   background: repeating-linear-gradient(135deg, transparent 0 9px, light-dark(rgba(0,0,0,.06), rgba(255,255,255,.07)) 9px 10px);

@@ -425,6 +425,14 @@ impl Platform for Win {
         super::win_display::set_input(id, code)
     }
 
+    fn can_read_input(&self) -> bool {
+        true
+    }
+
+    fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
+        super::win_display::link(id)
+    }
+
     fn drag_probe(&self) -> super::DragProbe {
         let (x, y) = cursor_pos();
         // 挪一下光标（再挪回来），系统的拖放才会发现光标下换成了挡板
