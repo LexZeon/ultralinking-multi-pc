@@ -42,6 +42,21 @@ async fn node_extra(name: &str, dir: std::path::PathBuf, displays: Vec<Display>,
     Node { h, v, notes, dir }
 }
 
+/// 启动前就有一块接着但没启用的显示器
+async fn node_idle(name: &str, dir: std::path::PathBuf, displays: Vec<Display>, idle: &str) -> Node {
+    let v = Arc::new(Virtual::with_os(displays, "windows"));
+    v.idle.lock().unwrap().push(Display { id: "X".into(), name: idle.into(), width: 2560, height: 1440, x: 0, y: 0, physical_mm: [600, 340], scale: 1.0 });
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    let n2 = notes.clone();
+    let mut cfg = Config::new(dir.clone(), name.into(), v.clone(), Box::new(move |n| n2.lock().unwrap().push(n)));
+    cfg.port = 0;
+    cfg.beacon_port = 0;
+    cfg.mdns = false;
+    cfg.clipboard = false;
+    let h = ultralinking_core::start(cfg).await.unwrap();
+    Node { h, v, notes, dir }
+}
+
 fn tmpdir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("ulpc-test-{tag}-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
     let _ = std::fs::remove_dir_all(&d);
@@ -1534,4 +1549,14 @@ async fn locked_or_gone_computer_is_skipped() {
     until("C 也接 A", || left_of_c(&c) == Some(aid.clone())).await;
     a.h.shutdown();
     c.h.shutdown();
+}
+
+/// 一启动就知道有接着但没启用的屏（不用等系统通知或兜底轮询）
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_monitor_known_at_start() {
+    let v = Display { id: "DISPLAY1".into(), name: "Display 1".into(), width: 1920, height: 1200, x: 0, y: 0, physical_mm: [300, 190], scale: 1.0 };
+    let dir = tmpdir("idle-start");
+    let a = node_idle("A", dir, vec![v], "ASUS PA279").await;
+    until("启动后马上认出", || a.h.devices().into_iter().find(|d| d.local).is_some_and(|d| d.idle.iter().any(|m| m.name == "ASUS PA279"))).await;
+    a.h.shutdown();
 }
