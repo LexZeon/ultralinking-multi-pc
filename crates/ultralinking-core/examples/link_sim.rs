@@ -387,9 +387,10 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
     let last = b.v.log().iter().rev().find_map(|e| if let Injected::Move { x, y } = e { Some((*x, *y)) } else { None }).unwrap();
     b.v.clear_log();
 
-    // 弓字形走：第 k 步在 (x0 + 列, y0 + 行)，偶数行往右、奇数行往左，每个位置只出现一次
+    // 弓字形走：第 k 步在 (x0 + 列, y0 + 行)，偶数行往右、奇数行往左，每个位置只出现一次。
+    // 离进来的那条边留 20 像素，往回走时不会从屏边交回去
     const ROW: i64 = 1500;
-    let (x0, y0) = (last.0 as i64, last.1 as i64);
+    let (x0, y0) = (last.0 as i64 + 20, last.1 as i64);
     let pos = |k: i64| -> (i64, i64) {
         let (r, c) = (k / (ROW + 1), k % (ROW + 1));
         if c == ROW {
@@ -414,7 +415,7 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
     let drv = drive_air(sc.clone(), air.clone(), seed + 700, start);
     let mut sent: Vec<Instant> = Vec::new();
     let mut iv = tokio::time::interval(Duration::from_millis(8));
-    let mut prev = (0i64, 0i64);
+    let mut prev = (-20i64, 0i64);
     let mut k = 0i64;
     while start.elapsed().as_secs_f64() < secs {
         iv.tick().await;
@@ -429,6 +430,15 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
     drv.abort();
     // 断网场景结束后再等一会儿，让迟到的都到
     tokio::time::sleep(Duration::from_millis(if sc.outage.is_some() { 6000 } else { 1500 })).await;
+    if std::env::var("SIM_DEBUG").is_ok() {
+        let st = serde_json::to_value(a.h.status()).unwrap();
+        let devs: Vec<_> = a.h.devices().iter().map(|d| serde_json::json!({ "name": d.name, "online": d.online, "link": d.link, "backup": d.backup })).collect();
+        eprintln!("A focus={} edge={} devices={}", st["focus"], st["edge"], serde_json::json!(devs));
+        let bs = serde_json::to_value(b.h.status()).unwrap();
+        eprintln!("B controlledBy={} loop={}", bs["controlledBy"], bs["loop"]);
+        let moves: Vec<_> = b.v.timed_log().iter().filter_map(|(t, e)| matches!(e, Injected::Move { .. }).then(|| t.duration_since(start).as_secs_f64())).collect();
+        eprintln!("B moves: {} last at {:.2}s", moves.len(), moves.last().copied().unwrap_or(0.0));
+    }
     let log = b.v.timed_log();
     let mut lat: Vec<f64> = Vec::new();
     let mut done = 0i64; // 已经到了的步数
@@ -469,8 +479,23 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
     v
 }
 
+struct Log(Instant);
+impl log::Log for Log {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        eprintln!("{:8.3} {} {}", self.0.elapsed().as_secs_f64(), r.target(), r.args());
+    }
+    fn flush(&self) {}
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
+    if std::env::var("SIM_DEBUG").is_ok() {
+        let _ = log::set_logger(Box::leak(Box::new(Log(Instant::now()))));
+        log::set_max_level(log::LevelFilter::Info);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let secs = args.iter().find_map(|a| a.parse::<f64>().ok()).unwrap_or(15.0);
     let pick: Vec<&String> = args.iter().filter(|a| a.parse::<f64>().is_err()).collect();

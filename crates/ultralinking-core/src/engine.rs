@@ -2904,9 +2904,11 @@ impl Engine {
             }
             _ => {}
         }
-        // 对方已经把这条热备用当成主连接在用了（它那边的主连接先断了）：本机也马上换过来，
-        // 不等自己这边 3.5 秒超时，免得这段时间对方发来的键鼠都被丢掉
-        if self.standby.get(&peer) == Some(&conn) && self.conns.get(&conn).is_some_and(|c| c.version >= VERSION_RACE) {
+        // 对方已经把这条热备用当成主连接在用了（它那边的主连接先断了），而本机的主连接也 1 秒多没收到东西：
+        // 本机也马上换过来，不等自己这边 3.5 秒超时，免得这段时间对方发来的键鼠都被丢掉。
+        // 主连接还在收东西时不换（两条路刚重新连上那几毫秒，两边看法会短暂不一致，换了会来回跳）
+        let main_quiet = self.sessions.get(&peer).and_then(|m| self.conns.get(m)).is_none_or(|m| m.last_rx.elapsed() > Duration::from_secs(1));
+        if main_quiet && self.standby.get(&peer) == Some(&conn) && self.conns.get(&conn).is_some_and(|c| c.version >= VERSION_RACE) {
             if let Some(old) = self.sessions.insert(peer.clone(), conn) {
                 self.standby.insert(peer.clone(), old);
             }
