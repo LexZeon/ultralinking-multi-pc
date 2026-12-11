@@ -778,15 +778,6 @@ impl Injector {
     }
 
     /// 控制结束或断线：把还按着的键和鼠标键都松开，避免卡键
-    /// 只松开按着的键（只交过来键盘的那台走了；正在这台上的鼠标按着的键不动）
-    pub fn release_keys(&mut self) {
-        let keys: Vec<u16> = self.keys.iter().copied().collect();
-        for k in keys {
-            self.keys.remove(&k);
-            self.p.inject_key(k, false, &self.keys);
-        }
-    }
-
     pub fn release_all(&mut self) {
         let keys: Vec<u16> = self.keys.iter().copied().collect();
         for k in keys {

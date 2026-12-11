@@ -682,8 +682,9 @@ struct Engine {
     controlled_by: Option<String>,
     /// 本机键盘跟去了哪台（那台的人刚用它自己的鼠标点过；本机鼠标留在本机）
     kb_to: Option<String>,
-    /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管）
-    kb_from: HashSet<String>,
+    /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管），各自按着哪些键：
+    /// 它走了只松开它自己按着的，正在这台上的鼠标那边按着的键不动
+    kb_from: HashMap<String, HashSet<u16>>,
     /// 上次告诉别的电脑「这台刚点过」的时间：连点时不重复发
     click_said: Option<Instant>,
     /// 键鼠交出去以后本机光标该停在的位置（交出后第一次 tick 记下）。光标离开这里 = 冻结失效了
@@ -932,7 +933,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         focus: Focus::Local,
         controlled_by: None,
         kb_to: None,
-        kb_from: HashSet::new(),
+        kb_from: HashMap::new(),
         click_said: None,
         park: None,
         pairing: None,
@@ -1878,9 +1879,7 @@ impl Engine {
     }
 
     fn lost_peer(&mut self, peer: &str) {
-        if self.kb_from.remove(peer) {
-            self.injector.release_keys();
-        }
+        self.drop_kb_from(peer);
         if self.kb_to.as_deref() == Some(peer) {
             self.kb_to = None;
             self.hub.set_kb_follow(false);
@@ -1995,10 +1994,19 @@ impl Engine {
     fn on_keyboard_from(&mut self, peer: &str, on: bool) {
         if on {
             if self.collab && self.input_ok {
-                self.kb_from.insert(peer.to_string());
+                self.kb_from.entry(peer.to_string()).or_default();
             }
-        } else if self.kb_from.remove(peer) {
-            self.injector.release_keys();
+        } else {
+            self.drop_kb_from(peer);
+        }
+    }
+
+    /// 那台不再只把键盘交给本机：松开它按着、还没抬起的键（只它的）
+    fn drop_kb_from(&mut self, peer: &str) {
+        if let Some(held) = self.kb_from.remove(peer) {
+            for hid in held {
+                self.injector.key(hid, false);
+            }
         }
     }
 
@@ -2521,6 +2529,11 @@ impl Engine {
             self.notify(Notice::Permission { ok: self.permission });
         } else {
             self.release_local(None);
+            // 只交过来键盘的电脑也断开：就算对方的 KeyboardGone 丢了，它的键也不再打进来
+            let from: Vec<String> = self.kb_from.keys().cloned().collect();
+            for p in from {
+                self.drop_kb_from(&p);
+            }
             // 停用钩子：系统不再把每个键鼠事件送进本程序
             if self.input_ok {
                 self.cfg.platform.set_active(false);
@@ -2833,10 +2846,19 @@ impl Engine {
                 }
             }
             Msg::Key { hid, down } => {
-                if self.controlled_by.as_deref() == Some(&peer) || self.kb_from.contains(&peer) {
+                let mine = self.controlled_by.as_deref() == Some(&peer);
+                if mine || self.kb_from.contains_key(&peer) {
                     let other_os = self.trusted.get(&peer).map(|p| p.os.as_str()).unwrap_or("");
                     let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
-                    self.injector.key(if swap { keymap::swap_cmd_ctrl(hid) } else { hid }, down);
+                    let hid = if swap { keymap::swap_cmd_ctrl(hid) } else { hid };
+                    if let Some(held) = self.kb_from.get_mut(&peer) {
+                        if down {
+                            held.insert(hid);
+                        } else {
+                            held.remove(&hid);
+                        }
+                    }
+                    self.injector.key(hid, down);
                 }
             }
             Msg::PointerHere => self.on_pointer_here(&peer),
