@@ -31,6 +31,7 @@ let focus = null; // 侧栏「鼠标走向」显示哪台
 let groups = []; // [{ id, name, members: [电脑 id] }]，组内一起移动
 let disabled = new Set(); // 被手动断开的连接，"屏id|屏id"
 let away = new Set(); // 标成「给别的电脑用」的屏（显示器切到了另一台电脑），"电脑/屏"
+let pinned = {}; // 同一块显示器接在几台电脑上时「仅给某台电脑用」：型号（monitorKey）→ 电脑 id。没有 = 自动
 let view = { scale: 0.1, ox: 0, oy: 0 };
 let autoFit = true; // 用户没动过视角时，窗口变化自动适配
 let collab = false;
@@ -48,6 +49,7 @@ async function init() {
   groups = loadGroups(stored);
   disabled = new Set(stored?.links?.disabled ?? []);
   away = new Set(stored?.away ?? []);
+  pinned = { ...(stored?.pinned ?? {}) };
   rects = mergeLayout(stored, devices);
   saved = key();
   resetHistory();
@@ -102,12 +104,14 @@ async function reloadIfClean() {
   const nextGroups = loadGroups(stored);
   const nextDisabled = new Set(stored?.links?.disabled ?? []);
   const nextAway = new Set(stored?.away ?? []);
-  const nextKey = JSON.stringify([positionsOf(next), nextGroups, [...nextDisabled].sort(), [...nextAway].sort()]);
+  const nextPinned = { ...(stored?.pinned ?? {}) };
+  const nextKey = JSON.stringify([positionsOf(next), nextGroups, [...nextDisabled].sort(), [...nextAway].sort(), sortedPins(nextPinned)]);
   if (nextKey === saved) return;
   rects = next;
   groups = nextGroups;
   disabled = nextDisabled;
   away = nextAway;
+  pinned = nextPinned;
   saved = key();
   resetHistory();
   upgradeLayout(stored);
@@ -132,7 +136,8 @@ function loadGroups(stored) {
 
 const devIndex = (id) => devices.findIndex((d) => d.id === id);
 const localDev = () => devices.find((d) => d.local)?.id ?? devices[0]?.id;
-const key = () => JSON.stringify([positionsOf(rects), groups, [...disabled].sort(), [...away].sort()]);
+const sortedPins = (p) => Object.entries(p).sort(([a], [b]) => (a < b ? -1 : 1));
+const key = () => JSON.stringify([positionsOf(rects), groups, [...disabled].sort(), [...away].sort(), sortedPins(pinned)]);
 // 参与互联的屏：「给别的电脑用」的屏（标的或自动认出的）占着位置，但不和任何屏相通
 const isOff = (r) => away.has(r.id) || !!showsElsewhere(devices[devIndex(r.dev)], devices[devIndex(r.dev)]?.displays[r.di] ?? {});
 const inUse = () => rects.filter((r) => !isOff(r));
@@ -341,6 +346,7 @@ function schedule() {
 }
 
 function render() {
+  applyPins();
   alignTwins();
   build();
   renderSide();
@@ -1051,7 +1057,7 @@ function sameMonitor(a, b) {
 
 // 这块屏此刻在显示别的电脑吗（自动识别的）：返回在显示谁的名字，不知道是谁时 true，没有就 false
 function showsElsewhere(d, s) {
-  if (!d.elsewhere?.includes(s.id)) return false;
+  if (!d?.elsewhere?.includes(s.id) || pinOf(s.name)) return false;
   const who = devices.filter((o) => o.id !== d.id && o.online && o.displays.some((x) => sameMonitor(x.name, s.name) && !o.elsewhere?.includes(x.id)));
   return who.length === 1 ? who[0].name : true;
 }
@@ -1105,52 +1111,115 @@ function sharedMonitors() {
   return out;
 }
 
+// —— 显示器给谁用 ——
+// 同一块显示器接在几台电脑上（每台各一份）。每块可以设成「自动」或「仅某台电脑」：
+// 仅某台 = 别的电脑上的那份一律算「给别的电脑用」（不连边、光标不进；Windows 从桌面摘掉，能 DDC/CI 的显示器顺便切输入源）；
+// 自动 = 跟着显示器读到的输入源走，读不出就问一句
+function monitorGroups() {
+  const out = [];
+  for (const d of devices)
+    for (const s of d.displays) {
+      const c = { id: `${d.id}/${s.id}`, dev: d, s };
+      const g = out.find((g) => sameMonitor(g.name, s.name));
+      if (!g) out.push({ key: monitorKey(s.name), name: s.name, copies: [c] });
+      else if (g.copies.some((x) => x.dev.id === d.id)) g.twins = true;
+      else g.copies.push(c);
+    }
+  // 同一台电脑上有两块同型号的：分不清哪块是哪块，不管
+  return out.filter((g) => g.copies.length > 1 && !g.twins);
+}
+
+function pinOf(name) {
+  for (const [k, dev] of Object.entries(pinned)) if (sameMonitor(k, name)) return dev;
+  return null;
+}
+
+// 让「给别的电脑用」和每块显示器的设置一致。以前手动标过一份的，当成「仅另一台」
+function applyPins() {
+  for (const g of monitorGroups()) {
+    let pin = pinOf(g.name);
+    const on = g.copies.filter((c) => !away.has(c.id));
+    if (!pin && on.length === 1) pinned[g.key] = pin = on[0].dev.id;
+    if (!pin || !g.copies.some((c) => c.dev.id === pin)) continue;
+    for (const c of g.copies) {
+      if (c.dev.id === pin) away.delete(c.id);
+      else if (!away.has(c.id)) {
+        // 不能把一台电脑唯一能用的屏也摘掉
+        const left = rects.filter((r) => r.dev === c.dev.id && r.id !== c.id && !away.has(r.id));
+        if (left.length) away.add(c.id);
+      }
+    }
+  }
+}
+
+function setPin(g, dev) {
+  if (dev) pinned[g.key] = dev;
+  else {
+    for (const k of Object.keys(pinned)) if (sameMonitor(k, g.name)) delete pinned[k];
+    for (const c of g.copies) away.delete(c.id);
+  }
+  render();
+  const off = dev ? g.copies.filter((c) => c.dev.id !== dev && c.dev.os === "windows") : [];
+  if (off.length) showToast(t("awayWin", { name: off.map((c) => c.dev.name).join("、") }), 5000);
+}
+
 function renderShared() {
   const box = $("shared-note");
   box.replaceChildren();
-  // 已经有一边标了的就不再提示
-  // 自动认出来了（读到了显示器的输入源）也不再问
-  const pending = sharedMonitors().filter(([a, b]) => !away.has(a.id) && !away.has(b.id) && !showsElsewhere(a.dev, a.s) && !showsElsewhere(b.dev, b.s));
-  // 手动分过的：写明现在给谁用，一键换给另一台（显示器切了输入之后点一下）
-  const manual = sharedMonitors().filter(([a, b]) => away.has(a.id) !== away.has(b.id) && !showsElsewhere(a.dev, a.s) && !showsElsewhere(b.dev, b.s));
-  box.hidden = !pending.length && !manual.length;
-  for (const [a, b] of manual) {
-    const [use, other] = away.has(a.id) ? [b, a] : [a, b];
-    const p = document.createElement("p");
-    p.className = "hint shared-now";
-    p.textContent = t("sharedNow", { screen: use.s.name, name: use.dev.name });
-    const btn = document.createElement("button");
-    btn.className = "btn small";
-    btn.textContent = t("sharedUseOn", { name: other.dev.name });
-    btn.addEventListener("click", () => {
-      away.delete(other.id);
-      toggleAway(use.id, true);
-    });
-    p.append(" ", btn);
-    box.append(p);
-  }
-  for (const [a, b] of pending) {
-    const p = document.createElement("p");
-    p.className = "hint";
-    p.textContent = t("sharedMonitor", { screen: a.s.name, a: a.dev.name, b: b.dev.name });
+  const list = monitorGroups();
+  box.hidden = !list.length;
+  if (!list.length) return;
+  const h = document.createElement("h2");
+  h.textContent = t("monitorsTitle");
+  box.append(h);
+  for (const g of list) {
+    const pin = pinOf(g.name);
     const row = document.createElement("div");
-    row.className = "shared-actions";
-    for (const [use, other] of [
-      [a, b],
-      [b, a],
-    ]) {
-      const btn = document.createElement("button");
-      btn.className = "btn small";
-      btn.textContent = t("sharedUseOn", { name: use.dev.name });
-      btn.addEventListener("click", () => toggleAway(other.id, true));
-      row.append(btn);
+    row.className = "mon-row";
+    const name = document.createElement("div");
+    name.className = "mon-name";
+    name.textContent = g.name;
+    // 下拉选：自动 / 仅某台（名字长、电脑多也放得下）
+    const sel = document.createElement("select");
+    sel.className = "mon-sel";
+    sel.setAttribute("aria-label", t("monitorFor", { screen: g.name }));
+    for (const opt of [null, ...g.copies.map((c) => c.dev.id)]) {
+      const o = document.createElement("option");
+      o.value = opt ?? "";
+      o.textContent = opt ? t("monitorOnly", { name: nameOf(opt) }) : t("monitorAuto");
+      o.selected = opt === pin;
+      sel.append(o);
     }
-    box.append(p, row);
+    sel.title = pin ? t("monitorOnlyTip", { screen: g.name, name: nameOf(pin) }) : t("monitorAutoTip");
+    sel.addEventListener("change", () => setPin(g, sel.value || null));
+    const head = document.createElement("div");
+    head.className = "mon-head";
+    head.append(name, sel);
+    // 现在的状态：仅某台 / 自动认出了在显示谁 / 自动但读不出
+    const note = document.createElement("p");
+    note.className = "hint mon-note";
+    const seen = g.copies.find((c) => !c.dev.elsewhere?.includes(c.s.id) && g.copies.some((o) => o !== c && o.dev.elsewhere?.includes(o.s.id)));
+    if (pin) note.textContent = t("monitorPinned", { name: nameOf(pin) });
+    else if (seen) note.textContent = t("monitorSeen", { name: seen.dev.name });
+    else {
+      note.textContent = t("monitorUnknown");
+      note.classList.add("ask");
+    }
+    row.append(head, note);
+    box.append(row);
   }
 }
 
 // 标 / 取消「给别的电脑用」，马上生效（Windows 上会把这块屏从桌面上摘掉，取消时放回来）
 function toggleAway(id, on = !away.has(id)) {
+  // 接在几台电脑上的同一块显示器：屏上的开关就是「给谁用」的快捷方式
+  const g = monitorGroups().find((g) => g.copies.some((c) => c.id === id));
+  if (g) {
+    const c = g.copies.find((c) => c.id === id);
+    const others = g.copies.filter((x) => x !== c);
+    if (!on) return setPin(g, c.dev.id);
+    if (others.length === 1) return setPin(g, others[0].dev.id);
+  }
   if (on) {
     const r = rects.find((x) => x.id === id);
     const mine = rects.filter((x) => x.dev === r?.dev && !away.has(x.id));
@@ -1194,7 +1263,7 @@ let saveTimer = 0;
 const MAX_UNDO = 50;
 
 function snapshot() {
-  return { pos: positionsOf(rects), groups: structuredClone(groups), disabled: [...disabled], away: [...away] };
+  return { pos: positionsOf(rects), groups: structuredClone(groups), disabled: [...disabled], away: [...away], pinned: { ...pinned } };
 }
 
 function layoutJson() {
@@ -1209,6 +1278,7 @@ function layoutJson() {
     // 只留两头都是已配对电脑的断开记录（测试或忘掉的电脑留下的不要再存）
     links: { disabled: [...disabled].filter((k) => k.split("|").every((id) => devices.some((d) => d.id === id.split("/")[0]))).sort() },
     away: [...away].sort(),
+    pinned: Object.fromEntries(sortedPins(pinned)),
   };
 }
 
@@ -1244,6 +1314,7 @@ function undo() {
   groups = prev.groups;
   disabled = new Set(prev.disabled);
   away = new Set(prev.away ?? []);
+  pinned = { ...(prev.pinned ?? {}) };
   lastSnap = snapshot();
   saved = key();
   clearTimeout(saveTimer);
@@ -1642,6 +1713,7 @@ async function refreshDevices() {
       groups = loadGroups(stored);
       disabled = new Set(stored?.links?.disabled ?? []);
       away = new Set(stored?.away ?? []);
+      pinned = { ...(stored?.pinned ?? {}) };
       rects = mergeLayout(stored, devices);
       saved = key();
       resetHistory();

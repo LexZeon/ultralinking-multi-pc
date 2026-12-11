@@ -1499,7 +1499,17 @@ impl Engine {
         let infos = self.device_infos();
         let online: Vec<(&str, &[Display])> =
             infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
-        crate::monitor::elsewhere(&online, &self.showing)
+        let mut out = crate::monitor::elsewhere(&online, &self.showing);
+        // 用户在面板里设成「仅某台电脑」的显示器：听用户的，不按读到的输入源算
+        let pins: Vec<&str> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
+        if !pins.is_empty() {
+            out.retain(|k| {
+                let Some((dev, id)) = k.split_once('/') else { return true };
+                let name = infos.iter().find(|d| d.id == dev).and_then(|d| d.displays.iter().find(|s| s.id == id)).map(|s| s.name.as_str()).unwrap_or("");
+                !pins.iter().any(|p| crate::geometry::same_monitor(p, name))
+            });
+        }
+        out
     }
 
     /// 读显示器输入源的线程（只有能读 DDC/CI 的系统有）。没有要读的屏时一直睡着，不花任何开销

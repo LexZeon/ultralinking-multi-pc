@@ -527,6 +527,14 @@ body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px
 .shared-note { margin-top: 10px; }
 .shared-note .hint { margin-bottom: 6px; }
 .shared-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+/* 显示器给谁用：每块一行，名字 + 下拉选（自动 / 仅某台）+ 现在的状态 */
+.mon-row { margin: 6px 8px 12px; }
+.mon-head { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.mon-name { font-size: 12px; font-weight: 500; color: var(--label); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mon-sel { font: inherit; font-size: 12px; color: var(--label); background: var(--fill); border: 0; border-radius: 6px; height: 24px; padding: 0 6px; max-width: 100%; }
+.mon-sel:focus-visible { outline: 2px solid var(--accent); }
+.mon-note { margin: 4px 0 0; }
+.mon-note.ask { color: var(--accent); }
 
 /* 侧栏里离线电脑：上次在线时间代替点不了的「操控」 */
 .ctl.seen:disabled { background: transparent; border-color: transparent; color: var(--label-3); font-size: 11px; cursor: default; }

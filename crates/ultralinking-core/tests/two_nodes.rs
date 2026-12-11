@@ -1095,6 +1095,9 @@ async fn shared_monitor_showing_is_detected() {
     a.v.inputs.lock().unwrap().insert("2".into(), 0x0F);
     until("B 的 ASUS 在显示别人", || elsewhere(&b, &bid) == vec!["5".to_string()] && elsewhere(&b, &aid).is_empty()).await;
     until("A 也知道", || elsewhere(&a, &bid) == vec!["5".to_string()]).await;
+    // 用户在面板里设成「仅 B」：听用户的，不再按读到的输入源算
+    a.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":5120,"y":0}],"away":[format!("{aid}/2")],"pinned":{"asuspa279":bid}}));
+    until("B 不再被当成显示别人", || elsewhere(&b, &bid).is_empty() && elsewhere(&a, &bid).is_empty()).await;
     a.h.shutdown();
     b.h.shutdown();
 }
