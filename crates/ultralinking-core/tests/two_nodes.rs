@@ -1481,3 +1481,57 @@ async fn idle_monitor_known_at_start() {
     until("启动后马上认出", || a.h.devices().into_iter().find(|d| d.local).is_some_and(|d| d.idle.iter().any(|m| m.name == "ASUS PA279"))).await;
     a.h.shutdown();
 }
+
+/// 外星人那样的显示器（高字节是问它的那一路，低字节是正在显示的）：Mac 经 DP 读到它在显示 Mac，
+/// Windows 上同一块屏就自动从桌面摘掉（光标、窗口都不会掉进看不见的屏）；切到 Windows 后自动接回来
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_monitor_auto_parks_on_windows() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("ap-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("ap-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    // 显示器在显示 Mac：Mac 经 DP 读到 0x0F0F，Windows 经 HDMI 读到 0x110F
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let wid = w.h.status().id;
+    until("Windows 自动摘掉外星人", || w.v.displays().len() == 1).await;
+    until("排列里照样有它", || m.h.devices().into_iter().find(|d| d.id == wid).is_some_and(|d| d.displays.len() == 2)).await;
+    // 用户按显示器按钮切到 Windows：Mac 读到 0x0F11
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x1111);
+    let t = Instant::now();
+    until("Windows 自动接回外星人", || w.v.displays().len() == 2).await;
+    assert!(t.elapsed() < Duration::from_millis(2500), "接回太慢：{:?}", t.elapsed());
+    let mid = m.h.status().id;
+    until("Mac 那份算在显示别人", || w.h.devices().into_iter().find(|d| d.id == mid).is_some_and(|d| d.elsewhere == vec!["4".to_string()])).await;
+    // 没有改输入：显示器还是用户切的那一路
+    assert_eq!(w.v.inputs.lock().unwrap().get("DISPLAY6").copied(), Some(0x1111));
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// Windows 上没启用的外星人：Mac 读出外星人切走了（不在显示 Mac），Windows 自动启用它，不用按 Win+P
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_monitor_wakes_when_switched_here() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node_idle("W", tmpdir("wake-w"), vec![named("DISPLAY1", "Display 1", 0)], "AW2726DL").await;
+    let m = node_os("M", tmpdir("wake-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    m.v.links.lock().unwrap().insert("4".into(), ultralinking_core::monitor::Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(w.v.displays().len(), 1, "外星人在显示 Mac 时不启用");
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    let t = Instant::now();
+    until("Windows 自动启用外星人", || w.v.displays().len() == 2).await;
+    assert!(t.elapsed() < Duration::from_millis(2500), "太慢：{:?}", t.elapsed());
+    w.h.shutdown();
+    m.h.shutdown();
+}
