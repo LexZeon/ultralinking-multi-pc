@@ -20,8 +20,11 @@ public static class U {
   public static void Move(int dx, int dy) { var a = new IN[1]; a[0].type = 0; a[0].mi.dx = dx; a[0].mi.dy = dy; a[0].mi.flags = 1; SendInput(1, a, Marshal.SizeOf(typeof(IN))); }
   public static void Key(ushort vk, ushort sc, bool up) { var a = new IN[1]; a[0].type = 1; a[0].ki.vk = vk; a[0].ki.scan = sc; a[0].ki.flags = up ? 2u : 0u; SendInput(1, a, Marshal.SizeOf(typeof(IN))); }
   public static string Pos() { P p; GetCursorPos(out p); return p.x + "," + p.y; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 }
 "@
+# 和 UltraLinking 一样用物理像素（缩放不是 100% 时 SetCursorPos 不然会按逻辑坐标放错地方）
+[U]::SetProcessDPIAware() | Out-Null
 $exe = Join-Path $env:LOCALAPPDATA 'UltraLinking Multi PC\ultralinking.exe'
 $steps = $Only -split ','
 function Run([string[]]$a) {
@@ -50,8 +53,9 @@ $idle = [U]::IdleMs()
 if ($idle -lt $MinIdle) { "ABORT: someone used this computer recently"; exit 2 }
 Run @('release') | Out-Null
 Sleep-Ms 300
-$devs = (Run @('devices')).devices
-if (-not $devs) { $devs = Run @('devices') }
+# devices 打印的是数组（PowerShell 5 对数组取 .devices 会得到一串空值）
+$raw = Run @('devices')
+$devs = if ($raw -is [array]) { $raw } elseif ($raw.devices) { $raw.devices } else { @($raw) }
 $me = $devs | Where-Object { $_.local }
 $peers = $devs | Where-Object { -not $_.local -and $_.online -and $_.hotkey }
 "numbers: " + (($devs | ForEach-Object { "$($_.hotkey)=$($_.name)" }) -join '  ')
@@ -93,7 +97,9 @@ if ($steps -contains 'lock' -and $mac) {
 }
 
 # 本机屏边上的一段通往别的电脑：在中间推
-$edge = (St).edges | Where-Object { ($_.to - $_.from) -gt 200 } | Select-Object -First 1
+# edges 在 status 的外层（不在 .status 里）；刚切回来时可能还没算好，多试几次
+$edge = $null
+for ($k = 0; $k -lt 10 -and -not $edge; $k++) { $edge = (Run @('status')).edges | Where-Object { ($_.to - $_.from) -gt 200 } | Select-Object -First 1; if (-not $edge) { Sleep-Ms 300 } }
 function EdgePoint([int]$along) {
   $mid = if ($along -ge 0) { $along } else { [int](($edge.from + $edge.to) / 2) }
   switch ($edge.side) { 'left' { @($edge.at, $mid, -1, 0) } 'right' { @($edge.at, $mid, 1, 0) } 'top' { @($mid, $edge.at, 0, -1) } default { @($mid, $edge.at, 0, 1) } }
@@ -118,9 +124,14 @@ if (-not $edge) { "no edge leads to another computer here; skip edge tests" } el
     for ($i = 0; $i -lt 10; $i++) { [U]::Move(8 * $e[2], 8 * $e[3]); Sleep-Ms 15 }
     Sleep-Ms 150
     $s = St; Check "double: one long push doesn't cross (edge=$($s.edge.last))" (-not $s.focus)
-    [U]::Move(-20 * $e[2], -20 * $e[3]); Sleep-Ms 60
-    [U]::Move(30 * $e[2], 30 * $e[3]); Sleep-Ms 300
-    $s = St; Check "double: second push crosses" ($s.focus -eq $edge.to_dev)
+    if ($s.focus) { HotNum $me.hotkey; Sleep-Ms 900 }
+    # 像人手：推一下、退回来、马上再推（中间不查状态，查一次要几百毫秒）
+    $e = PlaceAtEdge
+    for ($i = 0; $i -lt 3; $i++) { [U]::Move(8 * $e[2], 8 * $e[3]); Sleep-Ms 15 }
+    for ($i = 0; $i -lt 3; $i++) { [U]::Move(-10 * $e[2], -10 * $e[3]); Sleep-Ms 15 }
+    for ($i = 0; $i -lt 4; $i++) { [U]::Move(10 * $e[2], 10 * $e[3]); Sleep-Ms 15 }
+    Sleep-Ms 300
+    $s = St; Check "double: push, back off, push again crosses (edge=$($s.edge.last))" ($s.focus -eq $edge.to_dev)
     HotNum $me.hotkey
   }
   if ($steps -contains 'corner') {

@@ -627,6 +627,8 @@ impl Hub {
             };
             push && along >= z.from && along < z.to
         });
+        // 这一下在往通往别处的边外推（Windows 钩子里的坐标常常已经越过边几个像素，那不算「退回来」）
+        let pushing = hit.is_some();
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
         let hit = hit.cloned().filter(|_| {
             let why = if self.displays_settling() {
@@ -639,10 +641,17 @@ impl Hub {
             note_edge(why);
             why == 1
         });
-        let hit = hit.filter(|z| self.gate_push(z, x, y));
+        // 落点按边上的位置算：越过边的那几个像素不算进防误切的位置
+        let hit = hit.filter(|z| {
+            let (ex, ey) = match z.side {
+                Side::Left | Side::Right => (z.at, y),
+                Side::Top | Side::Bottom => (x, z.at),
+            };
+            self.gate_push(z, ex, ey)
+        });
         let Some(z) = hit else {
             drop(zones);
-            if self.gate_busy.load(Ordering::Acquire) && !still {
+            if !pushing && self.gate_busy.load(Ordering::Acquire) && !still {
                 let mut g = self.gate.lock().unwrap();
                 // 往边外推的那几下已经在 gate_push 里算过了；其余的移动看是不是从边上退回来了
                 g.moved(x, y);
@@ -1089,6 +1098,25 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    /// 连推两下：Windows 钩子报的坐标越过屏边几个像素，一直推着也只算一下
+    #[test]
+    fn double_push_with_overshooting_hook_coordinates() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        *hub.displays_at.lock().unwrap() = None;
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "mac".into() }]);
+        hub.set_switch(SwitchCfg { edge: crate::switch::EdgeMode::Double, ..Default::default() });
+        for i in 0..10 {
+            assert!(!hub.on_motion(-8 - i, 500, -8.0, 0.0), "一直推着不该过去（第 {i} 下）");
+        }
+        assert!(!hub.grabbed());
+        assert!(!hub.on_motion(20, 500, 20.0, 0.0));
+        assert!(hub.on_motion(-10, 500, -30.0, 0.0), "退回来再推一下就过");
+        assert!(hub.grabbed());
     }
 
     #[test]

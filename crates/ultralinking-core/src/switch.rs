@@ -159,7 +159,11 @@ impl EdgeGate {
             }
             EdgeMode::Double => {
                 if self.on.as_ref().is_some_and(same) {
-                    return Verdict::Hold(8); // 一直顶着不算第二下
+                    // 一直顶着不算第二下；第二下从最后一次碰边算起
+                    if let Some(t) = self.tap.as_mut().filter(|t| t.display == touch.display && t.side == touch.side) {
+                        t.t = now;
+                    }
+                    return Verdict::Hold(8);
                 }
                 let again = self.tap.as_ref().is_some_and(|t| same(t) && now.saturating_duration_since(t.t) <= Duration::from_millis(DOUBLE_MS));
                 if again {
@@ -173,10 +177,15 @@ impl EdgeGate {
         }
     }
 
-    /// 光标动了但没往边外推：离开那条边几个像素就算退回来了
+    /// 光标动了但没往边外推：往屏里退回几个像素才算离开了那条边（越过边的坐标不算）
     pub fn moved(&mut self, x: i32, y: i32) {
         if let Some(t) = &self.on {
-            if (edge_coord(t.side, x, y) - t.at).abs() >= AWAY_PX {
+            let c = edge_coord(t.side, x, y);
+            let inward = match t.side {
+                Side::Left | Side::Top => c - t.at,
+                Side::Right | Side::Bottom => t.at - c,
+            };
+            if inward >= AWAY_PX {
                 self.on = None;
             }
         }
@@ -333,6 +342,14 @@ mod tests {
         assert_eq!(g.push(&c, &d, Side::Right, 1919, 600, t + Duration::from_millis(150)), Verdict::Hold(8));
         g.moved(1900, 600);
         assert_eq!(g.push(&c, &d, Side::Right, 1919, 600, t + Duration::from_millis(300)), Verdict::Go);
+        // 越过边的坐标（Windows 钩子里常见）不算退回来
+        assert_eq!(g.push(&c, &d, Side::Right, 1919, 600, t + Duration::from_millis(1000)), Verdict::Hold(8));
+        g.moved(1925, 600);
+        assert_eq!(g.push(&c, &d, Side::Right, 1919, 600, t + Duration::from_millis(1050)), Verdict::Hold(8));
+        // 一直顶了很久，退回来马上再推：从最后一次碰边算，仍算两下
+        assert_eq!(g.push(&c, &d, Side::Right, 1919, 600, t + Duration::from_millis(1700)), Verdict::Hold(8));
+        g.moved(1900, 600);
+        assert_eq!(g.push(&c, &d, Side::Right, 1919, 600, t + Duration::from_millis(1900)), Verdict::Go);
         // 两下隔太久不算
         assert_eq!(g.push(&c, &d, Side::Right, 1919, 500, t + Duration::from_secs(2)), Verdict::Hold(8));
         g.moved(1900, 500);
