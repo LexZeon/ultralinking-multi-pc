@@ -330,8 +330,8 @@ pub fn link(id: &str) -> Option<crate::monitor::Link> {
 /// 诊断：每块屏配上的外接口
 pub fn describe() -> Vec<String> {
     let mut out = Vec::new();
-    let _ = with_port("0", |_, _| None::<()>);
-    if let Ok(m) = MAP.lock() {
+    // 读显示器的线程读一次要握着 MAP 半秒多：诊断在主循环里跑，拿不到就先不写，不等
+    if let Ok(m) = MAP.try_lock() {
         if let Some(m) = m.as_ref() {
             for (d, p) in &m.ports {
                 out.push(format!("{d}: {} {} {}", p.name, p.edid_uuid, p.downstream));
