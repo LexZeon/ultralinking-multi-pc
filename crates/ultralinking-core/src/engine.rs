@@ -2910,6 +2910,7 @@ impl Engine {
                     if *cur == peer {
                         let exit = *exit;
                         self.focus = Focus::Local;
+                        self.hub.bumped();
                         self.hub.release(Some(exit));
                         self.notify(Notice::Focus { dev: None, name: None });
                     }

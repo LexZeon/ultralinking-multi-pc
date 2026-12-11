@@ -16,6 +16,8 @@ final class D: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         let tv = sv.documentView as! NSTextView
         tv.font = .systemFont(ofSize: 28)
         tv.delegate = self
+        // 中文输入法下打字母只会出候选（不上屏），测不到：这个框只用英文输入
+        tv.inputContext?.allowedInputSourceLocales = [NSAllRomanInputSourcesLocaleIdentifier]
         w.contentView = sv
         w.setFrame(r, display: true)
         w.makeKeyAndOrderFront(nil)
