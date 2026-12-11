@@ -71,7 +71,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | lock [on|off] | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
     2
 }
 
@@ -340,6 +340,11 @@ pub fn main(args: &[String]) -> i32 {
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
         ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),
+        // 共用偏好：switchKeys ctrlAlt|ctrlShift|altShift|off、edgeMode instant|dwell|double、edgeDelay 毫秒、edgeCorners / findCursor true|false、switchNums '{"id":1}'
+        ["pref", key, value] => {
+            let v = serde_json::from_str::<serde_json::Value>(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+            live("setPref", serde_json::json!({ "key": key, "value": v }))
+        }
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),

@@ -152,6 +152,11 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
                 h.local_pref("ring", v.clone());
                 ok
             }
+            // 热键、过屏边、四角、找光标（所有电脑共用，见 switch.rs）
+            ("switchKeys" | "edgeMode", Some(v @ Value::String(_))) | ("edgeDelay", Some(v @ Value::Number(_))) | ("edgeCorners" | "findCursor", Some(v @ Value::Bool(_))) | ("switchNums", Some(v @ Value::Object(_))) => {
+                h.set_pref(&s("key"), v.clone());
+                ok
+            }
             ("lang", Some(v @ Value::String(_))) => {
                 h.set_pref("lang", v.clone());
                 ok

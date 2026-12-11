@@ -210,6 +210,9 @@ pub struct Status {
     pub controlled_by: Option<String>,
     /// 光标锁在当前所在的那台电脑上（推到屏边不走）
     pub locked: bool,
+    /// 本机亮过几次圈、最近一次是什么（find / here / lock / unlock），真机测试看找光标有没有亮在对的电脑上
+    pub rings: u64,
+    pub last_ring: String,
     /// 本机键盘跟去了哪台电脑（鼠标没动，那台刚被它自己的鼠标点过）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<String>,
@@ -743,6 +746,8 @@ struct Engine {
     lock_from: Option<String>,
     /// 别的电脑交过来的光标的防误切状态
     in_gate: EdgeGate,
+    /// 亮过几次圈、最近一次的种类（诊断）
+    rings: (u64, String),
     /// 本机键盘跟去了哪台（那台的人刚用它自己的鼠标点过；本机鼠标留在本机）
     kb_to: Option<String>,
     /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管），各自按着哪些键：
@@ -1025,6 +1030,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         locked: false,
         lock_from: None,
         in_gate: EdgeGate::default(),
+        rings: (0, String::new()),
         kb_to: None,
         kb_from: HashMap::new(),
         click_said: None,
@@ -1484,6 +1490,13 @@ impl Engine {
         }
     }
 
+    /// 在光标周围亮一圈（记进 status，真机测试看亮在了哪台）
+    fn ring(&mut self, x: i32, y: i32, kind: String) {
+        self.rings.0 += 1;
+        self.rings.1 = kind.clone();
+        self.notify(Notice::Ring { x, y, kind });
+    }
+
     fn notify(&self, n: Notice) {
         // 先把最新状态交给界面能读到的地方，再通知；否则界面收到通知立刻去读，读到的还是旧排列
         self.publish();
@@ -1640,6 +1653,8 @@ impl Engine {
             },
             controlled_by: self.controlled_by.clone(),
             locked: self.locked,
+            rings: self.rings.0,
+            last_ring: self.rings.1.clone(),
             keyboard: self.kb_to.clone(),
             port: self.port,
             pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
@@ -2297,7 +2312,7 @@ impl Engine {
             self.release_local(None);
             self.end_view("released");
             let (x, y) = self.cfg.platform.cursor();
-            self.notify(Notice::Ring { x, y, kind: "here".into() });
+            self.ring(x, y, "here".into());
             return;
         }
         if matches!(&self.focus, Focus::Remote { peer, .. } if *peer == id) {
@@ -2325,7 +2340,7 @@ impl Engine {
             }
             _ => {
                 let (x, y) = self.cfg.platform.cursor();
-                self.notify(Notice::Ring { x, y, kind: if on { "lock" } else { "unlock" }.into() });
+                self.ring(x, y, if on { "lock" } else { "unlock" }.into());
             }
         }
         self.notify(Notice::Locked { on });
@@ -2342,14 +2357,14 @@ impl Engine {
             return;
         }
         let (x, y) = if self.controlled_by.is_some() { self.injector.pos() } else { self.cfg.platform.cursor() };
-        self.notify(Notice::Ring { x, y, kind: kind.into() });
+        self.ring(x, y, kind.into());
     }
 
     fn on_switch_msg(&mut self, peer: &str, m: SwitchMsg) {
         let mine = self.controlled_by.as_deref() == Some(peer);
         let (x, y) = if mine { self.injector.pos() } else { self.cfg.platform.cursor() };
         match m {
-            SwitchMsg::FindCursor => self.notify(Notice::Ring { x, y, kind: "find".into() }),
+            SwitchMsg::FindCursor => self.ring(x, y, "find".into()),
             SwitchMsg::Lock(on) => {
                 if !mine {
                     return;
@@ -2357,7 +2372,7 @@ impl Engine {
                 let was = self.lock_from.as_deref() == Some(peer);
                 self.lock_from = on.then(|| peer.to_string());
                 if was != on {
-                    self.notify(Notice::Ring { x, y, kind: if on { "lock" } else { "unlock" }.into() });
+                    self.ring(x, y, if on { "lock" } else { "unlock" }.into());
                 }
             }
         }
