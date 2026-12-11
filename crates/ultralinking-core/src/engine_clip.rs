@@ -50,7 +50,8 @@ pub(super) fn describe(seq: u64, c: &Content) -> serde_json::Value {
     });
     serde_json::json!({
         "ok": true, "seq": seq, "kinds": c.kinds(), "sum": format!("{:016x}", c.sum()),
-        "text": c.text.as_ref().map(|t| serde_json::json!({ "chars": t.chars().count(), "start": t.chars().take(60).collect::<String>() })),
+        // 只报大小，不报内容（剪贴板里可能是密码、私信）
+        "text": c.text.as_ref().map(|t| serde_json::json!({ "chars": t.chars().count() })),
         "html": c.html.as_ref().map(String::len), "rtf": c.rtf.as_ref().map(String::len), "image": png, "files": c.files,
     })
 }
