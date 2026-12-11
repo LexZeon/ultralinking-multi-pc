@@ -80,6 +80,31 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
+                        } else if cmd == "clipboard" {
+                            // 本机剪贴板上有什么；带 put 时先写入（测试：text / html / rtf 文字，png / files 是本机路径）
+                            let put = args.get("put").filter(|p| p.is_object()).map(|p| {
+                                let st = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+                                let rd = |k: &str| st(k).and_then(|f| std::fs::read_to_string(f).ok());
+                                crate::clipboard::Content {
+                                    text: st("text"),
+                                    html: rd("html"),
+                                    rtf: rd("rtf"),
+                                    png: st("png").and_then(|f| std::fs::read(f).ok()),
+                                    files: p.get("files").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect()).unwrap_or_default(),
+                                }
+                            });
+                            match tokio::time::timeout(Duration::from_secs(10), h.clipboard_info(put)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
+                        } else if cmd == "shot" {
+                            // 截那台电脑的一块屏放进本机剪贴板（和总览大图上的按钮一样；助手要有「看」的授权）
+                            let st = |k: &str| args.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+                            let save = st("out").map(std::path::PathBuf::from);
+                            match tokio::time::timeout(Duration::from_secs(40), h.shot_to_clipboard(&st("id").unwrap_or_default(), st("screen"), save, true)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
                         } else if cmd == "transfers" {
                             match tokio::time::timeout(Duration::from_secs(3), h.transfers()).await {
                                 Ok(Ok(v)) => v,
@@ -269,7 +294,7 @@ fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| "notRunning".to_string())?;
     // 截屏要等对方出图，最多 8 秒；其余命令很快
-    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
     let req = json!({ "token": token, "cmd": cmd, "args": args });
     s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();

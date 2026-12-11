@@ -29,6 +29,8 @@ pub const VERSION_KB_ONLY: u16 = 11;
 pub const VERSION_SWITCH: u16 = 14;
 /// 从这一版起认 MvAlt（局域网为主时，鼠标位移同时从蓝牙热备用发一份，谁先到用谁）
 pub const VERSION_RACE: u16 = 12;
+/// 从这一版起剪贴板带图片、HTML/RTF、复制的文件（Msg::Clip），能请别的电脑截屏放进本机剪贴板
+pub const VERSION_CLIP: u16 = 13;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -168,8 +170,8 @@ pub enum Msg {
     /// 收方按主连接的序号去重，先到的那份用上；Wi-Fi 卡一下时鼠标从蓝牙过去，不等 Wi-Fi
     MvAlt { s: u32, b: u32, x: f64, y: f64 },
 
-    /// 占位：版本 13 剪贴板/截屏线程的 Clip(ClipMsg)，合并时换成它（postcard 按下标编码，顺序不能乱）
-    _Res13,
+    // —— 版本 13：剪贴板带图片、格式、文件；跨电脑截屏 ——
+    Clip(ClipMsg),
 
     // —— 版本 14：热键切电脑、防误切、找光标 ——
     Switch(SwitchMsg),
@@ -182,6 +184,33 @@ pub enum SwitchMsg {
     FindCursor,
     /// 光标锁在你那台上（on）/ 放开：锁着时光标推到屏边不离开
     Lock(bool),
+}
+
+/// 剪贴板和截屏（版本 ≥ 13）
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum ClipMsg {
+    /// 剪贴板内容（取代 Msg::Clipboard）。和以前一样，在键鼠交给对方时发
+    Data(ClipData),
+    /// 请对方截一块屏（None = 它的光标所在的那块），截好的 PNG 用文件传输取回来
+    Shot { req: u64, display: Option<String> },
+    /// 截好了：offer 里是一个 PNG 文件
+    ShotReady { req: u64, offer: DragOffer, w: u32, h: u32, display: String },
+    /// 截不了：collabOff、permission（Mac 没给屏幕录制）、noDisplay、capture
+    ShotFailed { req: u64, reason: String },
+}
+
+/// 一份剪贴板内容。小的直接放在消息里；放不下的（大图、大段 HTML/RTF）和复制的文件走文件传输
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct ClipData {
+    /// 内容指纹：同样的内容不重复发、不来回发
+    pub sum: u64,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub png: Option<Vec<u8>>,
+    /// files=true：复制的文件和文件夹；否则是放不进消息的几部分，文件名 clip.png / clip.html / clip.rtf
+    pub offer: Option<DragOffer>,
+    pub files: bool,
 }
 
 /// 一次拖放里的文件：items 是拖着的那几项（文件或文件夹），文件夹展开成里面的每一项，

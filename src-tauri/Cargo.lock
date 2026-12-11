@@ -4913,6 +4913,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-core-bluetooth",
  "objc2-foundation",
+ "png",
  "postcard",
  "serde",
  "serde_json",

@@ -83,6 +83,7 @@ async function init() {
     toast: showToast,
     escKey,
     control: controlFromMap,
+    shot: shotToClipboard,
   });
   drop.init({ stage, mode: () => mode, devices: () => devices, rects: () => rects, viewerTarget: live.dropTarget, toast: showToast });
   setupViews();
@@ -824,6 +825,30 @@ function btGlyph(tipKey) {
   return s;
 }
 
+// 相机：截屏放进剪贴板
+const SHOT_ICON = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 7.2c0-.9.7-1.6 1.6-1.6h1.6l1.1-1.6h4.4l1.1 1.6h1.6c.9 0 1.6.7 1.6 1.6v6.6c0 .9-.7 1.6-1.6 1.6H5.1c-.9 0-1.6-.7-1.6-1.6z"/><circle cx="10" cy="10.4" r="2.6"/></svg>`;
+
+const SHOT_ERR = { offline: "shotOffline", oldVersion: "shotOld", collabOff: "shotCollabOff", permission: "shotPermission", bluetooth: "shotBluetooth", timeout: "shotTimeout" };
+let shotBusy = false;
+// 截 dev 的屏（display 为空 = 它光标所在的那块）放进本机剪贴板，结果用一句提示说
+async function shotToClipboard(dev, display, btn) {
+  if (shotBusy) return;
+  shotBusy = true;
+  btn?.classList.add("busy");
+  const name = devices.find((x) => x.id === dev)?.name ?? "";
+  const slow = setTimeout(() => showToast(t("shotTaking", { name }), 20000), 700);
+  try {
+    const r = await api.shotToClipboard(dev, display ?? null);
+    clearTimeout(slow);
+    if (r?.ok) showToast(t("shotDone", { name, w: r.width, h: r.height, mod: isMac() ? "⌘V" : "Ctrl+V" }), 3500);
+    else showToast(t(SHOT_ERR[r?.error] ?? "shotFailed", { name }), 6000);
+  } finally {
+    clearTimeout(slow);
+    shotBusy = false;
+    btn?.classList.remove("busy");
+  }
+}
+
 function deviceRow(d) {
   const i = devIndex(d.id);
   const li = document.createElement("li");
@@ -878,6 +903,20 @@ function deviceRow(d) {
     controlFromMap(d.id);
   });
   ctl.addEventListener("keydown", (e) => e.stopPropagation());
+  if (d.online) {
+    // 总览：一键截这台电脑的屏（它光标所在的那块），全分辨率放进本机剪贴板
+    const sh = document.createElement("button");
+    sh.className = "shot icon-btn";
+    sh.innerHTML = SHOT_ICON;
+    sh.title = t("shotTip", { name: d.name });
+    sh.setAttribute("aria-label", sh.title);
+    sh.addEventListener("click", (e) => {
+      e.stopPropagation();
+      shotToClipboard(d.id, null, sh);
+    });
+    sh.addEventListener("keydown", (e) => e.stopPropagation());
+    li.append(sh);
+  }
   li.append(ctl);
   if (!d.local) {
     // 忘记这台电脑：点两下才生效，下次要重新配对

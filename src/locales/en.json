@@ -295,5 +295,16 @@
   "idleUsedOn": "{name} not used here · on {other}",
   "idleEnable": "Use It",
   "idleEnableTip": "Extend this computer's desktop onto it (the same as Win+P › Extend)",
-  "idleFailed": "Couldn't turn this screen on. You can press Win+P on this computer and pick Extend."
+  "idleFailed": "Couldn't turn this screen on. You can press Win+P on this computer and pick Extend.",
+  "shotTip": "Copy a screenshot of {name} to this computer's clipboard",
+  "shotScreenTip": "Copy this screen of {name} to the clipboard (full resolution)",
+  "shotTaking": "Taking a screenshot of {name}…",
+  "shotDone": "Screenshot of {name} copied ({w} × {h}). Paste with {mod}.",
+  "shotOffline": "{name} is offline.",
+  "shotOld": "Update UltraLinking on {name} to take screenshots of it.",
+  "shotCollabOff": "Shared control is off on {name}.",
+  "shotPermission": "{name} needs Screen Recording permission. Allow it on that computer, then try again.",
+  "shotBluetooth": "{name} is connected only over Bluetooth, which is too slow for a full screenshot.",
+  "shotTimeout": "{name} did not answer in time.",
+  "shotFailed": "Couldn't take a screenshot of {name}."
 }

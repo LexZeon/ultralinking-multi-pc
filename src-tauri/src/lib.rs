@@ -404,6 +404,15 @@ async fn drop_files(app: AppHandle, dev: String, display: String, nx: f32, ny: f
     rx.await.unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "engine" }))
 }
 
+/// 总览：截那台电脑这块屏（全分辨率）放进本机剪贴板
+#[tauri::command]
+async fn shot_to_clipboard(app: AppHandle, dev: String, display: Option<String>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::json!({ "ok": false, "error": "notRunning" }) };
+    // 核心自己会在等太久时回失败
+    let rx = e.shot_to_clipboard(&dev, display, None, false);
+    rx.await.unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "engine" }))
+}
+
 #[tauri::command]
 fn cancel_transfer(app: AppHandle, id: u64) {
     if let Some(e) = engine(&app) {
@@ -635,6 +644,7 @@ pub fn run() {
             frame_ack,
             view_input,
             drop_files,
+            shot_to_clipboard,
             cancel_transfer,
             screen_permission,
             open_screen_settings,

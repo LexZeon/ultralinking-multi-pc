@@ -295,5 +295,16 @@
   "idleUsedOn": "{name} 未启用 · 在 {other} 上用着",
   "idleEnable": "启用",
   "idleEnableTip": "在这台电脑上扩展到这块显示器（和按 Win+P 选「扩展」一样）",
-  "idleFailed": "没能启用这块显示器。可以在这台电脑上按 Win+P 选「扩展」。"
+  "idleFailed": "没能启用这块显示器。可以在这台电脑上按 Win+P 选「扩展」。",
+  "shotTip": "截 {name} 的屏，放进本机剪贴板",
+  "shotScreenTip": "把 {name} 的这块屏截下来放进剪贴板（全分辨率）",
+  "shotTaking": "正在截 {name} 的屏…",
+  "shotDone": "已复制 {name} 的截图（{w} × {h}），按 {mod} 粘贴。",
+  "shotOffline": "{name} 不在线。",
+  "shotOld": "{name} 上的 UltraLinking 需要更新才能截屏。",
+  "shotCollabOff": "{name} 没开协同模式。",
+  "shotPermission": "{name} 还没给屏幕录制权限，在那台电脑上允许后再试。",
+  "shotBluetooth": "{name} 现在只连着蓝牙，传不动整张截图。",
+  "shotTimeout": "{name} 没有及时回应。",
+  "shotFailed": "没能截到 {name} 的屏。"
 }

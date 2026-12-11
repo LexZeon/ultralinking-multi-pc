@@ -389,6 +389,12 @@ body.view-arrange .nearby .ctl { display: inline-block; }
 .devices .forget.armed { opacity: 1; background: var(--orange); }
 .devices .forget.armed svg { stroke: #fff; }
 body.view-overview .devices .forget { display: none; }
+/* 截屏到剪贴板：只在总览里，鼠标移到这一行才出现 */
+.devices .shot { display: none; width: 20px; height: 20px; margin-right: 2px; opacity: 0; flex: none; }
+body.view-overview .devices .shot { display: inline-flex; }
+.devices li:hover .shot, .devices .shot:focus-visible, .devices .shot.busy { opacity: 1; }
+.icon-btn.busy svg { animation: shot-pulse .9s ease-in-out infinite; }
+@keyframes shot-pulse { 50% { opacity: .35; } }
 
 .perm { margin: 14px 4px 0; padding: 10px 12px; border-radius: 12px; background: color-mix(in srgb, var(--orange) 12%, transparent); }
 .perm[hidden] { display: none; }
