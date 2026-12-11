@@ -196,7 +196,7 @@ pub static GAME_EDGE: AtomicBool = AtomicBool::new(false);
 pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn edge_reason(code: u8) -> &'static str {
-    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack"].get(code as usize).copied().unwrap_or("none")
+    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack", "justBumped"].get(code as usize).copied().unwrap_or("none")
 }
 /// 拖放诊断：平台代码记下最近一步做了什么（status.drag 里能看到），远程排查用
 pub static DRAG_NOTE: Mutex<String> = Mutex::new(String::new());
@@ -235,6 +235,9 @@ pub struct Hub {
     fs_cache: Mutex<Option<(std::time::Instant, String, bool)>>,
     /// 屏幕刚变过（插拔、显示器唤醒、改分辨率）：系统会把光标挪到别处，可能正好压在屏边上，这一小会儿不从屏边交出键鼠
     displays_at: Mutex<Option<std::time::Instant>>,
+    /// 刚被那台电脑「请回来」（另一只鼠标进了那台）：光标停在屏边上，手一碰又会过去把对方挤走，
+    /// 两只鼠标来回抢。被请回来后一小会儿不从屏边交出
+    bumped_at: Mutex<Option<std::time::Instant>>,
     /// 只把键盘交给别的电脑（鼠标留在本机）：别的电脑上的鼠标刚点过，键盘跟着它走
     kb_follow: AtomicBool,
     /// 本机正拖着别的电脑传来的文件：物理左键松开先拦下交给引擎
@@ -255,6 +258,7 @@ impl Hub {
             esc_watch: AtomicBool::new(false),
             fs_cache: Mutex::new(None),
             displays_at: Mutex::new(None),
+            bumped_at: Mutex::new(None),
             kb_follow: AtomicBool::new(false),
             hold_up: AtomicBool::new(false),
             tx,
@@ -338,6 +342,15 @@ impl Hub {
             *self.displays_at.lock().unwrap() = Some(std::time::Instant::now());
         }
         *cur = d;
+    }
+
+    /// 键鼠被那台电脑退回来了（别的鼠标进了那台）
+    pub fn bumped(&self) {
+        *self.bumped_at.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    fn just_bumped(&self) -> bool {
+        self.bumped_at.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(800))
     }
 
     fn displays_settling(&self) -> bool {
@@ -473,7 +486,13 @@ impl Hub {
         });
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
         let hit = hit.cloned().filter(|_| {
-            let why = if self.displays_settling() { 2 } else { self.game_holds(x, y) };
+            let why = if self.displays_settling() {
+                2
+            } else if self.just_bumped() {
+                6
+            } else {
+                self.game_holds(x, y)
+            };
             note_edge(why);
             why == 1
         });
