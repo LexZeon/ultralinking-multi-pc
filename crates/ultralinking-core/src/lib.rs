@@ -14,6 +14,7 @@ pub mod keymap;
 pub mod monitor;
 pub mod net;
 pub mod perms;
+pub mod power;
 pub mod proto;
 pub mod screen;
 pub mod store;

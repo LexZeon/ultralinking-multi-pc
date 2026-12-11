@@ -74,6 +74,14 @@ async function init() {
   pg.checked = await api.getGameEdge();
   pg.addEventListener("change", () => api.setGameEdge(pg.checked));
   setupSwitchPrefs();
+  // 保持唤醒（默认开）、一起锁屏（默认关）：所有电脑共用
+  const shared = await api.sharedPrefs();
+  const pk = $("pref-keep-awake");
+  pk.checked = shared.keepAwake !== false;
+  pk.addEventListener("change", () => api.setSharedPref("keepAwake", pk.checked));
+  const pl = $("pref-lock-together");
+  pl.checked = shared.lockTogether === true;
+  pl.addEventListener("change", () => api.setSharedPref("lockTogether", pl.checked));
   live.init({
     stage,
     mode: () => mode,
@@ -1529,6 +1537,8 @@ async function setupLang() {
       switchPrefs = p;
       renderSwitchPrefs();
     }
+    if (typeof p.keepAwake === "boolean") $("pref-keep-awake").checked = p.keepAwake;
+    if (typeof p.lockTogether === "boolean") $("pref-lock-together").checked = p.lockTogether;
   });
 }
 

@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 15;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -31,6 +31,8 @@ pub const VERSION_SWITCH: u16 = 14;
 pub const VERSION_RACE: u16 = 12;
 /// 从这一版起剪贴板带图片、HTML/RTF、复制的文件（Msg::Clip），能请别的电脑截屏放进本机剪贴板
 pub const VERSION_CLIP: u16 = 13;
+/// 从这一版起认 Power：有人在用别的电脑时这台保持唤醒、一起锁屏（13、14 是剪贴板和热键切机的）
+pub const VERSION_POWER: u16 = 15;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -175,6 +177,9 @@ pub enum Msg {
 
     // —— 版本 14：热键切电脑、防误切、找光标 ——
     Switch(SwitchMsg),
+
+    // —— 版本 15：保持唤醒、一起锁屏 ——
+    Power(PowerMsg),
 }
 
 /// 版本 14 的消息（控制方 → 光标所在的那台）
@@ -184,6 +189,15 @@ pub enum SwitchMsg {
     FindCursor,
     /// 光标锁在你那台上（on）/ 放开：锁着时光标推到屏边不离开
     Lock(bool),
+}
+
+/// 保持唤醒、一起锁屏（见 engine_power.rs）
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub enum PowerMsg {
+    /// 有人正在用发送方（最近有真的键鼠操作）：收方在一段时间内不因闲置关屏、睡眠、锁屏。定时重发
+    Active,
+    /// 发送方的人刚锁了屏（一起锁屏开着时）：收方也锁
+    Lock,
 }
 
 /// 剪贴板和截屏（版本 ≥ 13）

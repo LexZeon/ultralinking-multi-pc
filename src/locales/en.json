@@ -306,5 +306,9 @@
   "shotPermission": "{name} needs Screen Recording permission. Allow it on that computer, then try again.",
   "shotBluetooth": "{name} is connected only over Bluetooth, which is too slow for a full screenshot.",
   "shotTimeout": "{name} did not answer in time.",
-  "shotFailed": "Couldn't take a screenshot of {name}."
+  "shotFailed": "Couldn't take a screenshot of {name}.",
+  "prefKeepAwake": "Keep the others awake",
+  "prefKeepAwakeTip": "While you use one computer, the others don't dim, sleep or lock from being idle",
+  "prefLockTogether": "Lock together",
+  "prefLockTogetherTip": "Lock the computer you're using and the others lock too"
 }

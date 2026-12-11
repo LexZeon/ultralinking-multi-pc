@@ -306,5 +306,9 @@
   "shotPermission": "{name} で画面収録の許可が必要です。そのコンピュータで許可してからもう一度。",
   "shotBluetooth": "{name} は Bluetooth だけでつながっていて、スクリーンショットを送るには遅すぎます。",
   "shotTimeout": "{name} から時間内に応答がありません。",
-  "shotFailed": "{name} のスクリーンショットを撮れませんでした。"
+  "shotFailed": "{name} のスクリーンショットを撮れませんでした。",
+  "prefKeepAwake": "使っていないパソコンも起こしておく",
+  "prefKeepAwakeTip": "どれか 1 台を使っているあいだ、ほかのパソコンは放置で画面が消えたり、スリープやロックしたりしません",
+  "prefLockTogether": "一緒にロック",
+  "prefLockTogetherTip": "使っているパソコンをロックすると、ほかのパソコンも一緒にロックされます"
 }

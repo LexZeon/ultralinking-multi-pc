@@ -182,6 +182,11 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
                 h.set_pref(&s("key"), v.clone());
                 ok
             }
+            // 有人在用别的电脑时这台保持唤醒（默认开）、一起锁屏（默认关）：所有电脑共用
+            (k @ ("keepAwake" | "lockTogether"), Some(v @ Value::Bool(_))) => {
+                h.set_pref(k, v.clone());
+                ok
+            }
             ("lang", Some(v @ Value::String(_))) => {
                 h.set_pref("lang", v.clone());
                 ok

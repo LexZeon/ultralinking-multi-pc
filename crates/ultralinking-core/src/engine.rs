@@ -20,6 +20,8 @@ mod files_impl;
 #[path = "engine_clip.rs"]
 mod clip_impl;
 use clip_impl::ClipReq;
+#[path = "engine_power.rs"]
+mod power_impl;
 
 use crate::proto::{Msg, SwitchMsg, VERSION_SWITCH, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
@@ -262,6 +264,8 @@ pub struct Status {
     /// 显示器检测（诊断）：靠系统通知还是轮询、收到几次变化、每块共享屏最近读到的输入源
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitors: Option<serde_json::Value>,
+    /// 保持唤醒：拿着没有、因为哪几台上有人在用；本机锁着没有
+    pub power: serde_json::Value,
 }
 
 #[derive(Default)]
@@ -873,6 +877,8 @@ struct Engine {
     bt_race: bool,
     /// 拖放传文件
     files: files_impl::FilesState,
+    /// 保持唤醒、一起锁屏
+    power: power_impl::PowerState,
 }
 
 struct ProbeRun {
@@ -1140,6 +1146,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         loop_stats: LoopStats::default(),
         bt_race: true,
         files: files_impl::FilesState::new(),
+        power: Default::default(),
         screen_asked: false,
         my_perms: Vec::new(),
         peer_perms: HashMap::new(),
@@ -1511,6 +1518,7 @@ impl Engine {
     }
 
     fn shutdown(&mut self) {
+        self.power_shutdown();
         self.release_local(None);
         if let Some(p) = self.controlled_by.take() {
             self.injector.release_all();
@@ -1699,6 +1707,7 @@ impl Engine {
             inject: self.injector.stats,
             loop_stats: self.loop_stats.clone(),
             bt_race: self.bt_race,
+            power: self.power_status(),
             wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
             drag: self.files.trace.iter().cloned().collect(),
             monitors: Some(self.monitors_status()),
@@ -2298,6 +2307,7 @@ impl Engine {
     }
 
     fn lost_peer(&mut self, peer: &str) {
+        self.power_lost(peer);
         self.drop_kb_from(peer);
         if self.kb_to.as_deref() == Some(peer) {
             self.kb_to = None;
@@ -2726,6 +2736,11 @@ impl Engine {
                     self.dial_bt(id, dev);
                 }
             }
+        }
+        if n.is_multiple_of(4) {
+            let t = Instant::now();
+            self.power_tick();
+            self.loop_stats.record("tick.power", t);
         }
         // 显示器变化（插拔、改分辨率、改缩放）
         // 协同开着每 5 秒看一次权限；关着时 30 秒一次（界面打开时会主动刷新）
@@ -3279,6 +3294,10 @@ impl Engine {
             }
             let _ = conn.tx.send(self.peers_msg());
         }
+        // 刚连上（或刚装好新版重启）的电脑：这台正有人在用就马上说一声，不等下一个 20 秒
+        if conn.version >= crate::proto::VERSION_POWER && self.power_using() {
+            let _ = conn.tx.send(Msg::Power(crate::proto::PowerMsg::Active));
+        }
         if conn.version >= VERSION_SHOWING {
             if let Some(m) = self.showing_msg() {
                 let _ = conn.tx.send(m);
@@ -3615,6 +3634,7 @@ impl Engine {
                 self.notify(Notice::WatchError { dev: peer, display, reason });
             }
             m @ (Msg::Agent { .. } | Msg::AgentStop | Msg::EnterHere | Msg::Paste { .. } | Msg::ClipboardGet | Msg::ClipboardText { .. } | Msg::AsciiInput { .. }) => self.agent_msg(peer, m),
+            Msg::Power(m) => self.power_msg(peer, m),
             Msg::Hello { .. } | Msg::PairShowing | Msg::PairSpake(_) | Msg::PairConfirm(_) | Msg::PairResult { .. } => {}
         }
     }
@@ -3838,6 +3858,7 @@ impl Engine {
 
     // —— 本机采集到的键鼠 ——
     fn on_input(&mut self, c: Captured) {
+        self.power_input();
         match c {
             Captured::Cross { display, side, x, y } => {
                 if !self.collab {

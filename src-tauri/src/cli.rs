@@ -14,6 +14,8 @@
 //!   ultralinking pair preset <code> [分钟] 本机先放好一次性配对码，下一次有电脑来配对时用它
 //!   ultralinking collab on|off           开关协同模式
 //!   ultralinking border on|off           被看、被操控时亮蓝框（默认关，所有电脑一起）
+//!   ultralinking keep-awake on|off       在别的电脑上用着时这台不黑屏、不睡、不闲置锁屏（默认开，所有电脑一起）
+//!   ultralinking lock-together on|off    锁一台，其他几台跟着锁（默认关，所有电脑一起）
 //!   ultralinking take <id>               键鼠直接交给某台电脑（地图总览里的「操控」）
 //!   ultralinking perms                   每台电脑缺哪些系统权限（辅助功能、屏幕录制、防火墙）
 //!   ultralinking perm request <id> <kind> 让那台电脑弹出这一项的授权（那台前的人点允许）
@@ -377,6 +379,8 @@ pub fn main(args: &[String]) -> i32 {
         ["pair", id, code, "--addr", addr] => pair(id, code, Some(addr)),
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
+        ["keep-awake", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "keepAwake", "value": *on == "on" })),
+        ["lock-together", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "lockTogether", "value": *on == "on" })),
         ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),
         // 共用偏好：switchKeys ctrlAlt|ctrlShift|altShift|off、edgeMode instant|dwell|double、edgeDelay 毫秒、edgeCorners / findCursor true|false、switchNums '{"id":1}'
         ["pref", key, value] => {

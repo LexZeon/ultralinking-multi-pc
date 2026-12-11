@@ -55,6 +55,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_DataExchange",
   "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_System_Power",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
+  "Win32_System_Shutdown",
 ] }
 
 # 看屏：DXGI 桌面复制（GPU 直接给出整块屏，画面没变时几乎零开销）

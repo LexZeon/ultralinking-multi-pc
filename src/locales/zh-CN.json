@@ -306,5 +306,9 @@
   "shotPermission": "{name} 还没给屏幕录制权限，在那台电脑上允许后再试。",
   "shotBluetooth": "{name} 现在只连着蓝牙，传不动整张截图。",
   "shotTimeout": "{name} 没有及时回应。",
-  "shotFailed": "没能截到 {name} 的屏。"
+  "shotFailed": "没能截到 {name} 的屏。",
+  "prefKeepAwake": "用一台时，其他几台保持唤醒",
+  "prefKeepAwakeTip": "在用其中一台时，其他几台不因闲置黑屏、睡眠、锁屏",
+  "prefLockTogether": "一起锁屏",
+  "prefLockTogetherTip": "锁上正在用的这台，其他几台跟着锁"
 }
