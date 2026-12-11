@@ -1,8 +1,11 @@
 //! 桌面端：托盘菜单、协同模式开关、面板，以及把核心库（ultralinking-core）接到界面上。
 //! 发现、配对、加密连接、按排列交接键鼠、剪贴板都在核心库里；这里只负责转发命令和通知。
 
+mod autostart;
 pub mod cli;
 pub mod firewall;
+mod mcp;
+pub mod mcp_setup;
 mod i18n;
 
 use std::sync::{Arc, Mutex};
@@ -16,6 +19,7 @@ use ultralinking_core::screen::Want;
 use ultralinking_core::{DeviceView, FoundView, Handle, Notice, Status};
 
 mod border;
+mod transfer;
 
 /// 布局按原样存取（JSON）。v2：{"version":2,"devices":[{"id","x","y","pose":null}],"links":{...},"rev":...}，
 /// pose 留给 VR/AR 版放三维位置和朝向；rev 由核心库维护，用于多台电脑之间同步。
@@ -23,8 +27,10 @@ type Layout = serde_json::Value;
 
 struct TrayItems {
     toggle: CheckMenuItem<Wry>,
+    autostart: CheckMenuItem<Wry>,
     open: MenuItem<Wry>,
     overview: MenuItem<Wry>,
+    ai: MenuItem<Wry>,
     quit: MenuItem<Wry>,
 }
 
@@ -145,6 +151,8 @@ fn request_permissions(app: AppHandle) {
     }
 }
 
+/// 「被看或被操控时亮蓝框」开关：只属于这台电脑，存在本机（有这个文件 = 开），重启、升级都保留。默认关。
+/// 不跟别的电脑同步（用户 2026-12-06：设置要本地保存）。
 fn border_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("border-on"))
 }
@@ -160,11 +168,7 @@ fn get_border_pref(app: AppHandle) -> bool {
 
 #[tauri::command]
 fn set_border_pref(app: AppHandle, on: bool) {
-    apply_border(&app, on);
-    // 所有电脑共用这个偏好
-    if let Some(e) = engine(&app) {
-        e.set_pref("border", serde_json::Value::Bool(on));
-    }
+    apply_border(&app, on); // 只改本机
 }
 
 fn apply_border(app: &AppHandle, on: bool) {
@@ -182,6 +186,19 @@ fn shared_prefs(app: AppHandle) -> serde_json::Value {
     engine(&app).map(|e| e.prefs()).unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// 「玩游戏时也能从屏边切走」：只存本机，默认关
+#[tauri::command]
+fn get_game_edge(app: AppHandle) -> bool {
+    engine(&app).is_some_and(|e| e.game_edge())
+}
+
+#[tauri::command]
+fn set_game_edge(app: AppHandle, on: bool) {
+    if let Some(e) = engine(&app) {
+        e.set_game_edge(on);
+    }
+}
+
 #[tauri::command]
 fn set_shared_pref(app: AppHandle, key: String, value: serde_json::Value) {
     if let Some(e) = engine(&app) {
@@ -192,11 +209,6 @@ fn set_shared_pref(app: AppHandle, key: String, value: serde_json::Value) {
 /// 别的电脑改了共用偏好：本机跟着变（托盘语言、边框开关），再告诉面板
 fn apply_shared_prefs(app: &AppHandle) {
     let Some(p) = engine(app).map(|e| e.prefs()) else { return };
-    if let Some(on) = p.get("border").and_then(|v| v.as_bool()) {
-        if on != border_on(app) {
-            apply_border(app, on);
-        }
-    }
     if let Some(l) = p.get("lang").and_then(|v| v.as_str()) {
         set_language(app.clone(), l.to_string());
     }
@@ -248,6 +260,60 @@ fn refresh_perms(app: AppHandle) {
 async fn fix_firewall(app: AppHandle) -> firewall::State {
     let _ = tauri::async_runtime::spawn_blocking(firewall::setup).await;
     firewall_status(app).await
+}
+
+/// 给 AI 助手的授权：每台电脑 off / view / control（面板「连接 AI 助手」里的「助手能做什么」）
+#[tauri::command]
+async fn agent_access(app: AppHandle) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Access).await.unwrap_or_default()
+}
+
+/// 人在面板里改授权。id = 电脑 id 或 "all"；hours：0 = 一直有效
+#[tauri::command]
+async fn agent_allow(app: AppHandle, id: String, level: String, hours: Option<f64>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    let Some(level) = ultralinking_core::agent::Level::parse(&level) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Allow { dev: id, level, hours, by: "panel".into() }).await.unwrap_or_default()
+}
+
+#[tauri::command]
+async fn agent_log(app: AppHandle, n: Option<usize>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::Value::Null };
+    e.agent(ultralinking_core::engine::AgentCmd::Log { n: n.unwrap_or(20) }).await.unwrap_or_default()
+}
+
+/// 本机的 AI 助手和接入状态（面板「连接 AI 助手」）
+#[tauri::command]
+async fn ai_clients() -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(mcp_setup::list).await.unwrap_or_default()
+}
+
+/// 把 UltraLinking 写进（或移出）这些助手的 MCP 配置
+#[tauri::command]
+async fn ai_connect(ids: Vec<String>, on: bool) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        mcp_setup::connect(&ids, on)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 开机自动运行：None = 这个版本不支持（开发版），否则是否已打开
+#[tauri::command]
+fn get_autostart() -> Option<bool> {
+    autostart::installed().then(autostart::enabled)
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Option<bool> {
+    let _ = autostart::set(on);
+    let now = autostart::enabled();
+    if let Some(items) = app.state::<AppState>().items.lock().unwrap().as_ref() {
+        let _ = items.autostart.set_checked(now);
+    }
+    autostart::installed().then_some(now)
 }
 
 #[tauri::command]
@@ -304,6 +370,21 @@ fn frame_ack(app: AppHandle, dev: String, display: String) {
 fn view_input(app: AppHandle, dev: String, input: ViewInput) {
     if let Some(e) = engine(&app) {
         e.view_input(&dev, input);
+    }
+}
+
+/// 总览：把文件放到那台电脑画面里的这个位置（nx, ny：0..1）
+#[tauri::command]
+async fn drop_files(app: AppHandle, dev: String, display: String, nx: f32, ny: f32, paths: Vec<String>) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::json!({ "ok": false, "error": "notRunning" }) };
+    let rx = e.drop_files(&dev, &display, nx, ny, paths.into_iter().map(std::path::PathBuf::from).collect());
+    rx.await.unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "engine" }))
+}
+
+#[tauri::command]
+fn cancel_transfer(app: AppHandle, id: u64) {
+    if let Some(e) = engine(&app) {
+        e.cancel_transfer(id);
     }
 }
 
@@ -388,14 +469,26 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PairDone { ok: true, .. } => reflect_collab(&h, true),
             // 被看、被操控时在本机屏幕四周亮一圈边框
             // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
-            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } => border::update(&h, Some(n2)),
+            // 收文件：屏幕下方的进度提示
+            Notice::Transfer { .. } => transfer::update(&h, &n2),
+            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } | Notice::Keyboard { .. } | Notice::AgentDriving { .. } | Notice::AgentHere { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             // 别的电脑请本机弹授权：把面板叫出来，说明是谁请求的、要打开什么
             Notice::PermRequested { .. } => show_panel(&h),
+            // 助手请求授权：把面板叫出来，打开「助手能做什么」
+            Notice::AgentAccessRequested { .. } => show_panel(&h),
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
+            Notice::LocalPref { key, value } if key == "gameEdge" => {
+                let _ = h.emit("prefs-changed", serde_json::json!({ "gameEdge": value }));
+            }
+            Notice::LocalPref { key, value } if key == "ring" => {
+                let on = value.as_bool().unwrap_or(false);
+                apply_border(&h, on);
+                let _ = h.emit("prefs-changed", serde_json::json!({ "ring": on }));
+            }
             _ => {}
         });
         let _ = handle.emit("engine", n);
@@ -447,6 +540,8 @@ fn set_language(app: AppHandle, lang: String) {
         let _ = items.toggle.set_text(i18n::t(&l, "trayCollab"));
         let _ = items.open.set_text(i18n::t(&l, "trayOpen"));
         let _ = items.overview.set_text(i18n::t(&l, "trayOverview"));
+        let _ = items.ai.set_text(i18n::t(&l, "trayAi"));
+        let _ = items.autostart.set_text(i18n::t(&l, "trayAutostart"));
         let _ = items.quit.set_text(i18n::t(&l, "trayQuit"));
     }
     *state.lang.lock().unwrap() = l;
@@ -480,6 +575,9 @@ pub fn run() {
             border: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
+            agent_access,
+            agent_allow,
+            agent_log,
             list_devices,
             load_layout,
             save_layout,
@@ -503,6 +601,8 @@ pub fn run() {
             unwatch_screen,
             frame_ack,
             view_input,
+            drop_files,
+            cancel_transfer,
             screen_permission,
             open_screen_settings,
             relaunch,
@@ -510,10 +610,16 @@ pub fn run() {
             set_border_pref,
             shared_prefs,
             set_shared_pref,
+            get_game_edge,
+            set_game_edge,
             firewall_status,
             fix_firewall,
             request_perm,
-            refresh_perms
+            refresh_perms,
+            get_autostart,
+            ai_clients,
+            ai_connect,
+            set_autostart
         ])
         .setup(|app| {
             // 出错时把原因和调用栈写进 panic.log（崩溃后能查出是哪一行），保留最近 64 KB
@@ -521,6 +627,8 @@ pub fn run() {
                 let file = dir.join("panic.log");
                 let prev = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
+                    // 交出键鼠时光标是透明、冻结的：先恢复，免得出错后本机看不见光标
+                    ultralinking_core::input::emergency_restore();
                     let bt = std::backtrace::Backtrace::force_capture();
                     let thread = std::thread::current().name().unwrap_or("?").to_string();
                     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -563,12 +671,6 @@ pub fn run() {
             let collab = engine(app.handle()).map(|e| e.status().collab).unwrap_or(false);
             // 共用偏好：别的电脑上选过的语言、边框开关，这台一打开就照着来
             if let Some(p) = engine(app.handle()).map(|e| e.prefs()) {
-                if let Some(on) = p.get("border").and_then(|v| v.as_bool()) {
-                    app.state::<AppState>().border.store(on, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(m) = border_marker(app.handle()) {
-                        let _ = if on { std::fs::write(&m, b"1") } else { std::fs::remove_file(&m) };
-                    }
-                }
                 if let Some(l) = p.get("lang").and_then(|v| v.as_str()) {
                     *app.state::<AppState>().lang.lock().unwrap() = i18n::normalize(l);
                 }
@@ -578,13 +680,22 @@ pub fn run() {
             let toggle = CheckMenuItem::with_id(app, "toggle", i18n::t(&l, "trayCollab"), true, collab, None::<&str>)?;
             let open = MenuItem::with_id(app, "open", i18n::t(&l, "trayOpen"), true, None::<&str>)?;
             let overview = MenuItem::with_id(app, "overview", i18n::t(&l, "trayOverview"), true, None::<&str>)?;
+            let ai = MenuItem::with_id(app, "ai", i18n::t(&l, "trayAi"), true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
+            // 开机自动运行：装好的版本第一次运行时默认打开，这里可以关
+            if let Ok(dir) = app.path().app_config_dir() {
+                autostart::first_run_default(&dir);
+            }
+            let auto = CheckMenuItem::with_id(app, "autostart", i18n::t(&l, "trayAutostart"), autostart::installed(), autostart::enabled(), None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", i18n::t(&l, "trayQuit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &sep, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &ai, &sep, &auto, &sep2, &quit])?;
             *app.state::<AppState>().items.lock().unwrap() = Some(TrayItems {
+                autostart: auto.clone(),
                 toggle: toggle.clone(),
                 open: open.clone(),
                 overview: overview.clone(),
+                ai: ai.clone(),
                 quit: quit.clone(),
             });
 
@@ -598,10 +709,19 @@ pub fn run() {
                         let on = !engine(app).map(|e| e.status().collab).unwrap_or(false);
                         apply_collab(app, on);
                     }
-                    "open" | "overview" => {
+                    "open" | "overview" | "ai" => {
                         show_panel(app);
-                        let view = if event.id.as_ref() == "open" { "arrange" } else { "overview" };
+                        // ai：面板打开「连接 AI 助手」
+                        let view = match event.id.as_ref() { "open" => "arrange", v => v };
                         let _ = app.emit("open-view", view);
+                    }
+                    "autostart" => {
+                        let on = !autostart::enabled();
+                        let _ = autostart::set(on);
+                        // 以实际结果为准（比如写注册表失败）
+                        if let Some(items) = app.state::<AppState>().items.lock().unwrap().as_ref() {
+                            let _ = items.autostart.set_checked(autostart::enabled());
+                        }
                     }
                     "quit" => {
                         // 先收回键鼠、恢复光标，再退出

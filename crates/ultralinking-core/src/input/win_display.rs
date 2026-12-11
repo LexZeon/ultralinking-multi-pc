@@ -67,6 +67,21 @@ fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     }
 }
 
+/// 本机用什么接口接这块屏（CCD 的 outputTechnology）。USB-C 走 DP 时显示器那边常是各家自定的编码，
+/// 照样报 Dp，读到的编码不认就当不知道
+pub fn link(id: &str) -> Option<crate::monitor::Link> {
+    use crate::monitor::Link;
+    let (paths, _) = active()?;
+    let p = paths.iter().find(|p| source_id(p).as_deref() == Some(id))?;
+    match p.targetInfo.outputTechnology {
+        0 => Some(Link::Vga),
+        4 => Some(Link::Dvi),
+        5 => Some(Link::Hdmi),
+        10 | 19 => Some(Link::Dp),
+        _ => None,
+    }
+}
+
 /// GDI 名字 → 显示器型号名
 pub fn friendly_names() -> Vec<(String, String)> {
     let Some((paths, _)) = active() else { return vec![] };

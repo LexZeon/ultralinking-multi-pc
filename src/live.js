@@ -203,7 +203,7 @@ function showErr(tl) {
   tl.el.classList.toggle("live-err", !!text);
 }
 
-const ERR_TEXT = { collabOff: "liveErrCollab", permission: "liveErrPerm", offline: "liveErrOffline", noDisplay: "liveErr", oldVersion: "liveErrOld" };
+const ERR_TEXT = { collabOff: "liveErrCollab", permission: "liveErrPerm", offline: "liveErrOffline", noDisplay: "liveErr", oldVersion: "liveErrOld", bluetooth: "liveErrBt" };
 const deviceName = (id) => ctx.devices().find((d) => d.id === id)?.name ?? id;
 
 // 核心库的通知
@@ -301,6 +301,17 @@ function buildViewer() {
 
 function deviceOf(dev) {
   return ctx.devices().find((d) => d.id === dev);
+}
+
+// 文件拖到打开的大图上：画面里的哪个位置（不在画面上返回 null）
+export function dropTarget(x, y) {
+  if (!viewer.open) return null;
+  const c = $("vcanvas");
+  const b = c.getBoundingClientRect();
+  if (x < b.left || y < b.top || x >= b.right || y >= b.bottom) return null;
+  const n = norm({ clientX: x, clientY: y });
+  if (!inside(n)) return null;
+  return { dev: viewer.dev, display: viewer.display, nx: n[0], ny: n[1], el: c };
 }
 
 export function isOpen() {

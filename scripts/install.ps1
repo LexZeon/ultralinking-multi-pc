@@ -1,6 +1,8 @@
-﻿# UltraLinking Multi PC 一键安装（Windows 10 1809+ / Windows 11）。在 PowerShell 里运行：
+# UltraLinking Multi PC 一键安装（Windows 10 1809+ / Windows 11）。在 PowerShell 里运行：
 #   irm https://raw.githubusercontent.com/LexZeon/ultralinking-multi-pc/main/scripts/install.ps1 | iex
-# 也可以在仓库里直接运行：powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+# 也可以在仓库里直接运行：powershell -ExecutionPolicy Bypass -c "gc -Raw -Encoding UTF8 scripts\install.ps1 | iex"
+# 文件故意不带 BOM：带 BOM 时 irm | iex 第一行会报一个红色的「﻿# 不是命令」，看起来像装失败了。
+# 所以别用 -File 运行（Windows PowerShell 5.1 会按本地编码读错中文），用上面这行。
 #
 # 先找 GitHub Releases 里的安装包；没有就从源码编译（用 winget 装缺的 Git、Node、Rust、C++ 编译工具）。
 #
@@ -192,7 +194,8 @@ function Ensure-Toolchain {
 }
 
 function Get-Source {
-  $here = if ($PSScriptRoot) { Split-Path $PSScriptRoot -Parent } else { $null }
+  # 从仓库里运行：-File 时看脚本位置，gc | iex 时看当前目录
+  $here = if ($PSScriptRoot) { Split-Path $PSScriptRoot -Parent } elseif (Test-Path '.\src-tauri\tauri.conf.json') { (Get-Location).Path } else { $null }
   if ($here -and (Test-Path (Join-Path $here 'src-tauri\tauri.conf.json'))) { return $here }
   $src = Join-Path $Work 'src'
   if (Test-Path (Join-Path $src '.git')) {
@@ -235,4 +238,10 @@ if ($env:ULTRALINKING_NO_LAUNCH -ne '1' -and $exe) {
   Say '已启动。看任务栏右下角的托盘图标（可能在 ^ 里）：单击打开排列面板，右键开关协同模式。'
 } else {
   Say '已安装。在开始菜单里搜索 UltraLinking Multi PC 打开。'
+}
+
+# 给 AI 助手（以及照 AGENTS.md 安装的 agent）的一行：怎么把本软件接到助手上
+if ($exe) {
+  Say "想让 AI 助手（Claude、Cursor、Codex…）帮你连电脑：在面板侧栏点「连接 AI 助手」，或运行  & `"$exe`" mcp install auto"
+  Write-Host "ULTRALINKING_BINARY=$exe"
 }

@@ -11,6 +11,12 @@ struct State {
     controlled: Option<String>,
     /// 本机的键鼠交给了哪台电脑（光标在本机藏起来了，要告诉人它去哪了、怎么回来）
     away: Option<String>,
+    /// 只有键盘跟去了别的电脑（那台刚被它自己的鼠标点过），鼠标还在本机
+    keyboard: Option<String>,
+    /// AI 助手正经由这台电脑操作本机（不管蓝框开关，总是亮）
+    agent_here: Option<String>,
+    /// 本机的 AI 助手正在操作这台（Some((名字, 是不是本机)))
+    agent_driving: Option<(String, bool)>,
     /// 当前开着的边框窗口
     labels: Vec<String>,
     text: String,
@@ -38,6 +44,9 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
         Some(Notice::Watched { names }) => st.watched = names,
         Some(Notice::ControlledBy { name, .. }) => st.controlled = name,
         Some(Notice::Focus { dev, name }) => st.away = dev.map(|d| name.unwrap_or(d)),
+        Some(Notice::Keyboard { dev, name }) => st.keyboard = dev.map(|d| name.unwrap_or(d)),
+        Some(Notice::AgentHere { by }) => st.agent_here = by,
+        Some(Notice::AgentDriving { dev, name, local }) => st.agent_driving = dev.map(|d| (name.unwrap_or(d), local)),
         _ => {}
     }
     let lang = app.state::<crate::AppState>().lang.lock().unwrap().clone();
@@ -47,12 +56,22 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
     // 蓝框是可选的（默认关）：关着时被看、被操控都不建窗口；键鼠去了别的电脑的那枚灰色说明始终显示
     let ring = crate::border_on(app);
     let (controlled, watched_any) = if ring { (st.controlled.clone(), !st.watched.is_empty()) } else { (None, false) };
-    let (text, hint, away) = match (&controlled, &st.away, !watched_any) {
+    // AI 在操作：安全提示，不受蓝框开关影响
+    let agent = match (&st.agent_here, &st.agent_driving) {
+        (Some(by), _) => Some((t("borderAgentHere").replace("{name}", by), t("borderAgentStop").replace("{keys}", keys), false)),
+        (None, Some((_, true))) => Some((t("borderAgentLocal"), t("borderAgentStop").replace("{keys}", keys), false)),
+        (None, Some((name, false))) => Some((t("borderAgentDriving").replace("{name}", name), t("borderAgentStop").replace("{keys}", keys), true)),
+        _ => None,
+    };
+    let (text, hint, away) = if let Some(a) = agent { a } else { match (&controlled, &st.away, !watched_any) {
         (Some(c), _, _) => (t("borderControlled").replace("{name}", c), t("borderHint"), false),
         (None, Some(a), _) => (t("borderAway").replace("{name}", a), t("borderAwayHint").replace("{keys}", keys), true),
         (None, None, false) => (t("borderWatched").replace("{names}", &st.watched.join("、")), t("borderHint"), false),
-        (None, None, true) => (String::new(), String::new(), false),
-    };
+        (None, None, true) => match &st.keyboard {
+            Some(k) => (t("borderKeyboard").replace("{name}", k), t("borderKeyboardHint").replace("{keys}", keys), true),
+            None => (String::new(), String::new(), false),
+        },
+    } };
     if text.is_empty() {
         for l in st.labels.drain(..) {
             if let Some(w) = app.get_webview_window(&l) {

@@ -190,6 +190,10 @@ async fn pair_cross_and_return() {
     let p99 = lat[lat.len() * 99 / 100];
     println!("本机回环延迟：p50 {p50:.3} ms，p99 {p99:.3} ms，最大 {:.3} ms", lat.last().unwrap());
     assert!(p99 < 8.0, "p99 {p99} ms 超过 8 ms");
+    // 每次位移 TCP、UDP 各一份，用先到的；另一份丢掉，不会重复移动
+    let ls = b.h.status().loop_stats;
+    println!("位移先到：UDP {} 次，TCP {} 次，等点击 {} 次", ls.udp_first, ls.tcp_first, ls.udp_held);
+    assert!(ls.udp_first + ls.tcp_first >= 1000 && ls.udp_first > 0, "{ls:?}");
 
     // —— 推回左边 → 回到 A ——
     hub.on_motion(0, 0, -3000.0, 0.0);
@@ -258,7 +262,8 @@ async fn three_in_a_row_hands_over() {
     let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
     pair(&a, &b).await;
     pair(&a, &c).await;
-    pair(&b, &c).await;
+    // B 和 C 不用再配对：A 会把它们互相介绍（Peers），之后自己连上
+    introduce(&b, &c);
     for (n, ids) in [(&a, [&bid, &cid]), (&b, [&aid, &cid]), (&c, [&aid, &bid])] {
         until("全部连上", || ids.iter().all(|id| online(n, id))).await;
     }
@@ -776,4 +781,323 @@ async fn emergency_stop_armed_in_operate_mode() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(hub.on_key(keymap::ESC, true), "进了「操作」应该拦下");
     until("界面收到急停", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ViewEnded { reason, .. } if reason == "released"))).await;
+}
+
+/// 局域网里有人一遍遍猜码：错 5 次后暂停弹码，不能无限次地试
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_codes_pause_pairing() {
+    let a = node("A", tmpdir("wa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("wb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let bid = b.h.status().id;
+    introduce(&a, &b);
+    until("A 发现 B", || a.h.found().iter().any(|f| f.id == bid)).await;
+    for _ in 0..5 {
+        a.h.pair(&bid);
+        until("A 等输入", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairWaiting { .. }))).await;
+        let real = b.notes.lock().unwrap().iter().find_map(|n| if let Notice::PairCode { code, .. } = n { Some(code.clone()) } else { None }).unwrap();
+        a.h.pair_code(&format!("{:06}", (real.parse::<u32>().unwrap() + 1) % 1_000_000));
+        for n in [&a, &b] {
+            until("错码失败", || n.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairDone { ok: false, .. }))).await;
+        }
+        n_clear(&a);
+        n_clear(&b);
+    }
+    a.h.pair(&bid);
+    until("A 失败", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairDone { ok: false, .. }))).await;
+    assert!(!b.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PairCode { .. })), "第 6 次不该再弹码");
+}
+
+/// AI 助手经由 A 看、操作 B：授权分级、截屏、点按、按键（⌘/Ctrl 按实际键）、粘贴文字、读剪贴板提示、急停收回授权
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_sees_and_operates_another_computer() {
+    use serde_json::json;
+    use ultralinking_core::agent::Level;
+    use ultralinking_core::engine::{AgentCmd, AgentOp};
+    use ultralinking_core::keymap;
+    let a = node("A", tmpdir("aa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir("ab"), vec![disp("7", 2800, 1750, 0, 0, 1.0)], "macos").await;
+    let bid = b.h.status().id;
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+    let ask = |c: AgentCmd| {
+        let rx = a.h.agent(c);
+        async move { tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap() }
+    };
+
+    // 默认什么都不让
+    let r = ask(AgentCmd::Shot { dev: "B".into(), display: None, zoom: None }).await;
+    assert_eq!(r["error"], "notAllowed", "{r}");
+    // 只看：能截屏（按名字找电脑），不能点
+    let r = ask(AgentCmd::Allow { dev: "all".into(), level: Level::View, hours: None, by: "test".into() }).await;
+    assert_eq!(r["all"], "view");
+    let r = ask(AgentCmd::Shot { dev: "b".into(), display: None, zoom: None }).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(1400), Some(875)));
+    assert!(r["data"].as_str().unwrap().starts_with("/9j/"), "JPEG 的 Base64");
+    let r = ask(AgentCmd::Begin { dev: bid.clone(), display: None, what: "click".into(), detail: json!({}), need: Level::Control, at: Some((10.0, 10.0)) }).await;
+    assert_eq!(r["error"], "notAllowed");
+    // 放大看一块：坐标空间不变
+    let r = ask(AgentCmd::Shot { dev: bid.clone(), display: Some("7".into()), zoom: Some([700.0, 437.5, 350.0, 218.75]) }).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["space"], json!([1400, 875]));
+    assert_eq!(r["width"], 480, "只截那一块，不放大");
+
+    // 逐台给「操作」
+    ask(AgentCmd::Allow { dev: bid.clone(), level: Level::Control, hours: Some(1.0), by: "test".into() }).await;
+    b.v.clear_log();
+    let r = ask(AgentCmd::Begin { dev: bid.clone(), display: None, what: "click".into(), detail: json!({}), need: Level::Control, at: Some((700.0, 437.5)) }).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["os"], "macos");
+    let op = |o: AgentOp| AgentCmd::Op { dev: bid.clone(), op: o };
+    assert_eq!(ask(op(AgentOp::Point { display: "7".into(), x: 700.0, y: 437.5 })).await["ok"], true);
+    ask(op(AgentOp::Button { b: 0, down: true })).await;
+    ask(op(AgentOp::Button { b: 0, down: false })).await;
+    // ⌘ 就是 ⌘：A 是 Windows，B 是 Mac，对方本来会对调，这里要抵消
+    ask(op(AgentOp::Key { hid: keymap::L_GUI, down: true })).await;
+    ask(op(AgentOp::Key { hid: 0x04, down: true })).await;
+    until("B 收到操作", || b.v.log().iter().any(|e| matches!(e, Injected::Key { hid: 0x04, down: true }))).await;
+    let log = b.v.log();
+    assert!(log.contains(&Injected::Move { x: 1400, y: 875 }), "截图 (700,437.5) = B 的 (1400,875)：{log:?}");
+    assert!(log.contains(&Injected::Button { b: 0, down: true }));
+    assert!(log.contains(&Injected::Key { hid: keymap::L_GUI, down: true }), "{log:?}");
+    ask(op(AgentOp::Key { hid: 0x04, down: false })).await;
+    ask(op(AgentOp::Key { hid: keymap::L_GUI, down: false })).await;
+
+    // 打字 = 真按键：输入法先切英文，逐键按下抬起（大写带 Shift），打完切回；键盘上没有的字拒绝
+    assert_eq!(ask(op(AgentOp::Ascii(true))).await["ok"], true);
+    assert_eq!(ask(op(AgentOp::Text("Hi".into()))).await["ok"], true);
+    assert_eq!(ask(op(AgentOp::Ascii(false))).await["ok"], true);
+    until("B 切回输入法", || b.v.log().contains(&Injected::Ascii(false))).await;
+    let log = b.v.log();
+    let from = log.iter().position(|e| *e == Injected::Ascii(true)).expect("先切英文");
+    let typed: Vec<_> = log[from..].iter().filter(|e| matches!(e, Injected::Key { .. } | Injected::Ascii(_))).cloned().collect();
+    assert_eq!(
+        typed,
+        vec![
+            Injected::Ascii(true),
+            Injected::Key { hid: keymap::L_SHIFT, down: true },
+            Injected::Key { hid: 0x0B, down: true },
+            Injected::Key { hid: 0x0B, down: false },
+            Injected::Key { hid: keymap::L_SHIFT, down: false },
+            Injected::Key { hid: 0x0C, down: true },
+            Injected::Key { hid: 0x0C, down: false },
+            Injected::Ascii(false),
+        ]
+    );
+    assert_eq!(ask(op(AgentOp::Text("你好".into()))).await["error"], "notOnKeyboard");
+    // 相对移动和真鼠标一样走 Motion
+    let before = b.v.log().len();
+    assert_eq!(ask(op(AgentOp::Motion { dx: 30.0, dy: 0.0 })).await["ok"], true);
+    until("B 收到相对移动", || b.v.log()[before..].iter().any(|e| matches!(e, Injected::Move { .. }))).await;
+    until("B 知道是 AI 在操作", || b.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::AgentHere { by: Some(by) } if by == "A"))).await;
+    assert!(a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::AgentDriving { name: Some(nm), local: false, .. } if nm == "B")));
+    // 别的电脑不让操作（逐台）
+    let aid = a.h.status().id;
+    let r = ask(AgentCmd::Begin { dev: aid.clone(), display: None, what: "click".into(), detail: json!({}), need: Level::Control, at: None }).await;
+    assert_eq!(r["error"], "notAllowed");
+
+    // B 前的人按急停：B 收回键鼠，A 的「操作」授权降为「只看」
+    let hub = b.v.hub().expect("B 的钩子");
+    hub.on_key(keymap::L_CTRL, true);
+    hub.on_key(keymap::L_ALT, true);
+    assert!(hub.on_key(keymap::ESC, true), "AI 在操作时 B 要认急停");
+    until("A 收回授权", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::AgentStopped))).await;
+    until("B 不再被操控", || b.h.status().controlled_by.is_none()).await;
+    let r = ask(AgentCmd::Access).await;
+    let lb = r["devices"].as_array().unwrap().iter().find(|d| d["id"] == bid.as_str()).unwrap()["level"].clone();
+    assert_eq!(lb, "view", "{r}");
+    let r = ask(op(AgentOp::Button { b: 0, down: true })).await;
+    assert_eq!(r["ok"], false);
+    // 日志里有截屏、点按和急停，不记打的字
+    let r = ask(AgentCmd::Log { n: 50 }).await;
+    let acts: Vec<String> = r["log"].as_array().unwrap().iter().map(|e| e["act"].as_str().unwrap_or("").to_string()).collect();
+    assert!(acts.contains(&"screenshot".into()) && acts.contains(&"click".into()) && acts.contains(&"emergencyStop".into()), "{acts:?}");
+    // 被拒的也记下来，带原因
+    assert!(r["log"].as_array().unwrap().iter().any(|e| e["ok"] == false && e["error"] == "notAllowed"), "{r}");
+    // 助手只能请求授权：面板被叫出来，授权不变
+    let r = ask(AgentCmd::RequestAccess { dev: Some("B".into()), level: Level::Control, why: "test".into() }).await;
+    assert_eq!(r["ok"], true);
+    assert!(a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::AgentAccessRequested { name: Some(nm), .. } if nm == "B")));
+    // 协同关掉：截屏直接说原因
+    a.h.set_collab(false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ask(AgentCmd::Shot { dev: bid.clone(), display: None, zoom: None }).await["error"], "collabOff");
+    // 授权写在本机，重启后还在
+    assert!(a.dir.join("agent-access.json").exists());
+}
+
+/// 总览正开着那块屏的小画面时，助手要一张大图：拿到大图，总览的画面随后回到原来的大小；本机自己的屏也能截
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_screenshot_while_overview_watches() {
+    use ultralinking_core::agent::Level;
+    use ultralinking_core::engine::AgentCmd;
+    use ultralinking_core::screen::Want;
+    let a = node("A", tmpdir("ow"), vec![disp("1", 1920, 1200, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("ob"), vec![disp("7", 1920, 1200, 0, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+    let frames = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let (f2, h2) = (frames.clone(), a.h.clone());
+    a.h.set_frame_sink(Some(Arc::new(move |f: ultralinking_core::engine::FrameOut| {
+        f2.lock().unwrap().push((f.frame.w, f.frame.h));
+        h2.frame_ack(f.dev, f.display);
+    })));
+    a.h.watch(&bid, "7", Want { max_w: 400, max_h: 400, fps: 30, region: None });
+    until("总览小画面", || frames.lock().unwrap().len() >= 3).await;
+    let ask = |c: AgentCmd| {
+        let rx = a.h.agent(c);
+        async move { tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap() }
+    };
+    ask(AgentCmd::Allow { dev: "all".into(), level: Level::View, hours: None, by: "test".into() }).await;
+    for _ in 0..3 {
+        let r = ask(AgentCmd::Shot { dev: bid.clone(), display: None, zoom: None }).await;
+        assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(1400), Some(875)), "{}", r["error"]);
+    }
+    let n = frames.lock().unwrap().len();
+    until("总览回到小画面", || frames.lock().unwrap()[n..].iter().any(|d| *d == (400, 250))).await;
+    let r = ask(AgentCmd::Shot { dev: aid, display: None, zoom: None }).await;
+    assert_eq!(r["width"], 1400, "{r}");
+}
+
+/// `ultralinking probe`：每条路的往返时间、抖动、丢包
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_measures_each_path() {
+    let a = node("A", tmpdir("pa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("pb"), vec![disp("2", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    let bid = b.h.status().id;
+    until("连上", || online(&a, &bid)).await;
+    let v = a.h.probe("B", 1000).await.unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let paths = v["paths"].as_array().unwrap();
+    let p = paths.iter().find(|p| p["via"] == "lan").unwrap();
+    // 局域网上还有一条 UDP 快速通道
+    let u = paths.iter().find(|p| p["via"] == "udp").expect("应该有 UDP 快速通道");
+    assert!(u["received"].as_u64().unwrap() >= 150, "{v}");
+    assert!(p["sent"].as_u64().unwrap() >= 150, "{v}");
+    assert_eq!(p["lossPct"], 0.0, "{v}");
+    assert!(p["p50"].as_f64().unwrap() < 20.0, "{v}");
+    assert_eq!(a.h.probe("nobody", 100).await.unwrap()["error"], "notConnected");
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+/// 鼠标在 A（Windows）上、键盘接在 B（Mac）上：用 A 的鼠标点一下，B 的键盘就打到 A 上；
+/// B 自己的鼠标点一下，键盘回到 B。反过来同理。B 的鼠标全程留在 B
+#[tokio::test(flavor = "multi_thread")]
+async fn keyboard_follows_the_mouse_that_clicked() {
+    use ultralinking_core::keymap;
+    let a = node("A", tmpdir("kfa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir("kfb"), vec![disp("1", 1512, 982, 0, 0, 1.0)], "macos").await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let (ha, hb) = (a.v.hub().expect("A 的钩子"), b.v.hub().expect("B 的钩子"));
+    until("两边的边生效", || !ha.zones().is_empty() && !hb.zones().is_empty()).await;
+
+    // B 上按住 Shift 时 A 被点：Shift 的松开还给 B，不会卡住
+    hb.on_key(0xE1, true);
+    // A 的人用 A 的鼠标点了一下（本机点击照常给本机）
+    assert!(!ha.on_button(0, true), "本机点击不能被吞");
+    ha.on_button(0, false);
+    until("B 的键盘跟到 A", || b.h.status().keyboard.as_deref() == Some(aid.as_str())).await;
+    until("A 知道键盘来自 B", || a.h.status().controlled_by.as_deref() == Some(bid.as_str())).await;
+    assert!(!hb.on_key(0xE1, false), "跟过去之前按着的键，松开还给 B");
+    assert!(b.h.status().focus.is_none(), "B 的鼠标还在 B");
+    a.v.clear_log();
+    // B 的键盘打 Cmd+V：到 Windows 变成 Ctrl+V
+    assert!(hb.on_key(0xE3, true), "跟过去后 B 的键要被吞掉、送到 A");
+    hb.on_key(0x19, true);
+    hb.on_key(0x19, false);
+    hb.on_key(0xE3, false);
+    until("A 收到 Ctrl+V", || {
+        let l = a.v.log();
+        l.contains(&Injected::Key { hid: 0xE0, down: true }) && l.contains(&Injected::Key { hid: 0x19, down: true }) && l.contains(&Injected::Key { hid: 0xE0, down: false })
+    })
+    .await;
+    assert!(!a.v.log().iter().any(|e| matches!(e, Injected::Move { .. })), "只交键盘，A 的光标不能被挪");
+    // B 的鼠标在 B 上能用：不会被吞
+    assert!(!hb.on_motion(100, 100, 3.0, 0.0));
+
+    // B 的人用 B 的鼠标点一下：键盘回 B，A 也不再被 B 控制
+    assert!(!hb.on_button(0, true));
+    hb.on_button(0, false);
+    until("键盘回到 B", || b.h.status().keyboard.is_none()).await;
+    until("A 不再被控制", || a.h.status().controlled_by.is_none()).await;
+    assert!(!hb.on_key(0x04, true), "回来后 B 的键给 B 自己");
+    hb.on_key(0x04, false);
+
+    // 反过来：键盘在 A、鼠标在 B
+    until("A 的键盘跟到 B", || a.h.status().keyboard.as_deref() == Some(bid.as_str())).await;
+    b.v.clear_log();
+    assert!(ha.on_key(0x05, true));
+    ha.on_key(0x05, false);
+    until("B 收到 A 的键", || b.v.log().contains(&Injected::Key { hid: 0x05, down: true })).await;
+
+    // 急停：A 上 Ctrl+Alt+Esc，键盘回 A
+    ha.on_key(keymap::L_CTRL, true);
+    ha.on_key(keymap::L_ALT, true);
+    assert!(ha.on_key(keymap::ESC, true));
+    until("急停后键盘回 A", || a.h.status().keyboard.is_none()).await;
+    ha.on_key(keymap::ESC, false);
+    ha.on_key(keymap::L_ALT, false);
+    ha.on_key(keymap::L_CTRL, false);
+    assert!(!ha.on_key(0x04, true));
+}
+
+/// 键鼠交给了 B，但 A 的光标在 A 上被别的鼠标（或别的程序）挪动了：冻结已经失效，
+/// A 要自己收回来，A 的状态、B 的「被控制」一起回到正确的样子，键盘也回 A
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_heals_when_the_local_cursor_moves() {
+    let a = node("A", tmpdir("hla"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("hlb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 被 A 控制", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    // 交出后停一会儿，光标不动：不能误收回
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(a.h.status().focus.as_deref(), Some(bid.as_str()), "光标没动就不该收回");
+    // A 的光标在 A 上动了 300 像素
+    a.v.set_cursor(1600, 300);
+    until("A 收回键鼠", || a.h.status().focus.is_none() && !ha.grabbed()).await;
+    until("B 不再被控制", || b.h.status().controlled_by.is_none()).await;
+    assert!(!ha.on_key(0x04, true), "A 的键盘回到 A");
+    ha.on_key(0x04, false);
+    assert_eq!(a.h.status().edge.unwrap()["last"], "localMouseTookBack");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_monitor_showing_is_detected() {
+    // 同一块 ASUS 接在 A（DP）和 B 上。A 读显示器输入源：HDMI1 = 在显示别人，DP1 = 在显示 A
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let a = node("A", tmpdir("show-a"), vec![named("1", "Display 1", 0), named("2", "ASUS PA279", 2560)]).await;
+    let b = node("B", tmpdir("show-b"), vec![named("5", "ASUS PA279", 0)]).await;
+    a.v.links.lock().unwrap().insert("2".into(), ultralinking_core::monitor::Link::Dp);
+    a.v.inputs.lock().unwrap().insert("2".into(), 0x11);
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    let elsewhere = |n: &Node, dev: &str| n.h.devices().into_iter().find(|d| d.id == dev).map(|d| d.elsewhere).unwrap_or_default();
+    until("A 知道自己的 ASUS 在显示别人", || elsewhere(&a, &aid) == vec!["2".to_string()]).await;
+    until("B 也知道", || elsewhere(&b, &aid) == vec!["2".to_string()]).await;
+    assert!(elsewhere(&b, &bid).is_empty());
+    // 用户把 ASUS 切回 A：B 那边的同一块显示器就是在显示别人
+    a.v.inputs.lock().unwrap().insert("2".into(), 0x0F);
+    until("B 的 ASUS 在显示别人", || elsewhere(&b, &bid) == vec!["5".to_string()] && elsewhere(&b, &aid).is_empty()).await;
+    until("A 也知道", || elsewhere(&a, &bid) == vec!["5".to_string()]).await;
+    // 用户在面板里设成「仅 B」：听用户的，不再按读到的输入源算
+    a.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":5120,"y":0}],"away":[format!("{aid}/2")],"pinned":{"asuspa279":bid}}));
+    until("B 不再被当成显示别人", || elsewhere(&b, &bid).is_empty() && elsewhere(&a, &bid).is_empty()).await;
+    a.h.shutdown();
+    b.h.shutdown();
 }
