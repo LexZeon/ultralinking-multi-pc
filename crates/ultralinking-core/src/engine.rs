@@ -791,6 +791,12 @@ struct Engine {
     display_events: bool,
     /// 收到系统通知后还要再看几次的时刻（系统往往分几步改完：先出现、再定分辨率、再挪位置）
     display_recheck: Vec<Instant>,
+    /// 摘屏失败后过一会儿再试（Windows 正在自己改显示设置时常会失败），连续失败的次数
+    park_retry: Option<(Instant, u32)>,
+    /// 自动摘掉的屏 → 读出「在显示我」的那台电脑（那台掉线时照样摘着）
+    auto_hold: Mutex<HashMap<String, String>>,
+    /// 指定给别的电脑、却被用户亲手切回本机的屏（照用，不摘）
+    pin_override: Mutex<HashSet<String>>,
     display_event_count: u64,
     display_event_at: Option<Instant>,
     /// 最近一次发现屏幕列表真的变了，是谁发现的（event / poll）和时间
@@ -1119,6 +1125,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         mon: Arc::default(),
         display_events: false,
         display_recheck: Vec::new(),
+        park_retry: None,
+        auto_hold: Mutex::default(),
+        pin_override: Mutex::default(),
         display_event_count: 0,
         display_event_at: None,
         display_change: None,
@@ -2027,6 +2036,18 @@ impl Engine {
         // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号也算「给别的电脑用」
         let mut away_now = away.clone();
         away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| away.contains(old)).map(|(new, _)| new));
+        // 指定了「仅别的电脑」、本机摘掉过的屏，用户又按显示器按钮切回本机（Windows 收到信号自己启用了它、
+        // 本机读出在显示本机）：听显示器的，先给本机用；读出又切走了，或者用户改了指定，再照指定摘
+        {
+            let mine = self.showing.get(&self.me.id).cloned().unwrap_or_default();
+            let parked: Vec<String> = self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
+            let mut keep = self.pin_override.lock().unwrap();
+            keep.retain(|id| away_now.contains(id) && !mine.away.contains(id));
+            for id in away_now.iter().filter(|id| mine.here.contains(*id) && parked.contains(*id) && self.real.iter().any(|d| &d.id == *id)) {
+                keep.insert(id.clone());
+            }
+            away_now.retain(|id| !keep.contains(id));
+        }
         // 别的电脑亲自读出这块显示器正在显示它：本机这一份自动从桌面上摘掉（Windows），切回来时自动恢复
         let auto = self.auto_away(&away_now);
         away_now.extend(auto.iter().cloned());
@@ -2088,30 +2109,45 @@ impl Engine {
     /// 只信别的电脑亲自读到的（本机自己读到的只挡光标：摘掉以后本机就读不到了，会摘了又放）。
     /// 协同开着才做；用户在面板里指定过「给谁用」的显示器听用户的
     fn auto_away(&self, already: &HashSet<String>) -> HashSet<String> {
+        let mut hold = self.auto_hold.lock().unwrap();
         if !self.collab || !self.cfg.platform.can_detach() {
+            hold.clear();
             return HashSet::new();
         }
+        // 本机自己读出在显示本机的：两边说法矛盾，不摘
+        let mine_here = self.showing.get(&self.me.id).map(|r| r.here.clone()).unwrap_or_default();
+        // 让本机摘掉它的那台电脑掉线了（退出软件、睡眠、断网、关机）：显示器多半还在显示它，先不接回来，
+        // 免得光标和窗口跑进看不见的屏。显示器真的切过来时 Windows 会自己启用它，本机读到「在显示本机」就放开
+        hold.retain(|id, peer| !self.sessions.contains_key(peer) && !mine_here.contains(id));
+        let mut out: HashSet<String> = hold.keys().filter(|id| !already.contains(*id)).cloned().collect();
         let mut others = self.showing.clone();
         others.remove(&self.me.id);
         if others.values().all(|r| r.here.is_empty()) {
-            return HashSet::new();
+            return out;
         }
         let infos = self.device_infos();
         let online: Vec<(&str, &[Display])> =
             infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
         let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         let prefix = format!("{}/", self.me.id);
-        // 本机自己读出在显示本机的：两边说法矛盾，不摘
-        let mine_here = self.showing.get(&self.me.id).map(|r| r.here.clone()).unwrap_or_default();
-        crate::monitor::elsewhere(&online, &others)
+        let name_of = |id: &str| self.me.displays.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+        let fresh: Vec<String> = crate::monitor::elsewhere(&online, &others)
             .into_iter()
             .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
             .filter(|id| !already.contains(id) && !mine_here.contains(id))
-            .filter(|id| {
-                let name = self.me.displays.iter().find(|d| &d.id == id).map(|d| d.name.as_str()).unwrap_or("");
-                !pins.iter().any(|p| crate::geometry::same_monitor(p, name))
-            })
-            .collect()
+            .filter(|id| !pins.iter().any(|p| crate::geometry::same_monitor(p, &name_of(id))))
+            .collect();
+        for id in fresh {
+            let name = name_of(&id);
+            let cause = online.iter().find(|(dev, ds)| {
+                *dev != self.me.id && others.get(*dev).is_some_and(|r| ds.iter().any(|d| r.here.contains(&d.id) && crate::geometry::same_monitor(&d.name, &name)))
+            });
+            if let Some((dev, _)) = cause {
+                hold.insert(id.clone(), dev.to_string());
+            }
+            out.insert(id);
+        }
+        out
     }
 
     /// 本机没标、但别的电脑上同一块显示器（型号名一样）被标成「给别的电脑用」的屏：它该给本机用了
@@ -2865,6 +2901,13 @@ impl Engine {
             self.refresh_perms();
             self.loop_stats.record("tick.perms", t);
         }
+        if self.park_retry.is_some_and(|(t, _)| now >= t) {
+            if let Some((_, n)) = self.park_retry {
+                self.park_retry = Some((now + Duration::from_secs(3600 * 24 * 365), n));
+            }
+            *self.parked.failed.lock().unwrap() = None;
+            self.refresh_zones();
+        }
         // 收到系统通知后的几次复查
         if self.display_recheck.first().is_some_and(|t| now >= *t) {
             self.display_recheck.remove(0);
@@ -3086,6 +3129,13 @@ impl Engine {
             }
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
+                // 失败了 5 秒、20 秒、60 秒后各再试一次；成功了就清零
+                let tries = self.park_retry.map_or(0, |(_, n)| n);
+                self.park_retry = match (bad, tries) {
+                    (true, n) if n < 3 => Some((Instant::now() + Duration::from_secs([5, 20, 60][n as usize]), n + 1)),
+                    (true, n) => Some((Instant::now() + Duration::from_secs(3600 * 24 * 365), n)),
+                    (false, _) => None,
+                };
                 *self.parked.failed.lock().unwrap() = failed;
                 self.refresh_displays();
                 if bad {
@@ -4653,6 +4703,16 @@ impl Parked {
                 let e = inp.entry(key).or_default();
                 match p.ddc_input(&d.id) {
                     Some(c) if Some(c) == e.here => {
+                        if let Some(a) = e.away {
+                            p.ddc_set_input(&d.id, a);
+                        }
+                    }
+                    // 读出来明明在显示本机（按接口能判断）：这是本机这一路，不能当成别的电脑那一路记下
+                    Some(c) if crate::monitor::verdict(p.monitor_link(&d.id), Some(c), None, None) == Some(true) => {
+                        e.here = Some(c);
+                        if e.away == Some(c) {
+                            e.away = None;
+                        }
                         if let Some(a) = e.away {
                             p.ddc_set_input(&d.id, a);
                         }

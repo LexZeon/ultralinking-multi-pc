@@ -1535,3 +1535,85 @@ async fn idle_monitor_wakes_when_switched_here() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// 摘屏失败（Windows 正忙着改显示设置、或摘的是主屏）不能就此放弃：过几秒自己再试
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_park_retries_after_failure() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("pr-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("pr-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    w.v.detach_fail.store(1, std::sync::atomic::Ordering::Relaxed);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    until("第一次失败了", || w.v.detach_fail.load(std::sync::atomic::Ordering::Relaxed) == 0).await;
+    assert_eq!(w.v.displays().len(), 2);
+    let t = Instant::now();
+    until("几秒后再试成功", || w.v.displays().len() == 1).await;
+    assert!(t.elapsed() < Duration::from_secs(8), "重试太慢：{:?}", t.elapsed());
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// 让 Windows 摘掉外星人的 Mac 掉线了（退出软件、睡眠）：显示器还在显示 Mac，Windows 不能把它接回来（光标会跑丢）。
+/// 显示器真的切到 Windows 时（Windows 收到信号自己启用、读出在显示本机）就照用，不再摘
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_parked_stays_parked_when_peer_goes_away() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("hold-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("hold-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    until("Windows 自动摘掉外星人", || w.v.displays().len() == 1).await;
+    m.h.shutdown();
+    let mid = m.h.status().id;
+    until("Mac 掉线", || w.h.devices().into_iter().find(|d| d.id == mid).is_some_and(|d| !d.online)).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(w.v.displays().len(), 1, "Mac 掉线后外星人不能自己接回来");
+    // 显示器切到 Windows：Windows 收到信号自己启用了它，读出在显示本机
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x1111);
+    w.v.set_displays(vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(w.v.displays().len(), 2, "显示器在显示本机时不能再摘");
+    w.h.shutdown();
+}
+
+/// 外星人指定「仅 Mac」：Windows 摘掉它。用户亲手按显示器按钮切回 Windows（Windows 自己启用、读出在显示本机）：
+/// 听显示器的，不再摘；用户又切回 Mac（读出切走了）：照指定再摘
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_monitor_follows_hand_switch() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("pin-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("pin-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
+        "away":[format!("{wid}/DISPLAY6")], "pinned":{"aw2726dl": mid}}));
+    until("照指定摘掉", || w.v.displays().len() == 1).await;
+    // 用户亲手切回 Windows
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x1111);
+    w.v.set_displays(vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(w.v.displays().len(), 2, "用户切回本机的屏不能再摘");
+    assert_eq!(w.v.inputs.lock().unwrap().get("DISPLAY6").copied(), Some(0x1111), "不能把输入切走");
+    // 用户又切回 Mac
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    until("又照指定摘掉", || w.v.displays().len() == 1).await;
+    w.h.shutdown();
+    m.h.shutdown();
+}

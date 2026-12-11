@@ -6,7 +6,7 @@
 
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
     SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 
@@ -132,11 +132,37 @@ pub fn detach(ids: &[String]) -> Result<(), String> {
     if keep.is_empty() {
         return Err("lastDisplay".into());
     }
+    let mut modes = modes;
+    keep_origin(&keep, &mut modes);
     let r = unsafe { SetDisplayConfig(keep.len() as u32, keep.as_ptr(), modes.len() as u32, modes.as_ptr(), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) };
     if r == 0 {
         Ok(())
     } else {
         Err(format!("SetDisplayConfig {r}"))
+    }
+}
+
+/// 摘掉的是主屏（桌面原点 0,0 那块）时，剩下的屏里得有一块在原点，否则 SetDisplayConfig 不接受：
+/// 把离原点最近的那块挪到原点，其余跟着平移（相对位置不变）
+fn keep_origin(keep: &[DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO]) {
+    let mut idx: Vec<usize> = keep
+        .iter()
+        .map(|p| unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize)
+        .filter(|&i| i < modes.len() && modes[i].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        .collect();
+    idx.sort_unstable();
+    idx.dedup();
+    let pos = |m: &DISPLAYCONFIG_MODE_INFO| unsafe { m.Anonymous.sourceMode.position };
+    if idx.is_empty() || idx.iter().any(|&i| pos(&modes[i]).x == 0 && pos(&modes[i]).y == 0) {
+        return;
+    }
+    let Some(&o) = idx.iter().min_by_key(|&&i| pos(&modes[i]).x.unsigned_abs() as u64 + pos(&modes[i]).y.unsigned_abs() as u64) else { return };
+    let (dx, dy) = (pos(&modes[o]).x, pos(&modes[o]).y);
+    for &i in &idx {
+        unsafe {
+            modes[i].Anonymous.sourceMode.position.x -= dx;
+            modes[i].Anonymous.sourceMode.position.y -= dy;
+        }
     }
 }
 

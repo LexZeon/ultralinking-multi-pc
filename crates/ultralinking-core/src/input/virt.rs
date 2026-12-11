@@ -52,6 +52,8 @@ pub struct Virtual {
     changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// 模拟接着但没启用的显示器；启用后挪进 displays
     pub idle: Mutex<Vec<Display>>,
+    /// 测试用：接下来这么多次摘屏失败（像 Windows 正忙着改显示设置时那样）
+    pub detach_fail: std::sync::atomic::AtomicU32,
     pub display_events: std::sync::atomic::AtomicBool,
     /// 模拟本机多久没碰键鼠（毫秒）
     pub idle_time: std::sync::atomic::AtomicU64,
@@ -94,6 +96,7 @@ impl Virtual {
             links: Mutex::default(),
             changed: Mutex::default(),
             idle: Mutex::default(),
+            detach_fail: Default::default(),
             display_events: std::sync::atomic::AtomicBool::new(true),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
             idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
@@ -206,6 +209,10 @@ impl Platform for Virtual {
         true
     }
     fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
+        if self.detach_fail.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.detach_fail.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return Err("SetDisplayConfig 87".into());
+        }
         let mut ds = self.displays.lock().unwrap();
         if ds.iter().all(|d| ids.contains(&d.id)) {
             return Err("lastDisplay".into());
@@ -271,7 +278,14 @@ impl Platform for Virtual {
     }
     fn restore_displays(&self) -> Result<(), String> {
         let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
-        self.displays.lock().unwrap().extend(back);
+        // 和真的一样：已经启用着的屏（系统自己又启用了的）不会多出一份
+        let mut ds = self.displays.lock().unwrap();
+        for d in back {
+            if !ds.iter().any(|x| x.id == d.id) {
+                ds.push(d);
+            }
+        }
+        drop(ds);
         self.notify_displays();
         Ok(())
     }
