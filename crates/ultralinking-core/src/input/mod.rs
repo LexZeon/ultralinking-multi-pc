@@ -199,6 +199,8 @@ fn local_moved_within(at: &std::sync::atomic::AtomicU64, ms: u64) -> bool {
     t != 0 && mono_ms().saturating_sub(t) <= ms
 }
 
+/// Windows 系统悄悄摘掉了钩子、看门狗重新装上的次数（status.hook.revives）
+pub static HOOK_REVIVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static KEYS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ESC_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 最近一次按下 Esc 时按着的修饰键：bit0 Ctrl、bit1 Alt、bit2 Shift、bit3 Win

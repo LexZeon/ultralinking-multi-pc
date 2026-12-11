@@ -323,6 +323,7 @@ impl Handle {
         use std::sync::atomic::Ordering::Relaxed;
         s.hook = Some(serde_json::json!({
             "keys": crate::input::KEYS_SEEN.load(Relaxed),
+            "revives": crate::input::HOOK_REVIVES.load(Relaxed),
             "esc": crate::input::ESC_SEEN.load(Relaxed),
             "escMods": crate::input::ESC_MODS.load(Relaxed),
             "escWatch": crate::input::ESC_WATCH.load(Relaxed),
@@ -2726,6 +2727,10 @@ impl Engine {
             Cmd::Release => {
                 self.release_local(None);
                 self.end_view("released");
+                // 急停=全部还原：锁着也一起解开（钩子坏了时的兜底）
+                if self.locked {
+                    self.set_lock(false);
+                }
             }
             Cmd::Watch(dev, display, want) => self.watch(dev, display, want),
             Cmd::Unwatch(dev, display) => {
@@ -3615,6 +3620,9 @@ impl Engine {
             Captured::Escape => {
                 self.release_local(None);
                 self.end_view("released");
+                if self.locked {
+                    self.set_lock(false);
+                }
                 self.agent_escape();
             }
             other => {

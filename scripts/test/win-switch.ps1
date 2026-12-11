@@ -1,4 +1,4 @@
-# 真机测试：热键直达、锁住光标、找光标、过屏边的「停一下 / 连推两下 / 四角」（Windows 一侧）。
+﻿# 真机测试：热键直达、锁住光标、找光标、过屏边的「停一下 / 连推两下 / 四角」（Windows 一侧）。
 # 用 SendInput 发普通（不带 UltraLinking 标记的）事件，钩子会把它当成真人按键和移动。
 # 每一步打印本机 status；别的电脑上亮没亮圈，在那台跑 `ultralinking status` 看 rings / lastRing。
 # 用法：powershell -ExecutionPolicy Bypass -File scripts\test\win-switch.ps1 [-MinIdle 60000] [-Only hotkeys,lock,find,dwell,double,corner]
