@@ -247,7 +247,7 @@ impl Engine {
     }
 
     /// 一次动作开始；没成的也记日志（带原因）
-    fn agent_begin(&mut self, dev: &str, display: Option<&str>, what: &str, detail: Value, need: Level, at: Option<(f64, f64)>) -> Value {
+    pub(super) fn agent_begin(&mut self, dev: &str, display: Option<&str>, what: &str, detail: Value, need: Level, at: Option<(f64, f64)>) -> Value {
         let v = self.agent_begin_inner(dev, display, what, detail, need, at);
         if v["ok"] != true {
             let id = self.agent_resolve(dev).unwrap_or_else(|| dev.to_string());

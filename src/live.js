@@ -264,6 +264,7 @@ function buildViewer() {
       <button class="icon-btn" id="v-in"><svg viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></svg></button>
       <button class="icon-btn" id="v-fit"><svg viewBox="0 0 20 20"><path d="M4 8V4h4M12 4h4v4M16 12v4h-4M8 16H4v-4"/></svg></button>
       <span class="tool-sep"></span>
+      <button class="icon-btn" id="v-shot"><svg viewBox="0 0 20 20"><path d="M3.5 7.2c0-.9.7-1.6 1.6-1.6h1.6l1.1-1.6h4.4l1.1 1.6h1.6c.9 0 1.6.7 1.6 1.6v6.6c0 .9-.7 1.6-1.6 1.6H5.1c-.9 0-1.6-.7-1.6-1.6z"/><circle cx="10" cy="10.4" r="2.6"/></svg></button>
       <button class="btn small" id="v-take"></button>
     </div>
     <p class="vhint" id="v-hint"></p>
@@ -276,6 +277,7 @@ function buildViewer() {
   $("v-out").addEventListener("click", () => zoomAt(1 / 1.25));
   $("v-fit").addEventListener("click", fit);
   $("v-take").addEventListener("click", () => ctx.control(viewer.dev));
+  $("v-shot").addEventListener("click", () => ctx.shot(viewer.dev, viewer.display, $("v-shot")));
   // 看屏里的鼠标、滚轮、按键都不能漏到下面的地图上（否则地图跟着平移、缩放）
   for (const t of ["pointerdown", "wheel", "keydown", "keyup"]) v.addEventListener(t, (e) => e.stopPropagation());
   const c = $("vcanvas");
@@ -336,6 +338,8 @@ export async function open(r) {
   $("v-op").disabled = d.local; // 在画面上操作自己会无限套娃
   $("v-op").title = d.local ? t("liveOperateLocal") : t("liveOperateTip");
   $("v-look").title = t("liveLookTip");
+  $("v-shot").title = t("shotScreenTip", { name: d.name });
+  $("v-shot").setAttribute("aria-label", $("v-shot").title);
   for (const [id, k] of [["v-close", "liveClose"], ["v-in", "zoomIn"], ["v-out", "zoomOut"], ["v-fit", "fit"]]) {
     $(id).title = t(k);
     $(id).setAttribute("aria-label", t(k));

@@ -53,6 +53,7 @@ fn tools() -> Value {
         tool("move_mouse_by", "Move the mouse on that computer by (dx, dy) points, like pushing a real mouse: relative movement, so games turn the camera. Positive dx = right, positive dy = down.", json!({ "computer": computer.clone(), "dx": num.clone(), "dy": num.clone() }), &["computer", "dx", "dy"]),
         tool("read_clipboard", "Read the text on that computer's clipboard. Needs 'control' access.", json!({ "computer": computer.clone() }), &["computer"]),
         tool("write_clipboard", "Put text on that computer's clipboard. Needs 'control' access.", json!({ "computer": computer.clone(), "text": { "type": "string" } }), &["computer", "text"]),
+        tool("copy_screenshot", "Take a full-resolution screenshot of any connected computer (or this one) and put it on THIS computer's clipboard as an image, ready for the person to paste. Also saved as a PNG file (the result gives its path). Needs 'view' access; shared control must be on.", json!({ "computer": computer.clone(), "screen": screen.clone() }), &["computer"]),
         tool("done_operating", "Hand the keyboard and mouse back to the person right away (otherwise this happens after 10 seconds without actions).", json!({}), &[]),
     ])
 }
@@ -140,6 +141,11 @@ fn route(name: &str, a: &Value) -> Result<(&'static str, Value), String> {
             let mut v = json!({ "id": computer(a)? });
             copy(a, &mut v, &["screen:display", "zoom"]);
             ("agentShot", v)
+        }
+        "copy_screenshot" => {
+            let mut v = json!({ "id": computer(a)? });
+            copy(a, &mut v, &["screen"]);
+            ("shot", v)
         }
         "read_clipboard" => ("agentClipboard", json!({ "id": computer(a)? })),
         "write_clipboard" => ("agentClipboard", json!({ "id": computer(a)?, "text": s("text")? })),

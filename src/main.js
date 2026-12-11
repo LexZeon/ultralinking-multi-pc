@@ -18,8 +18,6 @@ const $ = (id) => document.getElementById(id);
 const stage = $("stage");
 
 const OS_LABEL = { windows: "Windows", macos: "macOS" };
-const SIDE_KEY = { right: "sideRight", left: "sideLeft", bottom: "sideBottom", top: "sideTop" };
-const OPPOSITE = { right: "left", left: "right", bottom: "top", top: "bottom" };
 const MIN_SCALE = 0.01;
 const MAX_SCALE = 0.6;
 
@@ -75,6 +73,15 @@ async function init() {
   const pg = $("pref-game-edge");
   pg.checked = await api.getGameEdge();
   pg.addEventListener("change", () => api.setGameEdge(pg.checked));
+  setupSwitchPrefs();
+  // 保持唤醒（默认开）、一起锁屏（默认关）：所有电脑共用
+  const shared = await api.sharedPrefs();
+  const pk = $("pref-keep-awake");
+  pk.checked = shared.keepAwake !== false;
+  pk.addEventListener("change", () => api.setSharedPref("keepAwake", pk.checked));
+  const pl = $("pref-lock-together");
+  pl.checked = shared.lockTogether === true;
+  pl.addEventListener("change", () => api.setSharedPref("lockTogether", pl.checked));
   live.init({
     stage,
     mode: () => mode,
@@ -84,6 +91,7 @@ async function init() {
     toast: showToast,
     escKey,
     control: controlFromMap,
+    shot: shotToClipboard,
   });
   drop.init({ stage, mode: () => mode, devices: () => devices, rects: () => rects, viewerTarget: live.dropTarget, toast: showToast });
   setupViews();
@@ -825,6 +833,30 @@ function btGlyph(tipKey) {
   return s;
 }
 
+// 相机：截屏放进剪贴板
+const SHOT_ICON = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 7.2c0-.9.7-1.6 1.6-1.6h1.6l1.1-1.6h4.4l1.1 1.6h1.6c.9 0 1.6.7 1.6 1.6v6.6c0 .9-.7 1.6-1.6 1.6H5.1c-.9 0-1.6-.7-1.6-1.6z"/><circle cx="10" cy="10.4" r="2.6"/></svg>`;
+
+const SHOT_ERR = { offline: "shotOffline", oldVersion: "shotOld", collabOff: "shotCollabOff", permission: "shotPermission", bluetooth: "shotBluetooth", timeout: "shotTimeout" };
+let shotBusy = false;
+// 截 dev 的屏（display 为空 = 它光标所在的那块）放进本机剪贴板，结果用一句提示说
+async function shotToClipboard(dev, display, btn) {
+  if (shotBusy) return;
+  shotBusy = true;
+  btn?.classList.add("busy");
+  const name = devices.find((x) => x.id === dev)?.name ?? "";
+  const slow = setTimeout(() => showToast(t("shotTaking", { name }), 20000), 700);
+  try {
+    const r = await api.shotToClipboard(dev, display ?? null);
+    clearTimeout(slow);
+    if (r?.ok) showToast(t("shotDone", { name, w: r.width, h: r.height, mod: isMac() ? "⌘V" : "Ctrl+V" }), 3500);
+    else showToast(t(SHOT_ERR[r?.error] ?? "shotFailed", { name }), 6000);
+  } finally {
+    clearTimeout(slow);
+    shotBusy = false;
+    btn?.classList.remove("busy");
+  }
+}
+
 function deviceRow(d) {
   const i = devIndex(d.id);
   const li = document.createElement("li");
@@ -846,9 +878,7 @@ function deviceRow(d) {
     li.querySelector(".dot").title += ` · ${t("bluetoothBackup")}`;
   }
   // 名字后面的小字：本机 / 几块屏 / 离线多久。空间不够时先缩这段，名字尽量完整
-  const extra = [d.local ? t("localTag") : null, d.displays.length > 1 && mode === "arrange" ? t("displays", { n: d.displays.length }) : null]
-    .filter(Boolean)
-    .join(" · ");
+  const extra = d.local ? t("localTag") : "";
   const c = document.createElement("span");
   c.className = "count";
   c.textContent = extra;
@@ -881,6 +911,20 @@ function deviceRow(d) {
     controlFromMap(d.id);
   });
   ctl.addEventListener("keydown", (e) => e.stopPropagation());
+  if (d.online) {
+    // 总览：一键截这台电脑的屏（它光标所在的那块），全分辨率放进本机剪贴板
+    const sh = document.createElement("button");
+    sh.className = "shot icon-btn";
+    sh.innerHTML = SHOT_ICON;
+    sh.title = t("shotTip", { name: d.name });
+    sh.setAttribute("aria-label", sh.title);
+    sh.addEventListener("click", (e) => {
+      e.stopPropagation();
+      shotToClipboard(d.id, null, sh);
+    });
+    sh.addEventListener("keydown", (e) => e.stopPropagation());
+    li.append(sh);
+  }
   li.append(ctl);
   if (!d.local) {
     // 忘记这台电脑：点两下才生效，下次要重新配对
@@ -1008,62 +1052,15 @@ function renderSide() {
   const gb = $("group-btn");
   const canGroup = selected.size > 1 && !groups.some((g) => [...selected].every((s) => g.members.includes(s)) && g.members.length === selected.size);
   gb.hidden = !canGroup;
-  $("group-hint").hidden = canGroup || groups.length > 0;
-
-  const edges = $("edges");
-  edges.replaceChildren();
-  const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
-  // 只列跨电脑的路线；同一台电脑内部的屏之间由系统处理
-  const adj = adjacency(inUse()).filter((e) => devOf[e.from] !== devOf[e.to] && (devOf[e.from] === focus || devOf[e.to] === focus));
-  const selMulti = devices[devIndex(focus)]?.displays.length > 1;
-  if (adj.length === 0) {
-    const li = document.createElement("li");
-    li.className = "muted";
-    li.textContent = t("noNeighbor", { name: nameOf(focus) });
-    edges.appendChild(li);
-  }
-  for (const e of adj) {
-    const fromSel = devOf[e.from] === focus;
-    const mine = fromSel ? e.from : e.to;
-    const side = fromSel ? e.side : OPPOSITE[e.side];
-    const other = fromSel ? e.to : e.from;
-    const off = blocked(e.from, e.to);
-    const li = document.createElement("li");
-    li.className = off ? "off" : "";
-    const btn = document.createElement("button");
-    btn.className = "route";
-    btn.setAttribute("aria-pressed", String(!off));
-    btn.title = t(off ? "linkOff" : "linkOn", { a: screenName(mine), b: screenName(other) });
-    const here = selMulti ? rects.find((x) => x.id === mine) : null;
-    btn.textContent = (here ? devices[devIndex(focus)].displays[here.di].name + " · " : "") + t("exit", { side: t(SIDE_KEY[side]) });
-    const b = document.createElement("b");
-    b.textContent = screenName(other);
-    btn.append(b);
-    if (off) {
-      const tag = document.createElement("span");
-      tag.className = "tag";
-      tag.textContent = t("routeOff");
-      btn.append(tag);
-    }
-    btn.addEventListener("click", () => toggleLink(e.from, e.to));
-    li.append(btn);
-    edges.appendChild(li);
-  }
 
   autosave();
   const lonely = isolated(inUse(), localDev(), blocked);
-  const status = $("status");
-  status.textContent = t("autoSaved");
-  status.classList.add("ok");
   $("undo").hidden = !undoStack.length;
   $("undo").title = t("undoTip", { key: isMac() ? "⌘Z" : "Ctrl+Z" });
-  $("summary").textContent = t("summary", { n: devices.length, on: devices.filter((d) => d.online).length });
   // 没和本机连上的电脑：只是说明，不算错误
   const note = $("lonely-note");
   note.hidden = !lonely.length;
-  // 选中的那台已经在「鼠标走向」里说过没挨着，这里不再重复它的名字
-  const others = adj.length ? lonely : lonely.filter((id) => id !== focus);
-  note.textContent = others.length ? t("isolatedNote", { name: others.map(nameOf).join(t("listSep")) }) : "";
+  note.textContent = lonely.length ? t("isolatedNote", { name: lonely.map(nameOf).join(t("listSep")) }) : "";
   // 隔开放是允许的（不互联、只在总览里操控），所以不自动吸过去；给一个一键「靠过去」
   if (isolated(inUse(), localDev(), () => false).length) {
     const b = document.createElement("button");
@@ -1276,7 +1273,9 @@ function attachLonely() {
 async function setCollab(on, push = true) {
   collab = on;
   $("collab").checked = on;
-  $("mode-note").textContent = t(on ? "noteOn" : "noteOff", { esc: escKey() });
+  // 开着时一句话说清怎么回来；关着时不用解释
+  $("mode-note").textContent = on ? t("noteOn", { esc: escKey() }) : "";
+  $("mode-note").hidden = !on;
   document.body.classList.toggle("collab-on", on);
   updateFakeTray();
   if (push) await api.setCollabMode(on);
@@ -1370,16 +1369,118 @@ document.addEventListener("keydown", (e) => {
 });
 
 $("reset").addEventListener("click", () => {
+  closeSettings();
+  setView("arrange");
   rects = defaultRects(devices, unit);
   autoFit = true;
   fitView();
   render();
+  showToast(t("resetDone", { key: isMac() ? "⌘Z" : "Ctrl+Z" }), 3500, { label: t("undo"), run: undo });
 });
 
 $("identify").addEventListener("click", () => {
   stage.classList.add("identify");
   setTimeout(() => stage.classList.remove("identify"), 1800);
 });
+
+// —— 设置：不常改的开关收在这里，侧栏只留电脑 ——
+function openSettings() {
+  $("settings-sheet").hidden = false;
+  refreshAutostart();
+  renderSwitchPrefs();
+  $("settings-close").focus();
+}
+function closeSettings() {
+  $("settings-sheet").hidden = true;
+}
+$("settings-btn").addEventListener("click", openSettings);
+$("settings-close").addEventListener("click", closeSettings);
+$("settings-sheet").addEventListener("click", (e) => e.target === e.currentTarget && closeSettings());
+document.addEventListener("keydown", (e) => e.key === "Escape" && !$("settings-sheet").hidden && closeSettings());
+$("pref-auto-on").addEventListener("change", async (e) => {
+  const now = await api.setAutostart(e.target.checked);
+  if (now != null) e.target.checked = now;
+});
+
+// —— 切换电脑：热键直达、过屏边、四角、锁住光标、找光标（共用偏好，所有电脑一样）——
+const SWITCH_KEYS = ["ctrlAlt", "ctrlShift", "altShift", "off"];
+let switchPrefs = {};
+
+function modsLabel(k) {
+  const mac = isMac();
+  return { ctrlAlt: mac ? "Ctrl+Option" : "Ctrl+Alt", ctrlShift: "Ctrl+Shift", altShift: mac ? "Option+Shift" : "Alt+Shift" }[k] ?? "";
+}
+
+async function setupSwitchPrefs() {
+  switchPrefs = await api.sharedPrefs();
+  const keys = $("pref-switch-keys");
+  const mode = $("pref-edge-mode");
+  keys.addEventListener("change", () => setSwitchPref("switchKeys", keys.value));
+  mode.addEventListener("change", () => setSwitchPref("edgeMode", mode.value));
+  $("pref-corners").addEventListener("change", (e) => setSwitchPref("edgeCorners", e.target.checked));
+  $("pref-find").addEventListener("change", (e) => setSwitchPref("findCursor", e.target.checked));
+  $("pref-lock").addEventListener("change", (e) => api.setLock(e.target.checked));
+  renderSwitchPrefs();
+}
+
+function setSwitchPref(k, v) {
+  switchPrefs = { ...switchPrefs, [k]: v };
+  api.setSharedPref(k, v);
+  renderSwitchPrefs();
+}
+
+async function renderSwitchPrefs() {
+  const p = switchPrefs;
+  const k = SWITCH_KEYS.includes(p.switchKeys) ? p.switchKeys : "ctrlAlt";
+  const keys = $("pref-switch-keys");
+  keys.replaceChildren(...SWITCH_KEYS.map((v) => new Option(v === "off" ? t("switchOff") : modsLabel(v), v)));
+  keys.value = k;
+  const mods = modsLabel(k === "off" ? "ctrlAlt" : k);
+  $("pref-switch-tip").textContent = t("prefSwitchKeysTip", { keys: mods });
+  $("pref-lock-tip").textContent = t("prefLockTip", { keys: mods });
+  const mode = $("pref-edge-mode");
+  mode.replaceChildren(...[["instant", "edgeInstant"], ["dwell", "edgeDwell"], ["double", "edgeDouble"]].map(([v, l]) => new Option(t(l), v)));
+  mode.value = ["dwell", "double"].includes(p.edgeMode) ? p.edgeMode : "instant";
+  $("pref-corners").checked = p.edgeCorners !== false;
+  $("pref-find").checked = p.findCursor !== false;
+  const st = await api.engineStatus();
+  $("pref-lock").checked = !!st?.locked;
+  await renderHotkeyNums(k !== "off");
+}
+
+// 每台电脑一个编号（1..9）：在这里改，所有电脑跟着改
+async function renderHotkeyNums(on) {
+  const list = $("pref-nums");
+  list.hidden = !on;
+  if (!on) return list.replaceChildren();
+  const devs = await api.listDevices();
+  const nums = Object.fromEntries(devs.map((d, i) => [d.id, d.hotkey ?? (i < 9 ? i + 1 : 0)]));
+  list.replaceChildren(
+    ...[...devs]
+      .sort((a, b) => (nums[a.id] || 99) - (nums[b.id] || 99))
+      .map((d) => {
+        const li = document.createElement("li");
+        const sel = document.createElement("select");
+        sel.setAttribute("aria-label", d.name);
+        sel.append(new Option(t("hotkeyNone"), "0"), ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => new Option(String(n), String(n))));
+        sel.value = String(nums[d.id] || 0);
+        sel.addEventListener("change", () => {
+          const n = Number(sel.value);
+          const next = { ...nums };
+          // 这个号原来是别的电脑的：两台对调
+          const other = Object.keys(next).find((id) => id !== d.id && next[id] === n && n > 0);
+          if (other) next[other] = nums[d.id];
+          next[d.id] = n;
+          setSwitchPref("switchNums", next);
+          setTimeout(() => renderHotkeyNums(true), 300); // 等核心按新编号算完
+        });
+        const name = document.createElement("span");
+        name.textContent = d.name;
+        li.append(sel, name);
+        return li;
+      }),
+  );
+}
 
 // —— 浏览器预览用的假托盘 ——
 function setupFakeTray() {
@@ -1422,6 +1523,7 @@ async function setupLang() {
     render();
     renderNearby();
     setCollab(collab, false);
+    renderSwitchPrefs();
   };
   sel.addEventListener("change", () => {
     relang(sel.value);
@@ -1431,6 +1533,12 @@ async function setupLang() {
     if (p.lang && languages()[p.lang] && p.lang !== lang) relang(p.lang);
     if (typeof p.ring === "boolean") $("pref-border").checked = p.ring;
     if (typeof p.gameEdge === "boolean") $("pref-game-edge").checked = p.gameEdge;
+    if (p.rev) {
+      switchPrefs = p;
+      renderSwitchPrefs();
+    }
+    if (typeof p.keepAwake === "boolean") $("pref-keep-awake").checked = p.keepAwake;
+    if (typeof p.lockTogether === "boolean") $("pref-lock-together").checked = p.lockTogether;
   });
 }
 
@@ -1476,9 +1584,8 @@ async function renderNearby() {
   ul.replaceChildren(
     ...list.map((f) => {
       const li = document.createElement("li");
-      li.innerHTML = `<span class="swatch"></span><span class="dn"></span><span class="near"></span><button class="ctl"></button>`;
+      li.innerHTML = `<span class="swatch"></span><span class="dn"></span><button class="ctl"></button>`;
       li.querySelector(".dn").textContent = f.name;
-      li.querySelector(".near").textContent = t("nearbyTag");
       li.title = `${f.name} · ${OS_LABEL[f.os] ?? f.os}`;
       const b = li.querySelector("button");
       b.textContent = t("connect");
@@ -1491,7 +1598,7 @@ async function renderNearby() {
       return li;
     }),
   );
-  ul.hidden = !list.length;
+  ul.hidden = $("nearby-h").hidden = !list.length;
 }
 
 // 刚配对上：切到排列页、选中新电脑并把它指给用户看，告诉他放在了哪边、不对就拖
@@ -1624,6 +1731,9 @@ async function onEngine(n) {
       closeAdd();
       showToast(t(PAIR_REASON[n.reason] ?? "pairFailed", { name: n.peer }), 4000);
       return;
+    case "locked":
+      $("pref-lock").checked = n.on;
+      return;
     case "focus":
       return showToast(n.dev ? t("focusRemote", { name: n.name, key: escKey() }) : t("focusBack"), n.dev ? 3500 : 1600);
     case "controlledBy":
@@ -1715,8 +1825,8 @@ async function setupWelcome() {
 
 async function refreshAutostart() {
   const on = await api.getAutostart();
-  $("perm-auto").hidden = on == null;
-  $("perm-auto-on").checked = !!on;
+  $("perm-auto").hidden = $("pref-auto").hidden = on == null;
+  $("perm-auto-on").checked = $("pref-auto-on").checked = !!on;
 }
 
 function openWelcome() {

@@ -327,16 +327,28 @@ pub fn link(id: &str) -> Option<crate::monitor::Link> {
     })
 }
 
-/// 诊断：每块屏配上的外接口
+/// 上一次 describe 的结果：读屏线程正拿着 MAP 时直接给这个
+static DESC: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 诊断：每块屏配上的外接口。
+///
+/// 引擎主循环每次 publish 都会调到这里（status 的 monitors.ports）。读屏线程读一次 DDC 要拿着 MAP
+/// 几十到六百多毫秒（HDMI 上读不出的屏每次超时 ~318ms、重试两次），以前这里 `MAP.lock()` 会一直等，
+/// 主循环跟着卡住，键鼠都晚到（Mac 上每 15 秒卡 0.5~0.65 秒）。现在拿不到锁就用上一次的结果，
+/// 也不在这里重新扫描（扫描留给读屏线程）。
 pub fn describe() -> Vec<String> {
+    let Ok(m) = MAP.try_lock() else {
+        return DESC.lock().map(|d| d.clone()).unwrap_or_default();
+    };
     let mut out = Vec::new();
-    // 读显示器的线程读一次要握着 MAP 半秒多：诊断在主循环里跑，拿不到就先不写，不等
-    if let Ok(m) = MAP.try_lock() {
-        if let Some(m) = m.as_ref() {
-            for (d, p) in &m.ports {
-                out.push(format!("{d}: {} {} {}", p.name, p.edid_uuid, p.downstream));
-            }
+    if let Some(m) = m.as_ref() {
+        for (d, p) in &m.ports {
+            out.push(format!("{d}: {} {} {}", p.name, p.edid_uuid, p.downstream));
         }
+    }
+    drop(m);
+    if let Ok(mut d) = DESC.lock() {
+        d.clone_from(&out);
     }
     out
 }

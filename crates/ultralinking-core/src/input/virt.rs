@@ -53,6 +53,12 @@ pub struct Virtual {
     /// 模拟接着但没启用的显示器；启用后挪进 displays
     pub idle: Mutex<Vec<Display>>,
     pub display_events: std::sync::atomic::AtomicBool,
+    /// 模拟本机多久没碰键鼠（毫秒）
+    pub idle_time: std::sync::atomic::AtomicU64,
+    /// 模拟锁屏状态（lock_screen 会把它设成 true）
+    pub locked: std::sync::atomic::AtomicBool,
+    /// 保持唤醒现在有没有拿着
+    pub awake: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Virtual {
@@ -90,6 +96,9 @@ impl Virtual {
             idle: Mutex::default(),
             display_events: std::sync::atomic::AtomicBool::new(true),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
+            idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
+            locked: std::sync::atomic::AtomicBool::new(false),
+            awake: Arc::default(),
         }
     }
 
@@ -229,6 +238,26 @@ impl Platform for Virtual {
     fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
         *self.changed.lock().unwrap() = Some(changed);
         self.display_events.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn idle_ms(&self) -> Option<u64> {
+        Some(self.idle_time.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn screen_locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn lock_screen(&self) -> bool {
+        self.locked.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        struct Held(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.awake.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(Held(self.awake.clone())))
     }
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         self.links.lock().unwrap().get(id).copied()

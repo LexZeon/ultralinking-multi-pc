@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod bluetooth;
+pub mod clipboard;
 pub mod control;
 pub mod discovery;
 pub mod engine;
@@ -13,9 +14,11 @@ pub mod keymap;
 pub mod monitor;
 pub mod net;
 pub mod perms;
+pub mod power;
 pub mod proto;
 pub mod screen;
 pub mod store;
+pub mod switch;
 pub mod wifi;
 
 pub use engine::{start, Config, DeviceView, FoundView, Handle, Notice, Status};

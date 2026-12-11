@@ -413,6 +413,7 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
 
     let start = Instant::now();
     let drv = drive_air(sc.clone(), air.clone(), seed + 700, start);
+    let probe = std::env::var("SIM_PROBE").is_ok().then(|| a.h.probe("B", (secs * 1000.0) as u64, false));
     let mut sent: Vec<Instant> = Vec::new();
     let mut iv = tokio::time::interval(Duration::from_millis(8));
     let mut prev = (-20i64, 0i64);
@@ -428,6 +429,12 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
         k += 1;
     }
     drv.abort();
+    if let Some(p) = probe {
+        if let Ok(v) = p.await {
+            let paths: Vec<_> = v["paths"].as_array().map(|a| a.iter().map(|p| format!("{} p50={} p99={} max={} loss={}", p["via"], p["p50"], p["p99"], p["max"], p["lossPct"])).collect()).unwrap_or_default();
+            eprintln!("probe paths: {paths:#?}\nrace: {}\ntimeline: {}", v["race"], v["timeline"]);
+        }
+    }
     // 断网场景结束后再等一会儿，让迟到的都到
     tokio::time::sleep(Duration::from_millis(if sc.outage.is_some() { 6000 } else { 1500 })).await;
     if std::env::var("SIM_DEBUG").is_ok() {
