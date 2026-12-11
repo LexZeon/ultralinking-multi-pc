@@ -805,7 +805,9 @@ struct Engine {
     /// 自动摘掉的屏 → 读出「在显示我」的那台电脑（那台掉线时照样摘着）
     auto_hold: Mutex<HashMap<String, String>>,
     /// 指定给别的电脑、却被用户亲手切回本机的屏（照用，不摘）
-    pin_override: Mutex<HashSet<String>>,
+    pin_state: Mutex<PinState>,
+    /// 到时候再算一遍边和摘屏（等读显示器的结果）
+    zones_recheck: Mutex<Option<Instant>>,
     display_event_count: u64,
     display_event_at: Option<Instant>,
     /// 最近一次发现屏幕列表真的变了，是谁发现的（event / poll）和时间
@@ -1139,7 +1141,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         display_recheck: Vec::new(),
         park_retry: None,
         auto_hold: Mutex::default(),
-        pin_override: Mutex::default(),
+        pin_state: Mutex::default(),
+        zones_recheck: Mutex::default(),
         display_event_count: 0,
         display_event_at: None,
         display_change: None,
@@ -2053,17 +2056,38 @@ impl Engine {
         // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号也算「给别的电脑用」
         let mut away_now = away.clone();
         away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| away.contains(old)).map(|(new, _)| new));
-        // 指定了「仅别的电脑」、本机摘掉过的屏，用户又按显示器按钮切回本机（Windows 收到信号自己启用了它、
-        // 本机读出在显示本机）：听显示器的，先给本机用；读出又切走了，或者用户改了指定，再照指定摘
+        // 指定了「仅别的电脑」的屏，用户又按显示器按钮切回本机（Windows 收到信号自己启用了它、或本机把它启用了，
+        // 本机读出在显示本机）：听显示器的，先给本机用；读出又切走了，或者用户刚改了指定，再照指定摘。
+        // 自己冒出来的这种屏先读一下再决定（最多等 2 秒），免得还没读就摘掉一块正在看的屏
         {
             let mine = self.showing.get(&self.me.id).cloned().unwrap_or_default();
-            let parked: Vec<String> = self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
-            let mut keep = self.pin_override.lock().unwrap();
-            keep.retain(|id| away_now.contains(id) && !mine.away.contains(id));
-            for id in away_now.iter().filter(|id| mine.here.contains(*id) && parked.contains(*id) && self.real.iter().any(|d| &d.id == *id)) {
-                keep.insert(id.clone());
+            let now = Instant::now();
+            let real_ids: HashSet<String> = self.real.iter().map(|d| d.id.clone()).collect();
+            let mut st = self.pin_state.lock().unwrap();
+            let fresh: HashSet<String> = match &st.prev {
+                Some(prev) => away_now.difference(prev).cloned().collect(),
+                None => HashSet::new(),
+            };
+            st.prev = Some(away_now.clone());
+            st.seen.retain(|id, _| real_ids.contains(id));
+            for id in away_now.iter().filter(|id| real_ids.contains(*id)) {
+                st.seen.entry(id.clone()).or_insert(now);
             }
-            away_now.retain(|id| !keep.contains(id));
+            let parked: Vec<String> = self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
+            st.keep.retain(|id| away_now.contains(id) && !mine.away.contains(id) && !fresh.contains(id));
+            for id in away_now.iter().filter(|id| !fresh.contains(*id) && real_ids.contains(*id) && mine.here.contains(*id)) {
+                st.keep.insert(id.clone());
+            }
+            let wait: Vec<String> = away_now
+                .iter()
+                .filter(|id| !fresh.contains(*id) && !st.keep.contains(*id) && !parked.contains(*id) && !mine.away.contains(*id))
+                .filter(|id| st.seen.get(*id).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(2)))
+                .cloned()
+                .collect();
+            if !wait.is_empty() {
+                *self.zones_recheck.lock().unwrap() = Some(now + Duration::from_millis(2100));
+            }
+            away_now.retain(|id| !st.keep.contains(id) && !wait.contains(id));
         }
         // 别的电脑亲自读出这块显示器正在显示它：本机这一份自动从桌面上摘掉（Windows），切回来时自动恢复
         let auto = self.auto_away(&away_now);
@@ -2105,13 +2129,11 @@ impl Engine {
         if !self.collab || self.idle.is_empty() || !self.cfg.platform.can_detach() {
             return HashSet::new();
         }
-        let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         let parked = self.parked.list.lock().unwrap().clone();
         self.idle
             .iter()
             .filter(|m| !parked.iter().any(|p| crate::geometry::same_monitor(&p.name, &m.name)))
-            .filter(|m| !pins.iter().any(|p| crate::geometry::same_monitor(p, &m.name)))
-            .filter(|m| {
+                        .filter(|m| {
                 self.trusted.values().filter(|p| self.sessions.contains_key(&p.id)).any(|p| {
                     let away = self.showing.get(&p.id).map(|r| &r.away);
                     p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &m.name) && away.is_some_and(|a| a.contains(&d.id)))
@@ -2950,6 +2972,10 @@ impl Engine {
             let t = Instant::now();
             self.refresh_perms();
             self.loop_stats.record("tick.perms", t);
+        }
+        if self.zones_recheck.lock().unwrap().is_some_and(|t| now >= t) {
+            *self.zones_recheck.lock().unwrap() = None;
+            self.refresh_zones();
         }
         if self.park_retry.is_some_and(|(t, _)| now >= t) {
             if let Some((_, n)) = self.park_retry {
@@ -4624,6 +4650,14 @@ impl MonWatch {
 /// 显示器支持 DDC/CI 时还顺便切它的输入源：每块屏记住「给本机用」和「给别的电脑用」时的输入源编码
 /// （monitor-inputs.json），标成「给别的电脑用」就切到别的电脑那一路，给回本机就切回来。
 /// 编码是从用户自己切换时读到的，第一次要用户按一下显示器的输入按钮。
+/// 指定给别的电脑的屏：上次算的指定（看出哪些是刚指定的）、各屏出现在本机的时刻、用户亲手切回本机照用的
+#[derive(Default)]
+struct PinState {
+    prev: Option<HashSet<String>>,
+    seen: HashMap<String, Instant>,
+    keep: HashSet<String>,
+}
+
 struct Parked {
     list: Arc<Mutex<Vec<Display>>>,
     busy: Arc<std::sync::atomic::AtomicBool>,
