@@ -277,6 +277,8 @@ enum Cmd {
     EnableIdle,
     /// 启用做完了（成功与否）
     EnableIdleDone(Result<(), String>),
+    /// 这些显示器已经为它们自动启用过（见 wake_idle）
+    IdleWoken(HashSet<String>),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -744,6 +746,8 @@ struct Engine {
     displays_again: Option<&'static str>,
     /// 接着但没启用的显示器（后台读显示器时一起读）
     idle: Vec<crate::input::IdleMonitor>,
+    /// 已经为它自动启用过的显示器（型号名）：条件不变时不再重复启用
+    idle_woken: HashSet<String>,
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
@@ -1039,6 +1043,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         displays_busy: false,
         displays_again: None,
         idle: Vec::new(),
+        idle_woken: HashSet::new(),
         collab,
         collab_rev,
         prefs,
@@ -1854,7 +1859,16 @@ impl Engine {
     fn refresh_monitor_ids(&self) {
         let Some(t) = &self.monitor_thread else { return };
         let others: Vec<&[Display]> = self.trusted.values().map(|p| p.displays.as_slice()).collect();
-        let ids = crate::monitor::shared_candidates(&self.me.displays, &others);
+        // 同型号出现在别的电脑上的先读；另外本机所有屏也读：别的电脑可能把同一块屏「接着没启用」，
+        // 它的屏单里看不到，但本机读出切走了，它才知道该把那块屏启用起来。读不出结论的屏会自己退到 15 秒
+        let mut ids = crate::monitor::shared_candidates(&self.me.displays, &others);
+        if !self.trusted.is_empty() {
+            for d in &self.me.displays {
+                if !ids.contains(&d.id) {
+                    ids.push(d.id.clone());
+                }
+            }
+        }
         let mut cur = self.monitor_ids.lock().unwrap();
         if *cur != ids {
             let wake = cur.is_empty() && !ids.is_empty();
@@ -1903,6 +1917,7 @@ impl Engine {
         let auto = self.auto_away(&away_now);
         away_now.extend(auto.iter().cloned());
         self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &auto, &claimed, &self.ev_tx);
+        self.wake_idle();
         self.refresh_monitor_ids();
         // 本机自己读出「在显示别的电脑」的屏：光标也不进去（推出来的只影响连接，不挡本机光标，免得推错了挡住看得见的屏）
         if let Some(r) = self.showing.get(&self.me.id) {
@@ -1921,6 +1936,38 @@ impl Engine {
             .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev }))
             .collect();
         self.hub.set_zones(z);
+    }
+
+    /// 本机接着但没启用的显示器，别的在线电脑亲自读出「它切走了、不在显示我」：多半是切到了本机这一路，
+    /// 自动启用（Windows 扩展到它），用户不用再按 Win+P。协同开着才做；同一次切换只启用一次
+    fn wake_idle(&self) {
+        let want = self.idle_to_wake();
+        let fresh: Vec<&String> = want.iter().filter(|n| !self.idle_woken.contains(*n)).collect();
+        if !fresh.is_empty() {
+            log::info!("别的电脑读出显示器切走了，在本机启用：{fresh:?}");
+            let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle));
+        }
+        let _ = self.ev_tx.send(Ev::Cmd(Cmd::IdleWoken(want)));
+    }
+
+    fn idle_to_wake(&self) -> HashSet<String> {
+        if !self.collab || self.idle.is_empty() || !self.cfg.platform.can_detach() {
+            return HashSet::new();
+        }
+        let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        let parked = self.parked.list.lock().unwrap().clone();
+        self.idle
+            .iter()
+            .filter(|m| !parked.iter().any(|p| crate::geometry::same_monitor(&p.name, &m.name)))
+            .filter(|m| !pins.iter().any(|p| crate::geometry::same_monitor(p, &m.name)))
+            .filter(|m| {
+                self.trusted.values().filter(|p| self.sessions.contains_key(&p.id)).any(|p| {
+                    let away = self.showing.get(&p.id).map(|r| &r.away);
+                    p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &m.name) && away.is_some_and(|a| a.contains(&d.id)))
+                })
+            })
+            .map(|m| m.name.clone())
+            .collect()
     }
 
     /// 本机该自动摘掉的屏：另一台在线电脑自己读出「这块显示器在显示我」，本机同型号的那一份就是看不见的。
@@ -1998,6 +2045,7 @@ impl Engine {
             log::info!("接着但没启用的显示器：{:?}", idle.iter().map(|m| m.name.as_str()).collect::<Vec<_>>());
             self.idle = idle;
             self.notify(Notice::Devices);
+            self.wake_idle();
         }
         if ms > 50.0 {
             log::info!("读显示器花了 {ms:.0}ms（{by}，在后台线程，没卡键鼠）");
@@ -2770,6 +2818,7 @@ impl Engine {
                     let _ = tx.send(Ev::Cmd(Cmd::EnableIdleDone(r)));
                 });
             }
+            Cmd::IdleWoken(w) => self.idle_woken = w,
             Cmd::EnableIdleDone(r) => {
                 if let Err(e) = &r {
                     log::warn!("启用显示器失败：{e}");
