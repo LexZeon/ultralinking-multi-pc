@@ -4,7 +4,7 @@
 # 步骤：自建一个测试文本框 → 真点一下、打 "a"（应留在本机）→ 鼠标推出最左屏左边到 Mac →
 # 在 Mac 上点一下、打 "zq"（应到 Mac）→ 本机文本框仍只有 "a"。鼠标留在 Mac 上，测试窗口关掉。
 # 用法：powershell -ExecutionPolicy Bypass -File scripts\test\win-kb-follow.ps1 [-Y 700] [-NoCross]
-param([int]$Y = 700, [switch]$NoCross)
+param([int]$Y = 700, [switch]$NoCross, [int]$MinIdle = 60000)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -34,9 +34,10 @@ function Status {
   Start-Process -FilePath $exe -ArgumentList 'status' -RedirectStandardOutput $o -NoNewWindow -Wait
   $j = Get-Content $o -Raw | ConvertFrom-Json
   Remove-Item $o -ErrorAction SilentlyContinue
+  if ($j.status) { $j = $j.status }
   "focus=$($j.focus | ConvertTo-Json -Compress) controlledBy=$($j.controlledBy) keyboard=$($j.keyboard | ConvertTo-Json -Compress) edgeLast=$($j.edge.last | ConvertTo-Json -Compress)"
 }
-function Type([string]$s) {
+function Send-Letters([string]$s) {
   foreach ($c in $s.ToUpper().ToCharArray()) {
     $vk = [uint16][char]$c
     $sc = @{ A = 0x1E; Z = 0x2C; Q = 0x10; W = 0x11; X = 0x2D }[[string]$c]
@@ -47,8 +48,11 @@ function Click { [U]::Down(); Pump 40; [U]::Up(); Pump 150 }
 
 $idle = [U]::IdleMs()
 "idle ${idle}ms"
-if ($idle -lt 60000) { "ABORT: someone used this computer in the last minute"; exit 2 }
+if ($idle -lt $MinIdle) { "ABORT: someone used this computer in the last minute"; exit 2 }
 "before: $(Status)"
+# 上次测试留下的「键鼠在别的电脑上」先收回，本机的点击才是点在本机
+Start-Process -FilePath $exe -ArgumentList 'release' -NoNewWindow -Wait -RedirectStandardOutput (Join-Path $env:TEMP 'ulpc-kbtest-rel.json'); Start-Sleep -Milliseconds 300
+"after release: $(Status)"
 
 $s = [System.Windows.Forms.Screen]::AllScreens | Sort-Object { $_.Bounds.X } | Select-Object -First 1
 $b = $s.Bounds
@@ -61,7 +65,7 @@ $f.Controls.Add($tb); $f.Show(); Pump 500
 # 1) 本机真点一下，本机键盘打 "a"：应进本机文本框
 [U]::SetCursorPos($b.X + 550, $b.Y + 300) | Out-Null; Pump 100
 Click
-Type 'a'; Pump 300
+Send-Letters 'a'; Pump 300
 "1 local click+type: textbox='$($tb.Text)'  $(Status)"
 
 if (-not $NoCross) {
@@ -74,7 +78,7 @@ if (-not $NoCross) {
   # 3) 在 Mac 上点一下（落在 Mac 右半边的测试文本窗口里），打 "zq"：应进 Mac，不进本机
   $t0 = [Diagnostics.Stopwatch]::StartNew()
   Click
-  Type 'zq'; Pump 500
+  Send-Letters 'zq'; Pump 500
   "3 click on Mac + type: textbox='$($tb.Text)' (should still be 'a')  $(Status)"
 }
 $f.Close(); $f.Dispose()
