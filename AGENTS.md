@@ -61,7 +61,8 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking status` | The running app's id, shared-control switch, permission, where the keyboard and mouse are (`keyboard`: the keyboard alone followed a click on another computer), Bluetooth state (`on` / `centralOnly` / `off` / `unsupported` / `denied`) |
 | `ultralinking found` | Computers nearby that are not paired yet |
 | `ultralinking stats` | Live pictures this computer is sending: frames per second, capture and encode time, how long the viewer takes to confirm each frame |
-| `ultralinking probe <id\|name> [seconds]` | Measure the link to that computer for a few seconds (default 10): round trip p50/p95/p99/max, jitter and loss for each path (`lan` TCP, `udp` fast lane, `bluetooth` backup), plus `loop` (main-loop stalls, `udpFirst`/`tcpFirst`) and `inject` (cursor snap-back counters) |
+| `ultralinking probe <id\|name> [seconds] [--watch]` | Measure the link to that computer for a few seconds (default 10): round trip p50/p95/p99/max, jitter and loss for each path (`lan` TCP, `udp` fast lane, `bluetooth` backup); `race` compares Wi-Fi alone with Wi-Fi plus Bluetooth (whichever arrives first) on the same pings; `--watch` streams that computer's screen meanwhile (live-picture load); plus `loop` (main-loop stalls, `udpFirst`/`tcpFirst`/`btFirst`) and `inject` (cursor snap-back counters) |
+| `ultralinking bt-race on\|off` | Also send mouse movement over the Bluetooth backup while Wi-Fi is the main path, using whichever copy arrives first (default on; not saved, for measuring) |
 | `ultralinking pair <id> <code>` | Pair with a nearby computer. The code appears on **that** computer's screen; ask the person to read it to you. Add `--addr IP:PORT` if it is not found automatically |
 | `ultralinking pair <id>` then `ultralinking pair code <code>` | The same in two steps: the first makes the code appear on the other computer, the second sends what the person reads to you |
 | `ultralinking pair preset <code> [minutes]` | Run on the computer that will be paired *to*, by its owner: pre-approves one pairing with this code (default 10 minutes, used once) |
@@ -69,8 +70,11 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking perm request <id> <kind>` | Make that computer show the system prompt or settings page for this permission; the person at that computer still has to allow it |
 | `ultralinking collab on\|off` | Turn shared control on or off |
 | `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
+| `ultralinking lock [on\|off]` | Keep the pointer on the computer it is on now (pushing a screen edge won't leave; hotkeys still switch) / let it go; no argument toggles. Same as Ctrl+Alt+L. `devices` shows each computer's `hotkey` number: Ctrl+Alt+that number jumps straight to it |
 | `ultralinking forget <id>` | Unpair a computer |
 | `ultralinking send <id\|name> <file>... [--at nx,ny] [--screen id]` | Drop files on that computer at that spot (0..1 of the screen, default the middle of its main screen), like dragging them onto its picture in Overview. It fetches them over an encrypted data connection, then does a real system drag-and-drop there, so they land in whatever folder or app is under that point. Shared control must be on there |
+| `ultralinking shot <id\|name> [screen] [--out file.png]` | Screenshot of that computer (or this one; default the screen its pointer is on) at full resolution, put on **this** computer's clipboard as an image, ready to paste. Also kept as a PNG (`file`); `--out` saves a copy. Needs `view` access for assistants; shared control must be on |
+| `ultralinking clipboard` | What is on this computer's clipboard now: kinds (`text`, `html`, `rtf`, `image`, `files`), sizes, image size, file paths |
 | `ultralinking transfers` / `ultralinking transfer cancel <id>` | Recent file transfers with progress and state (`receiving`, `retrying`, `done`, `dropped`, `cancelled`, `failed`) / cancel one |
 | `ultralinking agent access` | What the person allows assistants to do on each computer: `off`, `view`, `control` |
 | `ultralinking agent shot <id\|name> [screen] [--out file.jpg]` | Screenshot of any connected computer (needs `view`) |
@@ -90,7 +94,7 @@ Binary location: macOS `/Applications/UltraLinking Multi PC.app/Contents/MacOS/u
 
 ### MCP server
 
-`ultralinking mcp` is a Model Context Protocol server over stdio with the same actions as tools (`list_computers`, `status`, `find_nearby`, `get_layout`, `set_layout`, `start_pairing`, `finish_pairing`, `cancel_pairing`, `set_collaboration`, `take_control`, `release_control`, `permissions`, `request_permission`, `stream_stats`, and for operating any connected computer `agent_access`, `request_access`, `screenshot`, `click`, `move_pointer`, `drag`, `scroll`, `press_keys`, `type_text`, `paste_text`, `move_mouse_by`, `read_clipboard`, `write_clipboard`, `done_operating`). Add it to an MCP client with the binary path above, for example:
+`ultralinking mcp` is a Model Context Protocol server over stdio with the same actions as tools (`list_computers`, `status`, `find_nearby`, `get_layout`, `set_layout`, `start_pairing`, `finish_pairing`, `cancel_pairing`, `set_collaboration`, `take_control`, `release_control`, `permissions`, `request_permission`, `stream_stats`, and for operating any connected computer `agent_access`, `request_access`, `screenshot`, `click`, `move_pointer`, `drag`, `scroll`, `press_keys`, `type_text`, `paste_text`, `move_mouse_by`, `read_clipboard`, `write_clipboard`, `copy_screenshot`, `done_operating`). Add it to an MCP client with the binary path above, for example:
 
 ```json
 { "mcpServers": { "ultralinking": { "command": "/Applications/UltraLinking Multi PC.app/Contents/MacOS/ultralinking", "args": ["mcp"] } } }

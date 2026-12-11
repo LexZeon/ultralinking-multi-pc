@@ -76,7 +76,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn xfer_notice(&mut self, id: u64, dev: &str, label: String, done: u64, total: u64, state: State, incoming: bool, reason: &str) {
+    pub(super) fn xfer_notice(&mut self, id: u64, dev: &str, label: String, done: u64, total: u64, state: State, incoming: bool, reason: &str) {
         let name = self.name_of(dev);
         let v = serde_json::json!({ "id": id, "dev": dev, "name": name, "label": label, "done": done, "total": total, "state": state, "incoming": incoming, "reason": reason });
         self.files.recent.retain(|x| x.get("id").and_then(|i| i.as_u64()) != Some(id));
@@ -99,7 +99,7 @@ impl Engine {
     }
 
     /// 来源那台的局域网地址（数据连接只走局域网）
-    fn src_addrs(&self, src: &str, port: u16) -> Vec<SocketAddr> {
+    pub(super) fn src_addrs(&self, src: &str, port: u16) -> Vec<SocketAddr> {
         let mut v: Vec<SocketAddr> = Vec::new();
         if let (Some(Via::Lan(a)), true) = (self.via(src), port != 0) {
             v.push(SocketAddr::new(a.ip(), port));
@@ -326,6 +326,9 @@ impl Engine {
     }
 
     pub(super) fn on_xfer(&mut self, p: files::Progress) {
+        if self.clip_xfer(&p) {
+            return;
+        }
         let Some(inc) = self.files.incoming.as_mut().filter(|i| i.offer.id == p.id) else { return };
         inc.done = p.done;
         let overview = inc.overview.clone();

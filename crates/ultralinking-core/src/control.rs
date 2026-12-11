@@ -67,7 +67,7 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                         if cmd == "probe" {
                             let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                             let ms = args.get("seconds").and_then(Value::as_f64).unwrap_or(10.0).clamp(1.0, 60.0) * 1000.0;
-                            match tokio::time::timeout(Duration::from_millis(ms as u64 + 5000), h.probe(&id, ms as u64)).await {
+                            match tokio::time::timeout(Duration::from_millis(ms as u64 + 5000), h.probe(&id, ms as u64, args.get("watch").and_then(Value::as_bool).unwrap_or(false))).await {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
@@ -77,6 +77,31 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                             let g = |k: &str, d: f64| args.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
                             let st = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                             match tokio::time::timeout(Duration::from_secs(5), h.drop_files(&st("id"), &st("screen"), g("nx", 0.5), g("ny", 0.5), paths)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
+                        } else if cmd == "clipboard" {
+                            // 本机剪贴板上有什么；带 put 时先写入（测试：text / html / rtf 文字，png / files 是本机路径）
+                            let put = args.get("put").filter(|p| p.is_object()).map(|p| {
+                                let st = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+                                let rd = |k: &str| st(k).and_then(|f| std::fs::read_to_string(f).ok());
+                                crate::clipboard::Content {
+                                    text: st("text"),
+                                    html: rd("html"),
+                                    rtf: rd("rtf"),
+                                    png: st("png").and_then(|f| std::fs::read(f).ok()),
+                                    files: p.get("files").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect()).unwrap_or_default(),
+                                }
+                            });
+                            match tokio::time::timeout(Duration::from_secs(10), h.clipboard_info(put)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
+                        } else if cmd == "shot" {
+                            // 截那台电脑的一块屏放进本机剪贴板（和总览大图上的按钮一样；助手要有「看」的授权）
+                            let st = |k: &str| args.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+                            let save = st("out").map(std::path::PathBuf::from);
+                            match tokio::time::timeout(Duration::from_secs(40), h.shot_to_clipboard(&st("id").unwrap_or_default(), st("screen"), save, true)).await {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
@@ -152,12 +177,26 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
                 h.local_pref("ring", v.clone());
                 ok
             }
+            // 热键、过屏边、四角、找光标（所有电脑共用，见 switch.rs）
+            ("switchKeys" | "edgeMode", Some(v @ Value::String(_))) | ("edgeDelay", Some(v @ Value::Number(_))) | ("edgeCorners" | "findCursor", Some(v @ Value::Bool(_))) | ("switchNums", Some(v @ Value::Object(_))) => {
+                h.set_pref(&s("key"), v.clone());
+                ok
+            }
+            // 有人在用别的电脑时这台保持唤醒（默认开）、一起锁屏（默认关）：所有电脑共用
+            (k @ ("keepAwake" | "lockTogether"), Some(v @ Value::Bool(_))) => {
+                h.set_pref(k, v.clone());
+                ok
+            }
             ("lang", Some(v @ Value::String(_))) => {
                 h.set_pref("lang", v.clone());
                 ok
             }
             _ => json!({ "ok": false, "error": "pref" }),
         },
+        "btRace" => {
+            h.set_bt_race(a.get("on").and_then(Value::as_bool).unwrap_or(true));
+            ok
+        }
         "collab" => {
             h.set_collab(a.get("on").and_then(Value::as_bool).unwrap_or(true));
             ok
@@ -212,6 +251,10 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             h.release();
             ok
         }
+        "lock" => {
+            h.set_lock(a.get("on").and_then(Value::as_bool));
+            ok
+        }
         "testPush" => match side(&s("side")) {
             Some(sd) => {
                 h.test_push(sd);
@@ -256,7 +299,7 @@ fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| "notRunning".to_string())?;
     // 截屏要等对方出图，最多 8 秒；其余命令很快
-    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
     let req = json!({ "token": token, "cmd": cmd, "args": args });
     s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();

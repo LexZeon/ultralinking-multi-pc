@@ -70,9 +70,11 @@ pub enum BtState {
     Denied,
 }
 
-pub(crate) type SendFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+#[doc(hidden)]
+pub type SendFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 /// 发一个蓝牙包；返回 false 表示链路已断
-pub(crate) type SendFn = Box<dyn FnMut(Vec<u8>) -> SendFuture + Send>;
+#[doc(hidden)]
+pub type SendFn = Box<dyn FnMut(Vec<u8>) -> SendFuture + Send>;
 
 #[derive(Clone)]
 pub struct Bluetooth {
@@ -156,7 +158,6 @@ pub(crate) enum PeripheralState {
 
 /// 把一条按包收发的蓝牙链路接成字节流。返回给上层的一端；
 /// mtu = 一个包最多多少字节（含 1 字节序号）。链路断了（发不出去 / 收方关了）on_close 会被调用一次
-#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
 pub(crate) fn bridge(mtu: usize, mut send: SendFn, mut inbound: UnboundedReceiver<Vec<u8>>, on_close: Box<dyn FnOnce() + Send>) -> DuplexStream {
     let (app, radio) = tokio::io::duplex(PIPE);
     let (mut rd, mut wr) = tokio::io::split(radio);
@@ -209,6 +210,31 @@ pub(crate) fn bridge(mtu: usize, mut send: SendFn, mut inbound: UnboundedReceive
         close2();
     });
     app
+}
+
+/// 测试用：一对假的蓝牙链路（每个包晚 delay_ms 到），两端接到两台电脑的引擎上（Handle::test_bluetooth_link）
+#[doc(hidden)]
+pub fn fake_link(delay_ms: u64) -> (DuplexStream, DuplexStream) {
+    fn radio(to: UnboundedSender<Vec<u8>>, delay_ms: u64) -> SendFn {
+        Box::new(move |pkt| {
+            let to = to.clone();
+            Box::pin(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                to.send(pkt).is_ok()
+            })
+        })
+    }
+    fake_link_with(185, |to| radio(to, delay_ms), |to| radio(to, delay_ms))
+}
+
+/// 模拟器用：两个方向的「无线电」由调用方给（收到要发的包，决定什么时候、送不送到 to）
+#[doc(hidden)]
+pub fn fake_link_with(mtu: usize, a_radio: impl FnOnce(UnboundedSender<Vec<u8>>) -> SendFn, b_radio: impl FnOnce(UnboundedSender<Vec<u8>>) -> SendFn) -> (DuplexStream, DuplexStream) {
+    let (a_to_b, b_in) = tokio::sync::mpsc::unbounded_channel();
+    let (b_to_a, a_in) = tokio::sync::mpsc::unbounded_channel();
+    (bridge(mtu, a_radio(a_to_b), a_in, Box::new(|| {})), bridge(mtu, b_radio(b_to_a), b_in, Box::new(|| {})))
 }
 
 /// 按 1 字节序号把包排回原来的顺序

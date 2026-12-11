@@ -4,8 +4,10 @@
 //! 什么时候该交给别的电脑，由 Hub 按「本机通往别的电脑的边」同步判断，不经过网络线程，
 //! 所以光标推到边上的那一下就能接住，不会先在本机抖一下。
 
+use std::time::{Duration, Instant};
 use crate::geometry::{Display, Side, Zone};
 use crate::keymap;
+use crate::switch::{DoubleTap, EdgeGate, SwitchCfg, Verdict};
 use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -15,6 +17,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
 mod drag_mac;
+#[cfg(target_os = "macos")]
+mod mac_ddc;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -44,6 +48,12 @@ pub enum Captured {
     LocalClick,
     /// 拖着别的电脑传来的文件时本机物理左键松开了（先拦下：文件没取完就等取完再放下）
     DropRelease,
+    /// 热键直达第几台电脑（修饰键 + 1..9）
+    SwitchTo(u8),
+    /// 热键锁住 / 放开光标（修饰键 + L）
+    ToggleLock,
+    /// 连按两下 Ctrl：找光标
+    FindCursor,
 }
 
 /// 光标拖着东西离开本机屏边时，本机系统里有没有一次拖放
@@ -53,6 +63,13 @@ pub enum DragProbe {
     None,
     /// 在拖放：拖着这些文件（可能为空 = 拖的不是文件）。本机这次拖放已经安全结束在一个不接收的小窗口上
     Drag(Vec<std::path::PathBuf>),
+}
+
+/// 接着但没启用的显示器
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdleMonitor {
+    pub name: String,
+    pub link: Option<crate::monitor::Link>,
 }
 
 pub trait Platform: Send + Sync + 'static {
@@ -131,9 +148,42 @@ pub trait Platform: Send + Sync + 'static {
     fn can_read_input(&self) -> bool {
         false
     }
+    /// 距离本机最后一次键盘鼠标操作多少毫秒；不知道时 None
+    fn idle_ms(&self) -> Option<u64> {
+        crate::power::idle_ms()
+    }
+    /// 本机现在锁着屏吗
+    fn screen_locked(&self) -> bool {
+        crate::power::locked()
+    }
+    /// 立刻锁屏
+    fn lock_screen(&self) -> bool {
+        crate::power::lock_now()
+    }
+    /// 不让系统因闲置关显示器、睡眠；返回的东西丢掉就放开
+    fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        crate::power::keep_awake().map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
+    }
     /// 本机用什么接口接这块屏
     fn monitor_link(&self, _id: &str) -> Option<crate::monitor::Link> {
         None
+    }
+    /// 请系统在显示器变化时（插拔、分辨率、缩放、排列、睡醒）调 changed。可能在任意线程、一次变化调好几次。
+    /// 返回 false：这个系统不会通知，只能轮询
+    fn watch_displays(&self, _changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+        false
+    }
+    /// 线接着、系统却没启用的显示器（Windows「仅电脑屏幕」、被断开的屏）。快，可以在后台读显示器时顺便读
+    fn idle_monitors(&self) -> Vec<IdleMonitor> {
+        vec![]
+    }
+    /// 把接着但没启用的显示器都启用（扩展到它们）
+    fn enable_idle_monitors(&self) -> Result<(), String> {
+        Err("unsupported".into())
+    }
+    /// 诊断：本机能读 DDC 的接口各配给了哪块屏
+    fn monitor_diag(&self) -> Vec<String> {
+        vec![]
     }
 }
 
@@ -158,6 +208,15 @@ pub fn native() -> Arc<dyn Platform> {
 
 const BUTTON_BASE: u16 = 0x1000;
 
+/// 按着的修饰键（左右不分）：1 Ctrl、2 Alt/Option、4 Shift、8 Win/⌘
+fn mods_of(down: &HashSet<u16>) -> u8 {
+    let has = |a: u16, b: u16| down.contains(&a) || down.contains(&b);
+    (has(keymap::L_CTRL, keymap::R_CTRL) as u8) * crate::switch::M_CTRL
+        | (has(keymap::L_ALT, keymap::R_ALT) as u8) * crate::switch::M_ALT
+        | (has(keymap::L_SHIFT, keymap::R_SHIFT) as u8) * crate::switch::M_SHIFT
+        | (has(keymap::L_GUI, keymap::R_GUI) as u8) * crate::switch::M_GUI
+}
+
 #[derive(Default)]
 struct Held {
     /// 本机物理上按着的键和鼠标键（鼠标键 = BUTTON_BASE + b）
@@ -167,6 +226,23 @@ struct Held {
 }
 
 /// 钩子诊断（`ultralinking status` 里的 hook）：钩子真的收到键了吗、急停有没有在拦
+/// 本机真鼠标（不是注入的）上次动的时刻（进程启动后的毫秒，0 = 没动过）：
+/// 被控时系统光标对不上注入位置，只有本机的人刚动过鼠标才以系统光标为准；否则只是系统处理落后，不拽回
+pub static LOCAL_MOVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+pub fn mono_ms() -> u64 {
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+pub fn note_local_move() {
+    LOCAL_MOVE_MS.store(mono_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+fn local_moved_within(at: &std::sync::atomic::AtomicU64, ms: u64) -> bool {
+    let t = at.load(std::sync::atomic::Ordering::Relaxed);
+    t != 0 && mono_ms().saturating_sub(t) <= ms
+}
+
+/// Windows 系统悄悄摘掉了钩子、看门狗重新装上的次数（status.hook.revives）
+pub static HOOK_REVIVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static KEYS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ESC_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 最近一次按下 Esc 时按着的修饰键：bit0 Ctrl、bit1 Alt、bit2 Shift、bit3 Win
@@ -180,7 +256,7 @@ pub static GAME_EDGE: AtomicBool = AtomicBool::new(false);
 pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn edge_reason(code: u8) -> &'static str {
-    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack"].get(code as usize).copied().unwrap_or("none")
+    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack", "justBumped", "corner", "waitingSecondPush", "lockedHere", "waitingDwell"].get(code as usize).copied().unwrap_or("none")
 }
 /// 拖放诊断：平台代码记下最近一步做了什么（status.drag 里能看到），远程排查用
 pub static DRAG_NOTE: Mutex<String> = Mutex::new(String::new());
@@ -219,17 +295,33 @@ pub struct Hub {
     fs_cache: Mutex<Option<(std::time::Instant, String, bool)>>,
     /// 屏幕刚变过（插拔、显示器唤醒、改分辨率）：系统会把光标挪到别处，可能正好压在屏边上，这一小会儿不从屏边交出键鼠
     displays_at: Mutex<Option<std::time::Instant>>,
+    /// 刚被那台电脑「请回来」（另一只鼠标进了那台）：光标停在屏边上，手一碰又会过去把对方挤走，
+    /// 两只鼠标来回抢。被请回来后一小会儿不从屏边交出
+    bumped_at: Mutex<Option<std::time::Instant>>,
     /// 只把键盘交给别的电脑（鼠标留在本机）：别的电脑上的鼠标刚点过，键盘跟着它走
     kb_follow: AtomicBool,
     /// 本机正拖着别的电脑传来的文件：物理左键松开先拦下交给引擎
     hold_up: AtomicBool,
+    /// 热键、防误切、找光标的设置（共用偏好里来）
+    switch: RwLock<SwitchCfg>,
+    /// 本机光标的防误切状态
+    gate: Mutex<EdgeGate>,
+    /// gate 里有没有正在等的（平时不用每次移动都去锁它）
+    gate_busy: AtomicBool,
+    /// 光标锁在这台电脑上：推到屏边也不走（热键切换照样能走）
+    locked: AtomicBool,
+    tap: Mutex<DoubleTap>,
+    /// 热键吞掉了按下，松开也吞掉
+    eaten: Mutex<HashSet<u16>>,
+    /// 在边上停够了再交出时要从别的线程回调自己
+    me: std::sync::Weak<Hub>,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
 
 impl Hub {
     pub fn new(platform: Arc<dyn Platform>, tx: UnboundedSender<Captured>) -> Arc<Hub> {
-        Arc::new(Hub {
+        Arc::new_cyclic(|me| Hub {
             grabbed: AtomicBool::new(false),
             zones: RwLock::new(Vec::new()),
             displays: RwLock::new(platform.displays()),
@@ -239,11 +331,126 @@ impl Hub {
             esc_watch: AtomicBool::new(false),
             fs_cache: Mutex::new(None),
             displays_at: Mutex::new(None),
+            bumped_at: Mutex::new(None),
             kb_follow: AtomicBool::new(false),
             hold_up: AtomicBool::new(false),
+            switch: RwLock::new(SwitchCfg::default()),
+            gate: Mutex::new(EdgeGate::default()),
+            gate_busy: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
+            tap: Mutex::new(DoubleTap::default()),
+            eaten: Mutex::new(HashSet::new()),
+            me: me.clone(),
             tx,
             platform,
         })
+    }
+
+    pub fn set_switch(&self, c: SwitchCfg) {
+        *self.switch.write().unwrap() = c;
+        self.gate.lock().unwrap().reset();
+        self.gate_busy.store(false, Ordering::Release);
+    }
+
+    pub fn switch_cfg(&self) -> SwitchCfg {
+        self.switch.read().unwrap().clone()
+    }
+
+    pub fn set_locked(&self, on: bool) {
+        self.locked.store(on, Ordering::Release);
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+
+    /// 推到通往别处的边上这一下过不过（锁住、四角、停一下、连推两下）。Wait 时安排到点再查一次
+    fn gate_push(&self, z: &Zone, x: i32, y: i32) -> bool {
+        if self.locked() {
+            note_edge(9);
+            return false;
+        }
+        let Some(d) = self.displays.read().unwrap().iter().find(|d| d.id == z.display).cloned() else { return true };
+        let cfg = self.switch.read().unwrap().clone();
+        let mut g = self.gate.lock().unwrap();
+        let v = g.push(&cfg, &d, z.side, x, y, Instant::now());
+        self.gate_busy.store(g.waiting(), Ordering::Release);
+        drop(g);
+        match v {
+            Verdict::Go => true,
+            Verdict::Hold(code) => {
+                note_edge(code);
+                false
+            }
+            Verdict::Wait(after) => {
+                note_edge(10);
+                // 停着不动时系统不再报移动：到点自己再查一次
+                if let Some(me) = self.me.upgrade() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(after + Duration::from_millis(5));
+                        me.dwell_fire();
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    /// 停够了：光标还在那条边上就交出去
+    fn dwell_fire(&self) {
+        if self.grabbed() || self.locked() {
+            return;
+        }
+        let cfg = self.switch.read().unwrap().clone();
+        let Some((display, side)) = self.gate.lock().unwrap().due(&cfg, Instant::now()) else { return };
+        let (x, y) = self.platform.cursor();
+        let zones = self.zones.read().unwrap();
+        let Some(z) = zones
+            .iter()
+            .find(|z| {
+                let (along, at) = match z.side {
+                    Side::Left | Side::Right => (y, x),
+                    Side::Top | Side::Bottom => (x, y),
+                };
+                z.display == display && z.side == side && (at - z.at).abs() <= 1 && along >= z.from && along < z.to
+            })
+            .cloned()
+        else {
+            return;
+        };
+        drop(zones);
+        if self.displays_settling() || self.just_bumped() || self.game_holds(x, y) != 1 {
+            return;
+        }
+        let cfg2 = cfg.clone();
+        let Some(d) = self.displays.read().unwrap().iter().find(|d| d.id == z.display).cloned() else { return };
+        if cfg2.corners && crate::switch::in_corner(&d, z.side, x, y) {
+            return;
+        }
+        self.gate.lock().unwrap().reset();
+        self.gate_busy.store(false, Ordering::Release);
+        note_edge(1);
+        let (cx, cy) = match z.side {
+            Side::Left | Side::Right => (z.at, y),
+            Side::Top | Side::Bottom => (x, z.at),
+        };
+        if self.begin_grab(cx, cy, Some(&z.display)) {
+            let _ = self.tx.send(Captured::Cross { display: z.display, side: z.side, x: cx, y: cy });
+        }
+    }
+
+    /// 热键：按下的是「修饰键 + 1..9 / L」吗。返回要交给引擎的动作
+    fn hotkey(&self, down: &HashSet<u16>, code: u16) -> Option<Captured> {
+        let want = self.switch.read().unwrap().mods;
+        if want == 0 || mods_of(down) != want {
+            return None;
+        }
+        match code {
+            0x1E..=0x26 => Some(Captured::SwitchTo((code - 0x1E + 1) as u8)),
+            0x59..=0x61 => Some(Captured::SwitchTo((code - 0x59 + 1) as u8)),
+            0x0F => Some(Captured::ToggleLock),
+            _ => None,
+        }
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {
@@ -322,6 +529,15 @@ impl Hub {
             *self.displays_at.lock().unwrap() = Some(std::time::Instant::now());
         }
         *cur = d;
+    }
+
+    /// 键鼠被那台电脑退回来了（别的鼠标进了那台）
+    pub fn bumped(&self) {
+        *self.bumped_at.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    fn just_bumped(&self) -> bool {
+        self.bumped_at.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(800))
     }
 
     fn displays_settling(&self) -> bool {
@@ -433,6 +649,9 @@ impl Hub {
 
     /// 返回 true 表示吞掉这个事件（本机不处理）
     pub fn on_motion(&self, x: i32, y: i32, dx: f64, dy: f64) -> bool {
+        if dx != 0.0 || dy != 0.0 {
+            note_local_move();
+        }
         if self.grabbed() {
             let s = *self.scale.lock().unwrap();
             return self.forward(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
@@ -452,14 +671,36 @@ impl Hub {
             };
             push && along >= z.from && along < z.to
         });
+        // 这一下在往通往别处的边外推（Windows 钩子里的坐标常常已经越过边几个像素，那不算「退回来」）
+        let pushing = hit.is_some();
         // 游戏这类程序藏起光标、锁住鼠标或者全屏时，光标常常顶在屏边上：这时交出去，游戏里就点不了了
         let hit = hit.cloned().filter(|_| {
-            let why = if self.displays_settling() { 2 } else { self.game_holds(x, y) };
+            let why = if self.displays_settling() {
+                2
+            } else if self.just_bumped() {
+                6
+            } else {
+                self.game_holds(x, y)
+            };
             note_edge(why);
             why == 1
         });
+        // 落点按边上的位置算：越过边的那几个像素不算进防误切的位置
+        let hit = hit.filter(|z| {
+            let (ex, ey) = match z.side {
+                Side::Left | Side::Right => (z.at, y),
+                Side::Top | Side::Bottom => (x, z.at),
+            };
+            self.gate_push(z, ex, ey)
+        });
         let Some(z) = hit else {
             drop(zones);
+            if !pushing && self.gate_busy.load(Ordering::Acquire) && !still {
+                let mut g = self.gate.lock().unwrap();
+                // 往边外推的那几下已经在 gate_push 里算过了；其余的移动看是不是从边上退回来了
+                g.moved(x, y);
+                self.gate_busy.store(g.waiting(), Ordering::Release);
+            }
             if let Some((cx, cy)) = confined {
                 self.platform.warp(cx, cy);
                 return true;
@@ -502,6 +743,27 @@ impl Hub {
                 | (has(keymap::L_SHIFT, keymap::R_SHIFT) as u8) << 2
                 | (has(keymap::L_GUI, keymap::R_GUI) as u8) << 3;
             ESC_MODS.store(m, Ordering::Relaxed);
+        }
+        if code < BUTTON_BASE {
+            // 热键：吞掉这个键（按下和松开），交给引擎
+            if !down && self.eaten.lock().unwrap().remove(&code) {
+                return true;
+            }
+            if down {
+                if let Some(act) = self.hotkey(&h.down, code) {
+                    self.eaten.lock().unwrap().insert(code);
+                    drop(h);
+                    let _ = self.tx.send(act);
+                    return true;
+                }
+            }
+            let is_ctrl = code == keymap::L_CTRL || code == keymap::R_CTRL;
+            let others = h.down.iter().any(|&c| c != keymap::L_CTRL && c != keymap::R_CTRL);
+            if self.tap.lock().unwrap().key(is_ctrl, down, others, Instant::now()) && self.switch.read().unwrap().find {
+                let _ = self.tx.send(Captured::FindCursor);
+            }
+        } else if down {
+            self.tap.lock().unwrap().clear();
         }
         if !self.grabbed() && code == BUTTON_BASE && !down && self.hold_up.load(Ordering::Acquire) {
             drop(h);
@@ -599,6 +861,10 @@ pub struct Injector {
     /// 最近注入过的光标位置。系统光标比注入慢一拍（Mac 事件异步投递、Windows SendInput 还要过钩子），
     /// 读到的是几帧前的位置时不能当成「本机的人动了鼠标」把位置拽回去，不然光标会往回跳（抽搐）
     recent: std::collections::VecDeque<(i32, i32)>,
+    /// 系统光标从什么时候起对不上注入位置（本机的人没动鼠标）：对不上太久才以系统光标为准
+    off_since: Option<Instant>,
+    /// 本机真鼠标上次动的时刻（平时就是 LOCAL_MOVE_MS；测试里各用各的）
+    local_move: &'static std::sync::atomic::AtomicU64,
     pub stats: InjectStats,
 }
 
@@ -615,7 +881,7 @@ pub struct InjectStats {
 }
 
 /// 记住最近多少个注入位置（1000Hz 鼠标约 32ms）
-const RECENT: usize = 32;
+const RECENT: usize = 128;
 
 /// 推出边：从哪块屏的哪条边、边上的哪个点（系统坐标）
 #[derive(Debug, Clone, PartialEq)]
@@ -637,6 +903,8 @@ impl Injector {
             leaving: false,
             frac: (0.0, 0.0),
             recent: std::collections::VecDeque::with_capacity(RECENT),
+            off_since: None,
+            local_move: &LOCAL_MOVE_MS,
             stats: InjectStats::default(),
         }
     }
@@ -672,13 +940,19 @@ impl Injector {
         let (sx, sy) = self.p.cursor();
         if (sx as f64 - self.pos.0).abs() > 2.0 || (sy as f64 - self.pos.1).abs() > 2.0 {
             let near = |p: &(i32, i32)| (p.0 - sx).abs() <= 2 && (p.1 - sy).abs() <= 2;
-            if self.recent.iter().any(near) {
+            // 系统忙（WindowServer、游戏）时光标能落后几十上百毫秒，比记住的注入点还旧：
+            // 本机的人没动鼠标就仍算落后，不拽回；对不上超过 150ms（别的程序、游戏挪了光标）才对齐
+            let stale = self.off_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(150);
+            if self.recent.iter().any(near) || (!local_moved_within(self.local_move, 250) && !stale) {
                 self.stats.lag_skips += 1;
             } else {
                 self.stats.resyncs += 1;
                 self.pos = (sx as f64, sy as f64);
                 self.recent.clear();
+                self.off_since = None;
             }
+        } else {
+            self.off_since = None;
         }
         let (cx, cy) = self.pos();
         let d = displays.iter().find(|d| d.contains(cx, cy)).unwrap_or_else(|| {
@@ -768,6 +1042,11 @@ impl Injector {
         self.p.inject_wheel(dx, dy);
     }
 
+    /// 这个键现在被注入按着
+    pub fn holds(&self, hid: u16) -> bool {
+        self.keys.contains(&hid)
+    }
+
     pub fn key(&mut self, hid: u16, down: bool) {
         if down {
             self.keys.insert(hid);
@@ -809,6 +1088,8 @@ mod tests {
     fn lagging_cursor_does_not_snap_back() {
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let mut inj = Injector::new(v.clone());
+        let moved: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        inj.local_move = moved;
         inj.enter(100, 500);
         v.cursor_lag.store(3, std::sync::atomic::Ordering::Relaxed);
         let ds = v.displays();
@@ -821,9 +1102,17 @@ mod tests {
         assert_eq!(*xs.last().unwrap(), 300);
         assert_eq!(inj.stats.resyncs, 0);
         assert!(inj.stats.lag_skips > 40);
+        // 系统落后很多（比记住的注入点还旧）、本机的人没动：也不拽回
+        let before = inj.pos();
+        v.cursor_lag.store(0, std::sync::atomic::Ordering::Relaxed);
+        v.set_cursor(5, 5);
+        inj.motion(&ds, 1.0, 0.0);
+        assert_eq!(inj.pos(), (before.0 + 1, before.1));
+        assert_eq!(inj.stats.resyncs, 0);
         // 本机的人把鼠标挪到别处
         v.cursor_lag.store(0, std::sync::atomic::Ordering::Relaxed);
         v.set_cursor(1500, 200);
+        moved.store(mono_ms(), std::sync::atomic::Ordering::Relaxed);
         inj.motion(&ds, 1.0, 0.0);
         assert_eq!(inj.pos(), (1501, 200));
         assert_eq!(inj.stats.resyncs, 1);
@@ -858,6 +1147,25 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    /// 连推两下：Windows 钩子报的坐标越过屏边几个像素，一直推着也只算一下
+    #[test]
+    fn double_push_with_overshooting_hook_coordinates() {
+        let _g = GAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        *hub.displays_at.lock().unwrap() = None;
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "mac".into() }]);
+        hub.set_switch(SwitchCfg { edge: crate::switch::EdgeMode::Double, ..Default::default() });
+        for i in 0..10 {
+            assert!(!hub.on_motion(-8 - i, 500, -8.0, 0.0), "一直推着不该过去（第 {i} 下）");
+        }
+        assert!(!hub.grabbed());
+        assert!(!hub.on_motion(20, 500, 20.0, 0.0));
+        assert!(hub.on_motion(-10, 500, -30.0, 0.0), "退回来再推一下就过");
+        assert!(hub.grabbed());
     }
 
     #[test]

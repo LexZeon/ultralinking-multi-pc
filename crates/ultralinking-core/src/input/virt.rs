@@ -48,6 +48,17 @@ pub struct Virtual {
     pub dragging: Mutex<Option<Vec<std::path::PathBuf>>>,
     /// 本机发起的系统拖放：左键按下开始，松开放下，Esc 取消
     source: Mutex<Option<(Vec<std::path::PathBuf>, DragDone, bool)>>,
+    /// 模拟系统的显示器变化通知；display_events=false 时模拟不会通知的系统
+    changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 模拟接着但没启用的显示器；启用后挪进 displays
+    pub idle: Mutex<Vec<Display>>,
+    pub display_events: std::sync::atomic::AtomicBool,
+    /// 模拟本机多久没碰键鼠（毫秒）
+    pub idle_time: std::sync::atomic::AtomicU64,
+    /// 模拟锁屏状态（lock_screen 会把它设成 true）
+    pub locked: std::sync::atomic::AtomicBool,
+    /// 保持唤醒现在有没有拿着
+    pub awake: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Virtual {
@@ -81,7 +92,13 @@ impl Virtual {
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
             links: Mutex::default(),
+            changed: Mutex::default(),
+            idle: Mutex::default(),
+            display_events: std::sync::atomic::AtomicBool::new(true),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
+            idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
+            locked: std::sync::atomic::AtomicBool::new(false),
+            awake: Arc::default(),
         }
     }
 
@@ -97,8 +114,32 @@ impl Virtual {
         self.log.lock().unwrap().clear();
     }
 
+    /// 换一套显示器，像真系统那样随后发「显示器变了」的通知
     pub fn set_displays(&self, d: Vec<Display>) {
+        self.set_displays_quietly(d);
+        self.notify_displays();
+    }
+
+    /// 换一套显示器，但系统不通知（只有轮询或复查能发现）
+    pub fn set_displays_quietly(&self, d: Vec<Display>) {
         *self.displays.lock().unwrap() = d;
+    }
+
+    fn notify_displays(&self) {
+        if self.display_events.load(std::sync::atomic::Ordering::Relaxed) {
+            self.fire_displays_changed();
+        }
+    }
+
+    /// 测试用：像系统那样通知「显示器变了」（要先 watch 开着）
+    pub fn fire_displays_changed(&self) -> bool {
+        match self.changed.lock().unwrap().clone() {
+            Some(f) => {
+                f();
+                true
+            }
+            None => false,
+        }
     }
 
     /// 测试用：模拟本机用户动鼠标
@@ -172,6 +213,7 @@ impl Platform for Virtual {
         let (gone, keep): (Vec<Display>, Vec<Display>) = ds.drain(..).partition(|d| ids.contains(&d.id));
         *ds = keep;
         self.detached.lock().unwrap().extend(gone);
+        self.notify_displays();
         Ok(())
     }
     fn ddc_input(&self, id: &str) -> Option<u16> {
@@ -183,6 +225,39 @@ impl Platform for Virtual {
     }
     fn can_read_input(&self) -> bool {
         true
+    }
+    fn idle_monitors(&self) -> Vec<super::IdleMonitor> {
+        self.idle.lock().unwrap().iter().map(|d| super::IdleMonitor { name: d.name.clone(), link: None }).collect()
+    }
+    fn enable_idle_monitors(&self) -> Result<(), String> {
+        let back: Vec<Display> = self.idle.lock().unwrap().drain(..).collect();
+        self.displays.lock().unwrap().extend(back);
+        self.notify_displays();
+        Ok(())
+    }
+    fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+        *self.changed.lock().unwrap() = Some(changed);
+        self.display_events.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn idle_ms(&self) -> Option<u64> {
+        Some(self.idle_time.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn screen_locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn lock_screen(&self) -> bool {
+        self.locked.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        struct Held(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.awake.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(Held(self.awake.clone())))
     }
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         self.links.lock().unwrap().get(id).copied()
@@ -197,6 +272,7 @@ impl Platform for Virtual {
     fn restore_displays(&self) -> Result<(), String> {
         let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
         self.displays.lock().unwrap().extend(back);
+        self.notify_displays();
         Ok(())
     }
     fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {

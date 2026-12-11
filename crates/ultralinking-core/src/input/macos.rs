@@ -450,47 +450,75 @@ fn reset_own_accessibility() {
     let _ = std::process::Command::new("/usr/bin/tccutil").args(["reset", "Accessibility", &id]).status();
 }
 
+pub(super) fn list_displays() -> Vec<Display> {
+    let mut ids = [0u32; 16];
+    let mut n = 0u32;
+    if unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) } != 0 {
+        return vec![];
+    }
+    let main = unsafe { CGMainDisplayID() };
+    let mut list: Vec<u32> = ids[..n as usize].to_vec();
+    list.sort_by_key(|&d| d != main);
+    let mut ext = 0;
+    let screen_names = screen_names();
+    list.into_iter()
+        .map(|d| unsafe {
+            let b = CGDisplayBounds(d);
+            let mm = CGDisplayScreenSize(d);
+            let builtin = CGDisplayIsBuiltin(d) != 0;
+            let name = match screen_names.get(&d) {
+                Some(n) if !n.is_empty() => n.clone(),
+                _ if builtin => "Built-in Display".to_string(),
+                _ => {
+                    ext += 1;
+                    format!("Display {ext}")
+                }
+            };
+            Display {
+                id: d.to_string(),
+                name,
+                width: b.size.width.round() as u32,
+                height: b.size.height.round() as u32,
+                x: b.origin.x.round() as i32,
+                y: b.origin.y.round() as i32,
+                physical_mm: [mm.width.round() as u32, mm.height.round() as u32],
+                scale: 1.0,
+            }
+        })
+        .collect()
+}
+
 impl Platform for Mac {
     fn os(&self) -> &'static str {
         "macos"
     }
 
     fn displays(&self) -> Vec<Display> {
-        let mut ids = [0u32; 16];
-        let mut n = 0u32;
-        if unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) } != 0 {
-            return vec![];
-        }
-        let main = unsafe { CGMainDisplayID() };
-        let mut list: Vec<u32> = ids[..n as usize].to_vec();
-        list.sort_by_key(|&d| d != main);
-        let mut ext = 0;
-        let screen_names = screen_names();
-        list.into_iter()
-            .map(|d| unsafe {
-                let b = CGDisplayBounds(d);
-                let mm = CGDisplayScreenSize(d);
-                let builtin = CGDisplayIsBuiltin(d) != 0;
-                let name = match screen_names.get(&d) {
-                    Some(n) if !n.is_empty() => n.clone(),
-                    _ if builtin => "Built-in Display".to_string(),
-                    _ => {
-                        ext += 1;
-                        format!("Display {ext}")
-                    }
-                };
-                Display {
-                    id: d.to_string(),
-                    name,
-                    width: b.size.width.round() as u32,
-                    height: b.size.height.round() as u32,
-                    x: b.origin.x.round() as i32,
-                    y: b.origin.y.round() as i32,
-                    physical_mm: [mm.width.round() as u32, mm.height.round() as u32],
-                    scale: 1.0,
-                }
-            })
-            .collect()
+        list_displays()
+    }
+
+    fn can_read_input(&self) -> bool {
+        super::mac_ddc::available()
+    }
+
+    fn ddc_input(&self, id: &str) -> Option<u16> {
+        super::mac_ddc::read_vcp(id, 0x60).map(|(cur, _)| cur)
+    }
+
+    fn ddc_set_input(&self, id: &str, code: u16) -> bool {
+        super::mac_ddc::write_vcp(id, 0x60, code)
+    }
+
+    fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
+        super::mac_ddc::link(id)
+    }
+
+    fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+        watch_displays(changed)
+    }
+
+    fn monitor_diag(&self) -> Vec<String> {
+        super::mac_ddc::describe()
     }
 
     fn trusted(&self, prompt: bool) -> bool {
@@ -855,4 +883,38 @@ mod tis {
             }
         }
     }
+}
+
+// —— 显示器变化的系统通知 ——
+// CGDisplayRegisterReconfigurationCallback：插拔、改分辨率/缩放/排列、镜像、睡醒都会调（一次变化前后各调几次）。
+// 回调从主线程的运行循环里来，所以只在 .app 里（有 NSApplication 在跑）才算数；命令行测试时引擎照旧轮询，
+// 引擎发现轮询比通知先看到变化时也会自己退回轮询
+
+type ReconfigCb = extern "C" fn(u32, u32, *mut c_void);
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGDisplayRegisterReconfigurationCallback(cb: ReconfigCb, user: *mut c_void) -> i32;
+}
+
+static DISPLAY_CHANGED: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+extern "C" fn on_reconfig(_display: u32, flags: u32, _user: *mut c_void) {
+    // 1 = kCGDisplayBeginConfigurationFlag：还没改完，等改完那次
+    if flags & 1 != 0 {
+        return;
+    }
+    super::mac_ddc::invalidate();
+    if let Some(f) = DISPLAY_CHANGED.get() {
+        f();
+    }
+}
+
+fn watch_displays(changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+    if DISPLAY_CHANGED.set(changed).is_err() {
+        return true;
+    }
+    let ok = unsafe { CGDisplayRegisterReconfigurationCallback(on_reconfig, std::ptr::null_mut()) } == 0;
+    // 不在 .app 里（没有主运行循环）收不到回调
+    ok && std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
 }
