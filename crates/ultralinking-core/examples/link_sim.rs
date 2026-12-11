@@ -438,6 +438,11 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
         eprintln!("B controlledBy={} loop={}", bs["controlledBy"], bs["loop"]);
         let moves: Vec<_> = b.v.timed_log().iter().filter_map(|(t, e)| matches!(e, Injected::Move { .. }).then(|| t.duration_since(start).as_secs_f64())).collect();
         eprintln!("B moves: {} last at {:.2}s", moves.len(), moves.last().copied().unwrap_or(0.0));
+        for (n, o) in [(&a, "B"), (&b, "A")] {
+            let v = n.h.probe(o, 1000, false).await.unwrap();
+            let p: Vec<_> = v["paths"].as_array().map(|a| a.iter().map(|p| format!("{}#{} main={} p50={}", p["via"], p["conn"], p["main"], p["p50"])).collect()).unwrap_or_default();
+            eprintln!("probe → {o}: {p:?}");
+        }
     }
     let log = b.v.timed_log();
     let mut lat: Vec<f64> = Vec::new();
@@ -458,6 +463,17 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
         }
         last_t = *t;
         done = s + 1;
+    }
+    if std::env::var("SIM_DEBUG").is_ok() {
+        // 每 5 秒一段的中位延迟
+        let mut seg: Vec<Vec<f64>> = vec![Vec::new(); (secs / 5.0).ceil() as usize + 1];
+        for (j, l) in lat.iter().enumerate() {
+            let w = (sent[j].duration_since(start).as_secs_f64() / 5.0) as usize;
+            let k = w.min(seg.len() - 1);
+            seg[k].push(*l);
+        }
+        let med: Vec<String> = seg.iter_mut().map(|v| format!("{:.0}", pct(v, 0.5))).collect();
+        eprintln!("p50 per 5 s: {}", med.join(" "));
     }
     let n = sent.len() as i64;
     let lp = serde_json::to_value(b.h.status()).unwrap()["loop"].clone();

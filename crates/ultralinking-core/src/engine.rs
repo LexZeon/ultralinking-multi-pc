@@ -2920,6 +2920,11 @@ impl Engine {
             self.notify(Notice::Devices);
         }
         if self.sessions.get(&peer) != Some(&conn) {
+            // 换路的那一瞬间，对方还在把这条当主连接发鼠标位移：按这条连接自己的序号用上（只有这一份，不会重复），
+            // 不然这几下移动就丢了，光标会差几个像素
+            if let (Msg::Mv { s, x, y, .. }, true) = (&msg, self.standby.get(&peer) == Some(&conn)) {
+                self.on_mv(conn, *s, *x, *y, MvPath::Tcp);
+            }
             return;
         }
         match msg {
