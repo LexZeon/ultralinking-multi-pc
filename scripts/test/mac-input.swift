@@ -1,5 +1,5 @@
 // 真机测试：在 Mac 上发「像真人一样」的点击和按键（不带 UltraLinking 标记，事件 tap 当成本机真键鼠）。
-// 用法：swift scripts/test/mac-input.swift click <x> <y>   |   swift scripts/test/mac-input.swift type <小写字母>
+// 用法：swift scripts/test/mac-input.swift click <x> <y> | type <小写字母> | cmdq
 // 需要运行它的终端有「辅助功能」权限，否则事件会被系统丢掉（脚本会打印 trusted=false）。
 import ApplicationServices
 import Foundation
@@ -29,6 +29,17 @@ if a.count >= 4, a[1] == "click", let x = Double(a[2]), let y = Double(a[3]) {
     }
     sleepMs(300)
     print("typed \(a[2])")
+} else if a.count >= 2, a[1] == "cmdq" {
+    // ⌘Q：退出最前面的应用（只用来关我们自己的测试窗口，先 click 进它）
+    let q = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: true)!
+    q.flags = .maskCommand
+    q.post(tap: .cghidEventTap)
+    sleepMs(30)
+    let u = CGEvent(keyboardEventSource: src, virtualKey: 12, keyDown: false)!
+    u.flags = .maskCommand
+    u.post(tap: .cghidEventTap)
+    sleepMs(300)
+    print("sent cmd+q")
 } else {
     print("usage: click <x> <y> | type <letters>")
 }
