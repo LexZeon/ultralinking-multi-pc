@@ -1,7 +1,8 @@
 // 真机测试：在 Mac 上发「像真人一样」的点击和按键（不带 UltraLinking 标记，事件 tap 当成本机真键鼠）。
-// 用法：swift scripts/test/mac-input.swift click <x> <y> | type <小写字母> | cmdq
+// 用法：swift scripts/test/mac-input.swift click <x> <y> | type <小写字母> | cmdq | input [id]
 // 需要运行它的终端有「辅助功能」权限，否则事件会被系统丢掉（脚本会打印 trusted=false）。
 import ApplicationServices
+import Carbon
 import Foundation
 
 let a = CommandLine.arguments
@@ -40,6 +41,19 @@ if a.count >= 4, a[1] == "click", let x = Double(a[2]), let y = Double(a[3]) {
     u.post(tap: .cghidEventTap)
     sleepMs(300)
     print("sent cmd+q")
+} else if a.count >= 2, a[1] == "input" {
+    // input：打印当前输入源 id；input <id>：切到那个输入源（测试前切 com.apple.keylayout.ABC，测完切回原来的）
+    let cur = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+    let id = Unmanaged<CFString>.fromOpaque(TISGetInputSourceProperty(cur, kTISPropertyInputSourceID)).takeUnretainedValue() as String
+    print("current \(id)")
+    if a.count >= 3 {
+        let f = [kTISPropertyInputSourceID as String: a[2]] as CFDictionary
+        if let list = TISCreateInputSourceList(f, false)?.takeRetainedValue() as? [TISInputSource], let src = list.first {
+            print("select \(a[2]) -> \(TISSelectInputSource(src))")
+        } else {
+            print("no input source \(a[2])")
+        }
+    }
 } else {
     print("usage: click <x> <y> | type <letters>")
 }
