@@ -897,7 +897,20 @@ struct ProbeRun {
     frames: u32,
     frame_bytes: u64,
     ticks: u32,
+    /// 时间线（毫秒，从测量开始算）：主连接什么时候换了路，哪些包慢（> 100ms），方便看慢在哪一刻
+    t0: u64,
+    mains: Vec<(f32, &'static str)>,
+    slow: Vec<(f32, &'static str, f32)>,
     reply: tokio::sync::oneshot::Sender<serde_json::Value>,
+}
+
+impl ProbeRun {
+    fn note_slow(&mut self, t: u64, via: &'static str, ms: f32) {
+        if ms > 100.0 && self.slow.len() < 300 {
+            let at = (t & !PROBE_BIT).saturating_sub(self.t0) as f32 / 1000.0;
+            self.slow.push(((at * 10.0).round() / 10.0, via, (ms * 10.0).round() / 10.0));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1394,6 +1407,7 @@ impl Engine {
                     if let Some(e) = p.paths.get_mut(&(conn | UDP_KEY)) {
                         e.2.push(ms);
                     }
+                    p.note_slow(t, "udp", ms);
                     let b = p.best.entry(t).or_insert(ms);
                     *b = b.min(ms);
                 }
@@ -1420,7 +1434,7 @@ impl Engine {
                 self.watch(peer.clone(), d.clone(), Want { max_w: 2560, max_h: 1600, fps: 30, region: None });
             }
         }
-        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), bt: HashMap::new(), bt_ticks: Vec::new(), watch: display, frames: 0, frame_bytes: 0, ticks: 0, reply });
+        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), bt: HashMap::new(), bt_ticks: Vec::new(), watch: display, frames: 0, frame_bytes: 0, ticks: 0, t0: self.epoch.elapsed().as_micros() as u64, mains: Vec::new(), slow: Vec::new(), reply });
         let ev = self.ev_tx.clone();
         tokio::spawn(async move {
             // 20ms 一个：5ms 一个（每秒几百包）会让正在用的鼠标卡（2026-12-11 真机上遇到过）
@@ -1443,6 +1457,15 @@ impl Engine {
         let Some(p) = self.probe.as_mut() else { return };
         let t = self.epoch.elapsed().as_micros() as u64 | PROBE_BIT;
         p.ticks += 1;
+        let via: &'static str = match self.sessions.get(&p.peer).and_then(|c| self.conns.get(c)) {
+            Some(c) if c.via.is_bluetooth() => "bluetooth",
+            Some(_) => "lan",
+            None => "none",
+        };
+        if p.mains.last().map(|m| m.1) != Some(via) {
+            let at = (t & !PROBE_BIT).saturating_sub(p.t0) as f32 / 1000.0;
+            p.mains.push(((at * 10.0).round() / 10.0, via));
+        }
         for cid in [self.sessions.get(&p.peer), self.standby.get(&p.peer)].into_iter().flatten() {
             let Some(c) = self.conns.get(cid) else { continue };
             // 蓝牙一秒只传得动几十个小包：每 40ms 测一次，不然测的是自己堆出来的队列
@@ -1507,7 +1530,7 @@ impl Engine {
         let watch = p.watch.as_ref().map(|d| serde_json::json!({ "display": d, "frames": p.frames, "mb": (p.frame_bytes as f64 / 1e5).round() / 10.0 }));
         let mut best: Vec<f32> = p.best.into_values().collect();
         let best = summary(&mut best, sent);
-        let _ = p.reply.send(serde_json::json!({ "ok": true, "peer": p.peer, "paths": paths, "best": best, "race": race, "watch": watch, "btRace": self.bt_race, "loop": self.loop_stats, "inject": self.injector.stats }));
+        let _ = p.reply.send(serde_json::json!({ "ok": true, "peer": p.peer, "paths": paths, "best": best, "race": race, "watch": watch, "timeline": { "mains": p.mains, "slow": p.slow }, "btRace": self.bt_race, "loop": self.loop_stats, "inject": self.injector.stats }));
     }
 
     /// 处理一个事件，顺便记下慢的（只在超过 4ms 时才格式化名字）
@@ -3398,6 +3421,7 @@ impl Engine {
                     if let Some(e) = p.paths.get_mut(&conn) {
                         e.2.push(ms);
                     }
+                    p.note_slow(t, if c.via.is_bluetooth() { "bluetooth" } else { "lan" }, ms);
                     if c.via.is_bluetooth() {
                         p.bt.insert(t, ms);
                     }
