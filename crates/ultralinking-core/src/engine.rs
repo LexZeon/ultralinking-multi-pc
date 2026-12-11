@@ -2811,6 +2811,10 @@ impl Engine {
             }
             let _ = conn.tx.send(self.peers_msg());
         }
+        // 刚连上（或刚装好新版重启）的电脑：这台正有人在用就马上说一声，不等下一个 20 秒
+        if conn.version >= crate::proto::VERSION_POWER && self.power_using() {
+            let _ = conn.tx.send(Msg::Power(crate::proto::PowerMsg::Active));
+        }
         if conn.version >= VERSION_SHOWING {
             if let Some(m) = self.showing_msg() {
                 let _ = conn.tx.send(m);

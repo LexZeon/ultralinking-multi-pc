@@ -100,6 +100,11 @@ impl Engine {
         }
     }
 
+    /// 本机此刻算不算有人在用（上一次每秒检查的结果）
+    pub(super) fn power_using(&self) -> bool {
+        self.power.said.is_some()
+    }
+
     pub(super) fn power_msg(&mut self, peer: String, m: PowerMsg) {
         if !self.collab {
             return;
