@@ -379,6 +379,12 @@ export async function dropFiles(dev, display, nx, ny, paths) {
   if (inTauri) return tauri.core.invoke("drop_files", { dev, display, nx, ny, paths });
   return { ok: false, error: "preview" };
 }
+// 总览：截那台电脑这块屏放进本机剪贴板
+export async function shotToClipboard(dev, display) {
+  if (inTauri) return tauri.core.invoke("shot_to_clipboard", { dev, display });
+  await new Promise((r) => setTimeout(r, 600));
+  return { ok: true, width: 3840, height: 2160 };
+}
 export async function cancelTransfer(id) {
   if (inTauri) return tauri.core.invoke("cancel_transfer", { id });
 }

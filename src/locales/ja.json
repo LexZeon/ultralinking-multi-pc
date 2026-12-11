@@ -270,5 +270,16 @@
   "settings": "設定",
   "done": "完了",
   "identifyTip": "各画面に番号を表示",
-  "resetDone": "配置を初期状態に戻しました。"
+  "resetDone": "配置を初期状態に戻しました。",
+  "shotTip": "{name} のスクリーンショットをこのコンピュータのクリップボードへ",
+  "shotScreenTip": "{name} のこの画面をクリップボードへコピー（フル解像度）",
+  "shotTaking": "{name} のスクリーンショットを撮っています…",
+  "shotDone": "{name} のスクリーンショットをコピーしました（{w} × {h}）。{mod} で貼り付け。",
+  "shotOffline": "{name} はオフラインです。",
+  "shotOld": "スクリーンショットを撮るには {name} の UltraLinking を更新してください。",
+  "shotCollabOff": "{name} で共有操作がオフです。",
+  "shotPermission": "{name} で画面収録の許可が必要です。そのコンピュータで許可してからもう一度。",
+  "shotBluetooth": "{name} は Bluetooth だけでつながっていて、スクリーンショットを送るには遅すぎます。",
+  "shotTimeout": "{name} から時間内に応答がありません。",
+  "shotFailed": "{name} のスクリーンショットを撮れませんでした。"
 }

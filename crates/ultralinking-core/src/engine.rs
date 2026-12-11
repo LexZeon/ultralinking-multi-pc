@@ -16,6 +16,9 @@ mod agent_impl;
 pub use agent_impl::{AgentCmd, AgentOp};
 #[path = "engine_files.rs"]
 mod files_impl;
+#[path = "engine_clip.rs"]
+mod clip_impl;
+use clip_impl::ClipReq;
 
 use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
@@ -67,11 +70,14 @@ pub struct Config {
     /// 模拟器用：告诉对方往这个端口发 UDP（中间隔一个模拟 Wi-Fi 的转发器）
     #[doc(hidden)]
     pub udp_announce: Option<u16>,
+    /// 测试用：用内存里的剪贴板代替系统剪贴板
+    #[doc(hidden)]
+    pub clip_board: Option<crate::clipboard::Memory>,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true, udp_announce: None }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true, udp_announce: None, clip_board: None }
     }
 }
 
@@ -132,6 +138,8 @@ pub enum Notice {
     AgentAccessRequested { dev: Option<String>, name: Option<String>, level: String, why: String },
     /// 拖放传文件的进度。incoming：本机在收（dev = 文件来自哪台）；否则是本机在总览里发给 dev 的
     Transfer { id: u64, dev: String, name: String, label: String, done: u64, total: u64, state: crate::files::State, incoming: bool, reason: String },
+    /// 截屏放进本机剪贴板：好了，或者为什么不行（offline / oldVersion / collabOff / permission / timeout …）
+    Shot { dev: String, name: String, ok: bool, reason: String, w: u32, h: u32 },
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -279,6 +287,10 @@ enum Cmd {
     DropFiles { dev: String, display: String, nx: f32, ny: f32, paths: Vec<PathBuf>, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     CancelXfer(u64),
     Transfers(tokio::sync::oneshot::Sender<serde_json::Value>),
+    /// 本机剪贴板概况；put 不为空时先写入（测试用：像人在这台电脑上复制了这些）
+    ClipInfo { put: Option<crate::clipboard::Content>, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
+    /// 截 dev 的一块屏放进本机剪贴板（save：另存一份）
+    ShotClip { dev: String, display: Option<String>, save: Option<PathBuf>, agent: bool, reply: Option<tokio::sync::oneshot::Sender<serde_json::Value>> },
 }
 
 #[derive(Clone)]
@@ -464,6 +476,20 @@ impl Handle {
         self.cmd(Cmd::Transfers(tx));
         rx
     }
+    /// 截 dev（id 或名字，本机也行）的一块屏（None = 它的光标所在的那块），全分辨率放进本机剪贴板。
+    /// save：另外存一份 PNG。回 {"ok":true,"width","height","file"} 或 {"ok":false,"error"}
+    /// agent：经本机控制接口来的（AI 助手、命令行），要有「看」的授权
+    pub fn shot_to_clipboard(&self, dev: &str, display: Option<String>, save: Option<PathBuf>, agent: bool) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::ShotClip { dev: dev.to_string(), display, save, agent, reply: Some(tx) });
+        rx
+    }
+    /// 本机剪贴板上有什么（种类、大小、图片宽高、文件）；put：先写入这些
+    pub fn clipboard_info(&self, put: Option<crate::clipboard::Content>) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::ClipInfo { put, reply: tx });
+        rx
+    }
     pub fn screen_permission(&self, prompt: bool) -> bool {
         self.screen.permitted(prompt)
     }
@@ -488,7 +514,12 @@ enum Ev {
     Failed { conn: u64, peer: Option<String>, reason: String, bt: bool },
     Msg { conn: u64, msg: Msg },
     Down { conn: u64 },
-    Clip { peer: String, text: String },
+    /// 剪贴板线程打包好的本机剪贴板，要发给 peer
+    ClipData { peer: String, data: Box<crate::proto::ClipData> },
+    /// 剪贴板写好了（tag 是截屏请求的编号）
+    ClipWritten { tag: u64, res: Result<(), String> },
+    /// 本机截好了一块屏（for_peer：替别的电脑截的）
+    ShotFile { req: u64, for_peer: Option<String>, res: Result<(PathBuf, u32, u32, String), String> },
     Fetched { peer: String, text: String },
     /// 剪贴板已经换好：按粘贴键
     PasteKeys { mac: bool },
@@ -517,11 +548,13 @@ fn ev_kind(ev: &Ev) -> &'static str {
             Msg::Watch { .. } | Msg::Unwatch { .. } | Msg::FrameAck { .. } => "msg.watch",
             Msg::Displays(_) => "msg.displays",
             Msg::Layout { .. } => "msg.layout",
-            Msg::Clipboard { .. } => "msg.clipboard",
+            Msg::Clipboard { .. } | Msg::Clip(_) => "msg.clipboard",
             _ => "msg",
         },
         Ev::Down { .. } => "down",
-        Ev::Clip { .. } => "clip",
+        Ev::ClipData { .. } => "clip",
+        Ev::ClipWritten { .. } => "clipWritten",
+        Ev::ShotFile { .. } => "shotFile",
         Ev::Fetched { .. } => "fetched",
         Ev::PasteKeys { .. } => "paste",
         Ev::Udp { .. } => "udp",
@@ -653,15 +686,6 @@ struct PairState {
     tried_bt: bool,
 }
 
-enum ClipReq {
-    Read { peer: String },
-    Set(String),
-    /// 读给 AI 助手（peer 为空 = 本机的助手要）
-    Fetch { peer: String },
-    /// 粘贴一段文字：临时换剪贴板、按粘贴键、再换回原来的
-    Paste { text: String, mac: bool },
-}
-
 struct Engine {
     cfg: Config,
     me: DeviceInfo,
@@ -725,6 +749,8 @@ struct Engine {
     clip: Option<std::sync::mpsc::Sender<ClipReq>>,
     /// 每台电脑已知的剪贴板内容（哈希），没变就不重复发
     clip_known: HashMap<String, u64>,
+    /// 正在取的剪贴板内容、等着的截屏
+    clipst: clip_impl::ClipState,
     epoch: Instant,
     discovery: Option<discovery::Discovery>,
 
@@ -950,7 +976,6 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let trusted = store.peers().into_iter().map(|p| (p.id.clone(), p)).collect();
 
     let shared = Arc::new(Mutex::new(Shared::default()));
-    let clip = cfg.clipboard.then(|| clipboard_thread(ev_tx.clone()));
     let injector = Injector::new(cfg.platform.clone());
     let (platform, control, control_home, dir, scr) = (cfg.platform.clone(), cfg.control, cfg.control_home, cfg.dir.clone(), cfg.screen.clone());
     let mut e = Engine {
@@ -993,8 +1018,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         click_said: None,
         park: None,
         pairing: None,
-        clip,
+        clip: None,
         clip_known: HashMap::new(),
+        clipst: Default::default(),
         epoch: Instant::now(),
         discovery: None,
         streams: HashMap::new(),
@@ -1075,6 +1101,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     e.ensure_input(false);
     e.start_monitor_watch();
     e.files_sync_trusted();
+    if e.cfg.clipboard {
+        e.clip = Some(clip_impl::clipboard_thread(e.ev_tx.clone(), e.clip_ctx()));
+    }
     {
         let d = e.cfg.dir.clone();
         std::thread::spawn(move || crate::files::cleanup(&d));
@@ -1089,64 +1118,6 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         }
     }
     Ok(h)
-}
-
-fn clipboard_thread(ev: UnboundedSender<Ev>) -> std::sync::mpsc::Sender<ClipReq> {
-    let (tx, rx) = std::sync::mpsc::channel::<ClipReq>();
-    let _ = std::thread::Builder::new().name("ulpc-clipboard".into()).spawn(move || {
-        let mut cb = None;
-        while let Ok(req) = rx.recv() {
-            if cb.is_none() {
-                cb = arboard::Clipboard::new().ok();
-            }
-            let Some(c) = cb.as_mut() else { continue };
-            match req {
-                ClipReq::Read { peer } => {
-                    if let Ok(text) = c.get_text() {
-                        if text.len() <= net::MAX_MSG / 2 && ev.send(Ev::Clip { peer, text }).is_err() {
-                            break;
-                        }
-                    }
-                }
-                ClipReq::Set(t) => {
-                    if c.set_text(t).is_err() {
-                        cb = None; // 下次重建（Windows 上剪贴板偶尔被别的程序占着）
-                    }
-                }
-                ClipReq::Fetch { peer } => {
-                    let mut text = c.get_text().unwrap_or_default();
-                    if text.len() > net::MAX_MSG / 2 {
-                        let mut cut = net::MAX_MSG / 2;
-                        while !text.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        text.truncate(cut);
-                    }
-                    if ev.send(Ev::Fetched { peer, text }).is_err() {
-                        break;
-                    }
-                }
-                ClipReq::Paste { text, mac } => {
-                    let old = c.get_text().ok();
-                    if c.set_text(text.clone()).is_err() {
-                        cb = None;
-                        continue;
-                    }
-                    if ev.send(Ev::PasteKeys { mac }).is_err() {
-                        break;
-                    }
-                    // 等目标程序读完再换回原来的内容（有的程序粘贴时才异步去读）
-                    std::thread::sleep(Duration::from_millis(1500));
-                    if let Some(old) = old {
-                        if c.get_text().ok().as_deref() == Some(text.as_str()) {
-                            let _ = c.set_text(old);
-                        }
-                    }
-                }
-            }
-        }
-    });
-    tx
 }
 
 impl Engine {
@@ -1851,15 +1822,9 @@ impl Engine {
                 self.injector.key(0x19, false);
                 self.injector.key(m, false);
             }
-            Ev::Clip { peer, text } => {
-                if text.len() > BT_CLIP_MAX && self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
-                    return;
-                }
-                let h = text_hash(&text);
-                if self.clip_known.get(&peer) != Some(&h) && self.send(&peer, Msg::Clipboard { text }) {
-                    self.clip_known.insert(peer, h);
-                }
-            }
+            Ev::ClipData { peer, data } => self.on_clip_data(peer, *data),
+            Ev::ClipWritten { tag, res } => self.on_clip_written(tag, res),
+            Ev::ShotFile { req, for_peer, res } => self.on_shot_file(req, for_peer, res),
         }
         self.publish();
     }
@@ -2201,6 +2166,7 @@ impl Engine {
         let now = Instant::now();
         let t = Instant::now();
         self.agent_tick();
+        self.clip_tick();
         self.loop_stats.record("tick.agent", t);
         self.check_handoff();
         self.files_sync_trusted();
@@ -2352,6 +2318,19 @@ impl Engine {
                 let _ = reply.send(r);
             }
             Cmd::CancelXfer(id) => self.cancel_xfer(id, None),
+            Cmd::ShotClip { dev, display, save, agent, reply } => self.shot_clip(dev, display, save, agent, reply),
+            Cmd::ClipInfo { put, reply } => match &self.clip {
+                Some(c) => {
+                    if let Some(content) = put {
+                        let sum = content.sum();
+                        let _ = c.send(ClipReq::Write { content, parts: vec![], sum, guard: None, tag: 0 });
+                    }
+                    let _ = c.send(ClipReq::Info(reply));
+                }
+                None => {
+                    let _ = reply.send(serde_json::json!({ "ok": false, "error": "noClipboard" }));
+                }
+            },
             Cmd::Transfers(reply) => {
                 let _ = reply.send(self.transfers());
             }
@@ -2983,6 +2962,7 @@ impl Engine {
                 }
             }
             Msg::PermRequest { kind } => self.request_local(&kind, Some(peer)),
+            Msg::Clip(m) => self.on_clip_msg(peer, m),
             Msg::Clipboard { text } => {
                 // 协同关着时不让别的电脑改本机剪贴板
                 if !self.collab {

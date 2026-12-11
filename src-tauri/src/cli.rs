@@ -18,6 +18,9 @@
 //!   ultralinking perms                   每台电脑缺哪些系统权限（辅助功能、屏幕录制、防火墙）
 //!   ultralinking perm request <id> <kind> 让那台电脑弹出这一项的授权（那台前的人点允许）
 //!   ultralinking release                 键鼠回到本机（和 Ctrl+Alt+Esc 一样）
+//!   ultralinking shot <id|名字> [屏] [--out 文件.png]   截那台（或本机）的一块屏，全分辨率放进本机剪贴板（要有「看」的授权）
+//!   ultralinking clipboard               本机剪贴板上现在有什么（种类、大小、图片宽高、文件）
+//!   ultralinking clipboard put [--text T] [--html 文件] [--rtf 文件] [--png 文件] [--files 路径…]   测试：像在本机复制了这些
 //!   ultralinking forget <id>             忘掉一台电脑
 //!   ultralinking test push <side>        测试：假装光标从本机某条边推出去
 //!   ultralinking test move <dx> <dy>     测试：键鼠在别的电脑上时假装鼠标移动
@@ -75,6 +78,13 @@ fn usage() -> i32 {
 }
 
 /// 发给正在运行的程序，打印回复
+/// 相对路径按当前目录补全（程序的工作目录不一样）
+fn abs(p: &str) -> String {
+    let pb = PathBuf::from(p);
+    let full = if pb.is_absolute() { pb } else { std::env::current_dir().map(|d| d.join(&pb)).unwrap_or(pb) };
+    full.to_string_lossy().to_string()
+}
+
 fn live(cmd: &str, args: serde_json::Value) -> i32 {
     let Some(dir) = config_dir() else { return 1 };
     match ultralinking_core::control::request(&dir, cmd, args) {
@@ -302,6 +312,34 @@ pub fn main(args: &[String]) -> i32 {
                 }
             }
             live("send", serde_json::json!({ "id": id, "paths": paths, "nx": at.0, "ny": at.1, "screen": screen }))
+        }
+        // 截那台电脑的一块屏放进本机剪贴板（总览大图上的「复制截图」）
+        ["shot", id, rest @ ..] => {
+            let (mut screen, mut out) = (String::new(), String::new());
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match *a {
+                    "--out" => out = it.next().map(|p| abs(p)).unwrap_or_default(),
+                    s => screen = s.to_string(),
+                }
+            }
+            live("shot", serde_json::json!({ "id": id, "screen": screen, "out": out }))
+        }
+        ["clipboard"] => live("clipboard", serde_json::json!({})),
+        ["clipboard", "put", rest @ ..] => {
+            let mut put = serde_json::json!({});
+            let mut files = Vec::new();
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match *a {
+                    "--text" => put["text"] = it.next().copied().unwrap_or("").into(),
+                    k @ ("--html" | "--rtf" | "--png") => put[&k[2..]] = it.next().map(|p| abs(p)).unwrap_or_default().into(),
+                    "--files" => files.extend(it.by_ref().map(|p| abs(p))),
+                    _ => {}
+                }
+            }
+            put["files"] = files.into();
+            live("clipboard", serde_json::json!({ "put": put }))
         }
         ["transfers"] => live("transfers", serde_json::json!({})),
         ["transfer", "cancel", id] => live("cancelTransfer", serde_json::json!({ "id": id.parse::<u64>().unwrap_or(0) })),

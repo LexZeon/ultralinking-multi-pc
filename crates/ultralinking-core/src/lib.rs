@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod bluetooth;
+pub mod clipboard;
 pub mod control;
 pub mod discovery;
 pub mod engine;
