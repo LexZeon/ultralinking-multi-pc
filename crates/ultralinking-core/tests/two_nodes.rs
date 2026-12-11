@@ -1003,7 +1003,7 @@ async fn keyboard_follows_the_mouse_that_clicked() {
     assert!(!ha.on_button(0, true), "本机点击不能被吞");
     ha.on_button(0, false);
     until("B 的键盘跟到 A", || b.h.status().keyboard.as_deref() == Some(aid.as_str())).await;
-    until("A 知道键盘来自 B", || a.h.status().controlled_by.as_deref() == Some(bid.as_str())).await;
+    assert!(a.h.status().controlled_by.is_none(), "只交键盘：A 不算被 B 控制");
     assert!(!hb.on_key(0xE1, false), "跟过去之前按着的键，松开还给 B");
     assert!(b.h.status().focus.is_none(), "B 的鼠标还在 B");
     a.v.clear_log();
@@ -1025,7 +1025,6 @@ async fn keyboard_follows_the_mouse_that_clicked() {
     assert!(!hb.on_button(0, true));
     hb.on_button(0, false);
     until("键盘回到 B", || b.h.status().keyboard.is_none()).await;
-    until("A 不再被控制", || a.h.status().controlled_by.is_none()).await;
     assert!(!hb.on_key(0x04, true), "回来后 B 的键给 B 自己");
     hb.on_key(0x04, false);
 
@@ -1100,4 +1099,65 @@ async fn shared_monitor_showing_is_detected() {
     until("B 不再被当成显示别人", || elsewhere(&b, &bid).is_empty() && elsewhere(&a, &bid).is_empty()).await;
     a.h.shutdown();
     b.h.shutdown();
+}
+
+/// 用户报的：W 的鼠标越边到 M 上、M 的键盘之前跟去了 W。用 W 的鼠标在 M 上点一下，M 的键盘必须打在 M 上；
+/// 第三台 L 的键盘也跟到 M。只交键盘时不能把正在 M 上的 W 的鼠标挤走
+#[tokio::test(flavor = "multi_thread")]
+async fn keyboard_goes_where_the_last_click_was_from_any_mouse() {
+    let w = node("W", tmpdir("kcw"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let m = node_os("M", tmpdir("kcm"), vec![disp("1", 1920, 1080, 0, 0, 1.0)], "macos").await;
+    let l = node("L", tmpdir("kcl"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (wid, mid, lid) = (w.h.status().id, m.h.status().id, l.h.status().id);
+    pair(&w, &m).await;
+    pair(&w, &l).await;
+    introduce(&m, &l);
+    for (n, ids) in [(&w, [&mid, &lid]), (&m, [&wid, &lid]), (&l, [&wid, &mid])] {
+        until("全部连上", || ids.iter().all(|id| online(n, id))).await;
+    }
+    // W | M | L
+    w.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":1920,"y":0},{"id":lid,"x":3840,"y":0}],"links":{"disabled":[]}}));
+    for n in [&m, &l] {
+        until("排列同步", || n.h.layout().is_some_and(|x| x["devices"][2]["x"] == 3840)).await;
+    }
+    let (hw, hm, hl) = (w.v.hub().unwrap(), m.v.hub().unwrap(), l.v.hub().unwrap());
+    // 1. W 的鼠标在 W 上点：M、L 的键盘都跟到 W（L 和 W 不挨着也跟）
+    hw.on_button(0, true);
+    hw.on_button(0, false);
+    until("M 的键盘跟到 W", || m.h.status().keyboard.as_deref() == Some(wid.as_str())).await;
+    until("L 的键盘跟到 W", || l.h.status().keyboard.as_deref() == Some(wid.as_str())).await;
+    // 2. W 的鼠标越边到 M：指针到了 M，M 的键盘回 M
+    until("W 推到 M", || {
+        hw.on_motion(1919, 500, 5.0, 0.0);
+        hw.grabbed()
+    })
+    .await;
+    until("M 被 W 控制", || m.h.status().controlled_by.as_deref() == Some(wid.as_str())).await;
+    until("M 的键盘回 M", || m.h.status().keyboard.is_none()).await;
+    // 3. 用 W 的鼠标在 M 的界面上点一下：M 的键盘打在 M；L 的键盘跟到 M
+    hw.on_button(0, true);
+    hw.on_button(0, false);
+    until("L 的键盘跟到 M", || l.h.status().keyboard.as_deref() == Some(mid.as_str())).await;
+    assert!(!hm.on_key(0x04, true), "M 的键盘打在 M 上");
+    hm.on_key(0x04, false);
+    assert!(m.h.status().keyboard.is_none());
+    // L 的键打进 M，W 的鼠标还在 M 上（没被挤走）
+    m.v.clear_log();
+    assert!(hl.on_key(0x05, true));
+    hl.on_key(0x05, false);
+    until("M 收到 L 的键", || m.v.log().contains(&Injected::Key { hid: 0x05, down: true })).await;
+    assert_eq!(m.h.status().controlled_by.as_deref(), Some(wid.as_str()), "W 的鼠标还在 M 上");
+    assert_eq!(w.h.status().focus.as_deref(), Some(mid.as_str()));
+    // W 自己的键盘跟着 W 的鼠标在 M 上
+    hw.on_key(0x06, true);
+    hw.on_key(0x06, false);
+    until("M 收到 W 的键", || m.v.log().contains(&Injected::Key { hid: 0x06, down: true })).await;
+    // 4. L 的鼠标在 L 上点：M 的键盘跟到 L；W 的键盘跟着 W 的鼠标，不动
+    hl.on_button(0, true);
+    hl.on_button(0, false);
+    until("L 的键盘回 L", || l.h.status().keyboard.is_none()).await;
+    until("M 的键盘跟到 L", || m.h.status().keyboard.as_deref() == Some(lid.as_str())).await;
+    assert_eq!(w.h.status().focus.as_deref(), Some(mid.as_str()));
+    assert!(w.h.status().keyboard.is_none());
+    assert!(!hl.on_key(0x07, true), "L 的键盘打在 L 上");
 }

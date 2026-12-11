@@ -17,7 +17,7 @@ pub use agent_impl::{AgentCmd, AgentOp};
 #[path = "engine_files.rs"]
 mod files_impl;
 
-use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_PERMS, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
+use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -682,6 +682,8 @@ struct Engine {
     controlled_by: Option<String>,
     /// 本机键盘跟去了哪台（那台的人刚用它自己的鼠标点过；本机鼠标留在本机）
     kb_to: Option<String>,
+    /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管）
+    kb_from: HashSet<String>,
     /// 上次告诉别的电脑「这台刚点过」的时间：连点时不重复发
     click_said: Option<Instant>,
     /// 键鼠交出去以后本机光标该停在的位置（交出后第一次 tick 记下）。光标离开这里 = 冻结失效了
@@ -930,6 +932,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         focus: Focus::Local,
         controlled_by: None,
         kb_to: None,
+        kb_from: HashSet::new(),
         click_said: None,
         park: None,
         pairing: None,
@@ -1875,6 +1878,9 @@ impl Engine {
     }
 
     fn lost_peer(&mut self, peer: &str) {
+        if self.kb_from.remove(peer) {
+            self.injector.release_keys();
+        }
         if self.kb_to.as_deref() == Some(peer) {
             self.kb_to = None;
             self.hub.set_kb_follow(false);
@@ -1917,18 +1923,35 @@ impl Engine {
                 self.send(&old, Msg::Reject);
             }
         }
-        // 自己正在控制别人时被接管：先把自己的键鼠收回来
+        // 自己正在控制别人时被接管：先把自己的键鼠收回来。只交出去的键盘也回来：指针到了这台，这台的键盘就该打在这台
         if !matches!(self.focus, Focus::Local) {
             self.release_local(None);
         }
+        self.kb_back();
         self.injector.enter(x, y);
         let name = self.name_of(peer);
         self.notify(Notice::ControlledBy { dev: Some(peer.to_string()), name: Some(name) });
     }
 
-    /// 键盘跟着「最后被自己的鼠标点过的那台」走：本机鼠标点了一下 → 键盘回本机，并告诉挨着的电脑
+    // —— 键盘跟着最后一次点击走 ——
+    // 规则只有一条：键盘打在「最后一次真的点击发生的那台电脑」上，不管那一下是哪只鼠标点的。
+    // - 一台电脑上发生了点击（本机鼠标点本机，或者别的电脑的鼠标过来点的）：这台自己的键盘回到本机，
+    //   并告诉所有连着的电脑（PointerHere）
+    // - 收到 PointerHere 的电脑：自己的鼠标在本机（没交出去）时，键盘跟过去（KeyboardHere + Key）；
+    //   自己的鼠标正在别的电脑上时，键盘跟着鼠标走，不动
+    // - 只交键盘不占用对方的「被控制」：对方身上正在动的别的鼠标不受影响
+    // AI 的点击不算（不该把人的键盘拉走）
+
+    /// 本机物理鼠标在本机点了一下
     fn on_local_click(&mut self) {
-        if !self.collab || !matches!(self.focus, Focus::Local) {
+        if matches!(self.focus, Focus::Local) {
+            self.clicked_here();
+        }
+    }
+
+    /// 本机上刚有一次真的点击：本机键盘回本机，告诉别的电脑
+    fn clicked_here(&mut self) {
+        if !self.collab {
             return;
         }
         self.kb_back();
@@ -1936,42 +1959,47 @@ impl Engine {
             return;
         }
         self.click_said = Some(Instant::now());
-        for peer in self.kb_neighbours() {
+        for peer in self.kb_peers() {
             self.send(&peer, Msg::PointerHere);
         }
     }
 
-    /// 排列里和本机挨着（有边通过去）、连着、认 PointerHere 的电脑
-    fn kb_neighbours(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .hub
-            .zones()
-            .into_iter()
-            .map(|z| z.target_dev)
-            .filter(|d| self.sessions.contains_key(d) && self.peer_version(d).is_some_and(|v| v >= VERSION_KB_FOLLOW))
-            .collect();
+    /// 连着、认 PointerHere 的电脑（不限于排列里挨着的：键盘可以跟到任何一台被点过的电脑）
+    fn kb_peers(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.sessions.keys().filter(|d| self.peer_version(d).is_some_and(|v| v >= VERSION_KB_FOLLOW)).cloned().collect();
         v.sort();
-        v.dedup();
         v
     }
 
-    /// 挨着的那台的人刚用它自己的鼠标点了一下：本机键盘跟过去（本机鼠标不动）
+    /// 那台刚被点过：本机鼠标在本机时，本机键盘跟过去（本机鼠标不动）
     fn on_pointer_here(&mut self, peer: &str) {
         if !self.collab || !self.input_ok || !matches!(self.focus, Focus::Local) || self.kb_to.as_deref() == Some(peer) {
             return;
         }
-        // 正被那台操控（它的鼠标在本机上）：不会是它自己点的，忽略
-        if self.controlled_by.as_deref() == Some(peer) || !self.kb_neighbours().iter().any(|d| d == peer) {
+        // 总览里正在「操作」那台：按键由面板转过去，不另外跟
+        if self.view_ctl.as_deref() == Some(peer) {
             return;
         }
         self.kb_back();
-        if !self.send(peer, Msg::EnterHere) {
+        let legacy = self.peer_version(peer).is_none_or(|v| v < VERSION_KB_ONLY);
+        if !self.send(peer, if legacy { Msg::EnterHere } else { Msg::KeyboardHere }) {
             return;
         }
         self.kb_to = Some(peer.to_string());
         self.hub.set_kb_follow(true);
         let name = self.name_of(peer);
         self.notify(Notice::Keyboard { dev: Some(peer.to_string()), name: Some(name) });
+    }
+
+    /// 别的电脑只把键盘交过来了 / 收回去了
+    fn on_keyboard_from(&mut self, peer: &str, on: bool) {
+        if on {
+            if self.collab && self.input_ok {
+                self.kb_from.insert(peer.to_string());
+            }
+        } else if self.kb_from.remove(peer) {
+            self.injector.release_keys();
+        }
     }
 
     /// 状态自检（每 0.25 秒，只在键鼠交出去时做事）：显示「在别的电脑上」，但本机光标其实在本机动了，
@@ -2004,7 +2032,8 @@ impl Engine {
     fn kb_back(&mut self) {
         let Some(p) = self.kb_to.take() else { return };
         self.hub.set_kb_follow(false);
-        self.send(&p, Msg::Release);
+        let legacy = self.peer_version(&p).is_none_or(|v| v < VERSION_KB_ONLY);
+        self.send(&p, if legacy { Msg::Release } else { Msg::KeyboardGone });
         self.notify(Notice::Keyboard { dev: None, name: None });
     }
 
@@ -2792,6 +2821,10 @@ impl Engine {
             Msg::Button { b, down } => {
                 if self.controlled_by.as_deref() == Some(&peer) && !(b == 0 && !down && self.drag_button_up()) {
                     self.injector.button(b, down);
+                    // 别的电脑的鼠标过来在本机点了一下（越边过来的，或总览里点的）：也算本机被点。AI 的点击不算
+                    if down && self.agent.here.as_deref() != Some(peer.as_str()) {
+                        self.clicked_here();
+                    }
                 }
             }
             Msg::Wheel { dx, dy } => {
@@ -2800,13 +2833,15 @@ impl Engine {
                 }
             }
             Msg::Key { hid, down } => {
-                if self.controlled_by.as_deref() == Some(&peer) {
+                if self.controlled_by.as_deref() == Some(&peer) || self.kb_from.contains(&peer) {
                     let other_os = self.trusted.get(&peer).map(|p| p.os.as_str()).unwrap_or("");
                     let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
                     self.injector.key(if swap { keymap::swap_cmd_ctrl(hid) } else { hid }, down);
                 }
             }
             Msg::PointerHere => self.on_pointer_here(&peer),
+            Msg::KeyboardHere => self.on_keyboard_from(&peer, true),
+            Msg::KeyboardGone => self.on_keyboard_from(&peer, false),
             // —— 拖放传文件 ——
             Msg::DragIn { offer } => {
                 let ok = self.controlled_by.as_deref() == Some(&peer);
