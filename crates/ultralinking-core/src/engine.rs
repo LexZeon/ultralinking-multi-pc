@@ -207,6 +207,7 @@ pub struct DeviceView {
 
 /// 接着但没启用的显示器
 #[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct IdleView {
     pub name: String,
     /// 别的在线电脑上正用着同型号的屏（多半就是这一块，切到了那台）：那台的名字
