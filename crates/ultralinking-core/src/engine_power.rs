@@ -24,8 +24,31 @@ const LOCK_BY_USER: Duration = Duration::from_secs(120);
 /// 被别的电脑带着锁上之后这么久内本机的锁屏不往外传
 const LOCK_ECHO: Duration = Duration::from_secs(10);
 
+/// 锁屏状态和闲置时间在单独的线程里每秒读一次：Mac 上锁着屏时读一次要十几毫秒，不能卡住引擎主循环（键鼠排在它后面）
+struct Probe {
+    locked: std::sync::atomic::AtomicBool,
+    /// 毫秒；u64::MAX = 不知道
+    idle: std::sync::atomic::AtomicU64,
+}
+
+impl Probe {
+    fn start(platform: Arc<dyn Platform>) -> Arc<Probe> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let p = Arc::new(Probe { locked: platform.screen_locked().into(), idle: platform.idle_ms().unwrap_or(u64::MAX).into() });
+        let weak = Arc::downgrade(&p);
+        let _ = std::thread::Builder::new().name("ulpc-power".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(p) = weak.upgrade() else { return };
+            p.locked.store(platform.screen_locked(), Relaxed);
+            p.idle.store(platform.idle_ms().unwrap_or(u64::MAX), Relaxed);
+        });
+        p
+    }
+}
+
 #[derive(Default)]
 pub struct PowerState {
+    probe: Option<Arc<Probe>>,
     /// 拿着的保持唤醒（丢掉就放开）
     awake: Option<Box<dyn std::any::Any + Send>>,
     /// 各台电脑最近一次说「有人在用」
@@ -49,8 +72,8 @@ impl Engine {
         self.power.local_input = Some(Instant::now());
     }
 
-    fn local_idle(&self) -> Duration {
-        let sys = self.cfg.platform.idle_ms().map(Duration::from_millis);
+    fn local_idle(&self, sys: Option<u64>) -> Duration {
+        let sys = sys.map(Duration::from_millis);
         let hook = self.power.local_input.map(|t| t.elapsed());
         match (sys, hook) {
             (Some(a), Some(b)) => a.min(b),
@@ -60,9 +83,11 @@ impl Engine {
 
     /// 每秒一次
     pub(super) fn power_tick(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
         let now = Instant::now();
-        let locked = self.cfg.platform.screen_locked();
-        let idle = self.local_idle();
+        let probe = self.power.probe.get_or_insert_with(|| Probe::start(self.cfg.platform.clone())).clone();
+        let locked = probe.locked.load(Relaxed);
+        let idle = self.local_idle(Some(probe.idle.load(Relaxed)).filter(|&v| v != u64::MAX));
         if locked && !self.power.locked {
             let by_user = self.power.last_idle.is_some_and(|d| d < LOCK_BY_USER);
             let echo = self.power.lock_from_peer.is_some_and(|t| t.elapsed() < LOCK_ECHO);
@@ -119,7 +144,7 @@ impl Engine {
                 }
             }
             PowerMsg::Lock => {
-                if !self.pref_bool("lockTogether", false) || self.cfg.platform.screen_locked() {
+                if !self.pref_bool("lockTogether", false) || self.power.locked {
                     return;
                 }
                 log::info!("{} 锁屏了，本机一起锁", self.name_of(&peer));
