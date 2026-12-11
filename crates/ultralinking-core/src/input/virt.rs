@@ -53,6 +53,8 @@ pub struct Virtual {
     /// 模拟接着但没启用的显示器；启用后挪进 displays
     pub idle: Mutex<Vec<Display>>,
     pub display_events: std::sync::atomic::AtomicBool,
+    /// 模拟系统的睡眠通知
+    sleep_cb: Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
     /// 模拟本机多久没碰键鼠（毫秒）
     pub idle_time: std::sync::atomic::AtomicU64,
     /// 模拟锁屏状态（lock_screen 会把它设成 true）
@@ -95,6 +97,7 @@ impl Virtual {
             changed: Mutex::default(),
             idle: Mutex::default(),
             display_events: std::sync::atomic::AtomicBool::new(true),
+            sleep_cb: Mutex::default(),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
             idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
             locked: std::sync::atomic::AtomicBool::new(false),
@@ -112,6 +115,14 @@ impl Virtual {
 
     pub fn clear_log(&self) {
         self.log.lock().unwrap().clear();
+    }
+
+    /// 模拟系统发「马上要睡了」（true）/「醒了」（false）
+    pub fn system_sleep(&self, asleep: bool) {
+        let cb = self.sleep_cb.lock().unwrap().clone();
+        if let Some(f) = cb {
+            f(asleep);
+        }
     }
 
     /// 换一套显示器，像真系统那样随后发「显示器变了」的通知
@@ -234,6 +245,9 @@ impl Platform for Virtual {
         self.displays.lock().unwrap().extend(back);
         self.notify_displays();
         Ok(())
+    }
+    fn watch_sleep(&self, changed: Arc<dyn Fn(bool) + Send + Sync>) {
+        *self.sleep_cb.lock().unwrap() = Some(changed);
     }
     fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
         *self.changed.lock().unwrap() = Some(changed);

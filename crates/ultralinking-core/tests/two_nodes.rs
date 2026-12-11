@@ -1456,3 +1456,82 @@ async fn keep_awake_and_lock_together() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 像拔掉一块显示器：A | B | C 一字排开，B 锁屏、要睡、断线时 A 和 C 临时接上，B 回来后恢复原样；
+/// 光标正在 B 上时 B 锁了，键鼠回到 A
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_or_gone_computer_is_skipped() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = node("A", tmpdir("ska"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("skb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let c = node("C", tmpdir("skc"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    introduce(&b, &c);
+    for (n, ids) in [(&a, [&bid, &cid]), (&b, [&aid, &cid]), (&c, [&aid, &bid])] {
+        until("全部连上", || ids.iter().all(|id| online(n, id))).await;
+    }
+    a.h.set_collab(true);
+    a.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":1920,"y":0},{"id":cid,"x":3840,"y":0}],"links":{"disabled":[]}}));
+    for n in [&b, &c] {
+        until("排列同步、协同开", || n.h.layout().is_some_and(|l| l["devices"][2]["x"] == 3840) && n.h.status().collab).await;
+    }
+    let right_of_a = |n: &Node| n.h.edges().iter().find(|e| e["side"] == "right").map(|e| (e["to_dev"].as_str().unwrap_or("").to_string(), e["via"].as_array().map(|v| v.len()).unwrap_or(0)));
+    let left_of_c = |n: &Node| n.h.edges().iter().find(|e| e["side"] == "left").map(|e| e["to_dev"].as_str().unwrap_or("").to_string());
+    until("A 右边是 B", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 锁屏：A 右边直接接 C，C 左边直接接 A ——
+    b.v.locked.store(true, Relaxed);
+    until("A 跳过 B 接 C", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    until("C 跳过 B 接 A", || left_of_c(&c) == Some(aid.clone())).await;
+    assert_eq!(a.h.devices().iter().find(|d| d.id == bid).unwrap().absent, Some("locked"));
+    assert_eq!(a.h.status().skip["skipped"][0]["why"], "locked");
+    let hub = a.v.hub().unwrap();
+    a.v.set_cursor(1919, 500);
+    assert!(hub.on_motion(1919, 500, 5.0, 0.0), "推右边过去");
+    until("光标直接到了 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    assert!(b.h.status().controlled_by.is_none(), "锁着的 B 没被进入");
+    // 在 C 上往左推：回到 A（跳过 B）
+    hub.on_motion(0, 0, -5000.0, 0.0);
+    until("从 C 往左直接回 A", || !hub.grabbed() && c.h.status().controlled_by.is_none()).await;
+    assert!(b.h.status().controlled_by.is_none());
+
+    // —— B 解锁：恢复原样 ——
+    b.v.locked.store(false, Relaxed);
+    until("A 右边又是 B", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+    until("C 左边又是 B", || left_of_c(&c) == Some(bid.clone())).await;
+
+    // —— 光标在 B 上时 B 锁了：回到 A ——
+    a.v.set_cursor(1919, 500);
+    assert!(hub.on_motion(1919, 500, 5.0, 0.0));
+    until("到 B", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    b.v.locked.store(true, Relaxed);
+    until("B 锁了，键鼠回 A", || !hub.grabbed() && a.h.status().focus.is_none()).await;
+    until("B 不再被控", || b.h.status().controlled_by.is_none()).await;
+    b.v.locked.store(false, Relaxed);
+    until("B 解锁", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 系统说要睡了：马上跳过（不等连接断）；醒来恢复 ——
+    b.v.system_sleep(true);
+    let t = Instant::now();
+    until("要睡的 B 被跳过", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    assert!(t.elapsed() < Duration::from_millis(600), "睡眠通知要立刻生效：{:?}", t.elapsed());
+    assert_eq!(a.h.devices().iter().find(|d| d.id == bid).unwrap().absent, Some("asleep"));
+    b.v.system_sleep(false);
+    until("醒了恢复", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 上的辅助功能权限被关了（Mac）：没法被操控，跳过；给回来恢复 ——
+    b.v.trusted.store(false, Relaxed);
+    until("没权限的 B 被跳过", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    assert_eq!(a.h.devices().iter().find(|d| d.id == bid).unwrap().absent, Some("noControl"));
+    b.v.trusted.store(true, Relaxed);
+    until("权限回来恢复", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 退出（断线）：跳过 ——
+    b.h.shutdown();
+    until("B 退出后 A 接 C", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    until("C 也接 A", || left_of_c(&c) == Some(aid.clone())).await;
+    a.h.shutdown();
+    c.h.shutdown();
+}
