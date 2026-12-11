@@ -270,5 +270,9 @@
   "settings": "Settings",
   "done": "Done",
   "identifyTip": "Show each display's number",
-  "resetDone": "Arrangement reset."
+  "resetDone": "Arrangement reset.",
+  "prefKeepAwake": "Keep the others awake",
+  "prefKeepAwakeTip": "While you use one computer, the others don't dim, sleep or lock from being idle",
+  "prefLockTogether": "Lock together",
+  "prefLockTogetherTip": "Lock the computer you're using and the others lock too"
 }

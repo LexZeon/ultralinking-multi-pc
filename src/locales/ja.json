@@ -270,5 +270,9 @@
   "settings": "設定",
   "done": "完了",
   "identifyTip": "各画面に番号を表示",
-  "resetDone": "配置を初期状態に戻しました。"
+  "resetDone": "配置を初期状態に戻しました。",
+  "prefKeepAwake": "使っていないパソコンも起こしておく",
+  "prefKeepAwakeTip": "どれか 1 台を使っているあいだ、ほかのパソコンは放置で画面が消えたり、スリープやロックしたりしません",
+  "prefLockTogether": "一緒にロック",
+  "prefLockTogetherTip": "使っているパソコンをロックすると、ほかのパソコンも一緒にロックされます"
 }

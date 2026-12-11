@@ -270,5 +270,9 @@
   "settings": "设置",
   "done": "完成",
   "identifyTip": "在每块屏上显示编号",
-  "resetDone": "已恢复默认排列。"
+  "resetDone": "已恢复默认排列。",
+  "prefKeepAwake": "用一台时，其他几台保持唤醒",
+  "prefKeepAwakeTip": "在用其中一台时，其他几台不因闲置黑屏、睡眠、锁屏",
+  "prefLockTogether": "一起锁屏",
+  "prefLockTogetherTip": "锁上正在用的这台，其他几台跟着锁"
 }

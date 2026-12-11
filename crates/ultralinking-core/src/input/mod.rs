@@ -132,6 +132,22 @@ pub trait Platform: Send + Sync + 'static {
     fn can_read_input(&self) -> bool {
         false
     }
+    /// 距离本机最后一次键盘鼠标操作多少毫秒；不知道时 None
+    fn idle_ms(&self) -> Option<u64> {
+        crate::power::idle_ms()
+    }
+    /// 本机现在锁着屏吗
+    fn screen_locked(&self) -> bool {
+        crate::power::locked()
+    }
+    /// 立刻锁屏
+    fn lock_screen(&self) -> bool {
+        crate::power::lock_now()
+    }
+    /// 不让系统因闲置关显示器、睡眠；返回的东西丢掉就放开
+    fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        crate::power::keep_awake().map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
+    }
     /// 本机用什么接口接这块屏
     fn monitor_link(&self, _id: &str) -> Option<crate::monitor::Link> {
         None

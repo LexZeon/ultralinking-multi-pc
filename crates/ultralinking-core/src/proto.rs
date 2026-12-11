@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 15;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -27,6 +27,8 @@ pub const VERSION_SHOWING: u16 = 10;
 pub const VERSION_KB_ONLY: u16 = 11;
 /// 从这一版起认 MvAlt（局域网为主时，鼠标位移同时从蓝牙热备用发一份，谁先到用谁）
 pub const VERSION_RACE: u16 = 12;
+/// 从这一版起认 Power：有人在用别的电脑时这台保持唤醒、一起锁屏（13、14 是剪贴板和热键切机的）
+pub const VERSION_POWER: u16 = 15;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -165,6 +167,24 @@ pub enum Msg {
     /// 主连接（局域网）上那条 Mv 的副本，从蓝牙热备用连接发：s/b/x/y 都是主连接的值。
     /// 收方按主连接的序号去重，先到的那份用上；Wi-Fi 卡一下时鼠标从蓝牙过去，不等 Wi-Fi
     MvAlt { s: u32, b: u32, x: f64, y: f64 },
+
+    // 版本 13、14 的消息由别的功能占位（剪贴板图片/截屏、热键切机/找光标），合并时换成真的，下标不能变
+    #[doc(hidden)]
+    _Res13,
+    #[doc(hidden)]
+    _Res14,
+
+    // —— 版本 15：保持唤醒、一起锁屏 ——
+    Power(PowerMsg),
+}
+
+/// 保持唤醒、一起锁屏（见 engine_power.rs）
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub enum PowerMsg {
+    /// 有人正在用发送方（最近有真的键鼠操作）：收方在一段时间内不因闲置关屏、睡眠、锁屏。定时重发
+    Active,
+    /// 发送方的人刚锁了屏（一起锁屏开着时）：收方也锁
+    Lock,
 }
 
 /// 一次拖放里的文件：items 是拖着的那几项（文件或文件夹），文件夹展开成里面的每一项，

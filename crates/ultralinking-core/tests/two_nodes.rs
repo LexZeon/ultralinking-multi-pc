@@ -1216,3 +1216,67 @@ async fn mouse_races_over_bluetooth_standby_without_doubling() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_awake_and_lock_together() {
+    // 在 A 上用着：B 保持唤醒；A 不用了 / 关协同：B 放开。一起锁屏：A 人锁的，B 跟着锁；闲置锁的不连带；默认关
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = node("A", tmpdir("pa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("pb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    a.h.set_collab(true);
+    until("连上、协同开着", || a.h.devices().iter().all(|d| d.online) && b.h.devices().iter().all(|d| d.online) && b.h.status().collab).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!b.v.awake.load(Relaxed) && !a.v.awake.load(Relaxed), "两台都没人用：谁也不拿");
+
+    a.v.idle.store(2_000, Relaxed);
+    until("A 有人在用 → B 保持唤醒", || b.v.awake.load(Relaxed)).await;
+    assert!(!a.v.awake.load(Relaxed), "B 没人用，A 不拿");
+    let s = b.h.status();
+    assert_eq!(s.power["keepAwake"], true);
+    assert_eq!(s.power["usedOn"][0], "A");
+
+    // 关掉协同：放开
+    b.h.set_collab(false);
+    until("关协同 → B 放开", || !b.v.awake.load(Relaxed)).await;
+    b.h.set_collab(true);
+    until("再开 → B 又拿着", || b.v.awake.load(Relaxed)).await;
+    // 偏好关掉保持唤醒
+    a.h.set_pref("keepAwake", serde_json::json!(false));
+    until("keepAwake 关 → B 放开", || !b.v.awake.load(Relaxed)).await;
+    a.h.set_pref("keepAwake", serde_json::json!(true));
+    until("keepAwake 开 → B 拿着", || b.v.awake.load(Relaxed)).await;
+    // B 锁着屏：不拿
+    b.v.locked.store(true, Relaxed);
+    until("B 锁屏 → 放开", || !b.v.awake.load(Relaxed)).await;
+    b.v.locked.store(false, Relaxed);
+    until("B 解锁 → 拿着", || b.v.awake.load(Relaxed)).await;
+
+    // 一起锁屏默认关：A 锁了，B 不动
+    a.v.lock_screen();
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(!b.v.locked.load(Relaxed), "默认不一起锁");
+    a.v.locked.store(false, Relaxed);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // 打开：A 上的人锁屏，B 跟着锁
+    b.h.set_pref("lockTogether", serde_json::json!(true));
+    until("A 收到偏好", || a.h.prefs().get("lockTogether") == Some(&serde_json::json!(true))).await;
+    a.v.lock_screen();
+    until("B 跟着锁", || b.v.locked.load(Relaxed)).await;
+    // B 是被带着锁的：不会再把 A 锁一遍（A 解锁后保持解锁）
+    a.v.locked.store(false, Relaxed);
+    b.v.locked.store(false, Relaxed);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!a.v.locked.load(Relaxed));
+
+    // 闲置锁的不连带：A 很久没人用，自己锁了
+    a.v.idle.store(30 * 60 * 1000, Relaxed);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    a.v.lock_screen();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!b.v.locked.load(Relaxed), "闲置锁屏不连带别的电脑");
+
+    a.h.shutdown();
+    b.h.shutdown();
+}

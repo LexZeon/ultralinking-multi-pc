@@ -48,6 +48,12 @@ pub struct Virtual {
     pub dragging: Mutex<Option<Vec<std::path::PathBuf>>>,
     /// 本机发起的系统拖放：左键按下开始，松开放下，Esc 取消
     source: Mutex<Option<(Vec<std::path::PathBuf>, DragDone, bool)>>,
+    /// 模拟本机多久没碰键鼠（毫秒）
+    pub idle: std::sync::atomic::AtomicU64,
+    /// 模拟锁屏状态（lock_screen 会把它设成 true）
+    pub locked: std::sync::atomic::AtomicBool,
+    /// 保持唤醒现在有没有拿着
+    pub awake: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Virtual {
@@ -82,6 +88,9 @@ impl Virtual {
             inputs: Mutex::new(std::collections::HashMap::new()),
             links: Mutex::default(),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
+            idle: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
+            locked: std::sync::atomic::AtomicBool::new(false),
+            awake: Arc::default(),
         }
     }
 
@@ -183,6 +192,26 @@ impl Platform for Virtual {
     }
     fn can_read_input(&self) -> bool {
         true
+    }
+    fn idle_ms(&self) -> Option<u64> {
+        Some(self.idle.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn screen_locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn lock_screen(&self) -> bool {
+        self.locked.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        struct Held(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.awake.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(Held(self.awake.clone())))
     }
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         self.links.lock().unwrap().get(id).copied()
