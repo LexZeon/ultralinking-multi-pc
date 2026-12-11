@@ -283,5 +283,10 @@
   "dropCancel": "Cancel",
   "xferWhy_permission": "Waiting for you to click Allow on the computer sending the files",
   "xferWhy_permissionDenied": "The sending computer isn't allowed to read these files (System Settings › Privacy & Security › Files and Folders)",
-  "xferWhy_timeout": "The other computer stopped answering"
+  "xferWhy_timeout": "The other computer stopped answering",
+  "idleOn": "{name} is plugged in, not used",
+  "idleUsedOn": "{name} not used here · on {other}",
+  "idleEnable": "Use It",
+  "idleEnableTip": "Extend this computer's desktop onto it (the same as Win+P › Extend)",
+  "idleFailed": "Couldn't turn this screen on. You can press Win+P on this computer and pick Extend."
 }

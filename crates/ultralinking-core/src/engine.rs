@@ -91,6 +91,8 @@ pub enum Notice {
     ParkFailed,
     /// 显示器还不知道本机是哪一路输入：请用户按一下显示器的输入按钮切过来（done=false）；记住了（done=true）
     InputLearn { display: String, done: bool },
+    /// 启用接着但没启用的显示器做完了
+    IdleEnabled { ok: bool },
     /// 附近未配对的电脑变了
     Found,
     /// 别的电脑请求配对：把这个码显示在本机屏幕上
@@ -181,6 +183,18 @@ pub struct DeviceView {
     pub perms: Vec<PermState>,
     /// 这台电脑上此刻在显示别的电脑的屏（同一块显示器接在两台电脑上、切到了另一路输入），自动识别的
     pub elsewhere: Vec<String>,
+    /// 线接着、系统却没启用的显示器（型号名）：比如 Windows 设成了「仅电脑屏幕」。只有本机知道
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub idle: Vec<IdleView>,
+}
+
+/// 接着但没启用的显示器
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct IdleView {
+    pub name: String,
+    /// 别的在线电脑上正用着同型号的屏（多半就是这一块，切到了那台）：那台的名字
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_on: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -257,7 +271,11 @@ enum Cmd {
     /// 系统说显示器变了（插拔、分辨率、缩放、排列、睡醒）：马上重新看，不等轮询
     DisplaysChanged,
     /// 后台线程读完了显示器：结果、谁要的、花了多少毫秒
-    DisplaysRead(Vec<Display>, &'static str, f32),
+    DisplaysRead(Vec<Display>, &'static str, f32, Vec<crate::input::IdleMonitor>),
+    /// 把接着但没启用的显示器启用起来（Windows：扩展到这些显示器）
+    EnableIdle,
+    /// 启用做完了（成功与否）
+    EnableIdleDone(Result<(), String>),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -328,6 +346,10 @@ impl Handle {
     }
     pub fn set_collab(&self, on: bool) {
         self.cmd(Cmd::SetCollab(on))
+    }
+    /// 把接着但没启用的显示器启用（Windows 扩展到它们）。做完发 Notice::IdleEnabled
+    pub fn enable_idle_monitors(&self) {
+        self.cmd(Cmd::EnableIdle)
     }
     /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
@@ -719,6 +741,8 @@ struct Engine {
     /// 正在后台读显示器；读的时候又有人要读：读完再读一次（记下是谁要的）
     displays_busy: bool,
     displays_again: Option<&'static str>,
+    /// 接着但没启用的显示器（后台读显示器时一起读）
+    idle: Vec<crate::input::IdleMonitor>,
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
@@ -1013,6 +1037,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         real: real0,
         displays_busy: false,
         displays_again: None,
+        idle: Vec::new(),
         collab,
         collab_rev,
         prefs,
@@ -1539,6 +1564,7 @@ impl Engine {
             last_seen: None,
             perms: self.my_perms.clone(),
             elsewhere: Vec::new(),
+            idle: self.idle_views(),
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
         peers.sort_by_key(|p| p.paired_at);
@@ -1561,6 +1587,7 @@ impl Engine {
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
                 elsewhere: Vec::new(),
+                idle: Vec::new(),
             });
         }
         let away = self.elsewhere();
@@ -1768,6 +1795,24 @@ impl Engine {
         self.kick_monitor_watch();
     }
 
+    /// 接着但没启用的显示器给界面看。摘掉的屏（「给别的电脑用」）是本软件有意关的，排列里已经有它，不再提
+    fn idle_views(&self) -> Vec<IdleView> {
+        let parked = self.parked.list.lock().unwrap().clone();
+        self.idle
+            .iter()
+            .filter(|m| !parked.iter().any(|p| crate::geometry::same_monitor(&p.name, &m.name)))
+            .map(|m| IdleView {
+                name: m.name.clone(),
+                used_on: self
+                    .trusted
+                    .values()
+                    .filter(|p| self.sessions.contains_key(&p.id))
+                    .find(|p| p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &m.name)))
+                    .map(|p| p.name.clone()),
+            })
+            .collect()
+    }
+
     fn monitors_status(&self) -> serde_json::Value {
         let ago = |t: Option<Instant>| t.map(|t| t.elapsed().as_millis() as u64);
         let readings: serde_json::Map<String, serde_json::Value> = self
@@ -1798,6 +1843,7 @@ impl Engine {
             "ddcEveryMs": self.monitor_thread.as_ref().map(|_| self.mon.interval().as_millis() as u64),
             "reading": readings,
             "ports": self.cfg.platform.monitor_diag(),
+            "idle": self.idle.iter().map(|m| serde_json::json!({ "name": m.name, "link": m.link.map(|l| format!("{l:?}").to_lowercase()) })).collect::<Vec<_>>(),
         })
     }
 
@@ -1900,15 +1946,23 @@ impl Engine {
         let spawned = std::thread::Builder::new().name("ulpc-displays".into()).spawn(move || {
             let t = Instant::now();
             let real = p.displays();
-            let _ = tx.send(Ev::Cmd(Cmd::DisplaysRead(real, by, t.elapsed().as_secs_f32() * 1000.0)));
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            // 接着但没启用的显示器：只在能读的系统上读，很快（CCD 查询，不开设备）
+            let idle = p.idle_monitors();
+            let _ = tx.send(Ev::Cmd(Cmd::DisplaysRead(real, by, ms, idle)));
         });
         if spawned.is_err() {
             self.displays_busy = false;
         }
     }
 
-    fn on_displays_read(&mut self, real: Vec<Display>, by: &'static str, ms: f32) {
+    fn on_displays_read(&mut self, real: Vec<Display>, by: &'static str, ms: f32, idle: Vec<crate::input::IdleMonitor>) {
         self.displays_busy = false;
+        if idle != self.idle {
+            log::info!("接着但没启用的显示器：{:?}", idle.iter().map(|m| m.name.as_str()).collect::<Vec<_>>());
+            self.idle = idle;
+            self.notify(Notice::Devices);
+        }
         if ms > 50.0 {
             log::info!("读显示器花了 {ms:.0}ms（{by}，在后台线程，没卡键鼠）");
         }
@@ -2672,7 +2726,21 @@ impl Engine {
                 self.on_showing(me, r);
             }
             Cmd::DisplaysChanged => self.on_displays_changed(),
-            Cmd::DisplaysRead(real, by, ms) => self.on_displays_read(real, by, ms),
+            Cmd::DisplaysRead(real, by, ms, idle) => self.on_displays_read(real, by, ms, idle),
+            Cmd::EnableIdle => {
+                let (p, tx) = (self.cfg.platform.clone(), self.ev_tx.clone());
+                std::thread::spawn(move || {
+                    let r = p.enable_idle_monitors();
+                    let _ = tx.send(Ev::Cmd(Cmd::EnableIdleDone(r)));
+                });
+            }
+            Cmd::EnableIdleDone(r) => {
+                if let Err(e) = &r {
+                    log::warn!("启用显示器失败：{e}");
+                }
+                self.notify(Notice::IdleEnabled { ok: r.is_ok() });
+                self.refresh_displays_from("event");
+            }
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
                 *self.parked.failed.lock().unwrap() = failed;

@@ -939,6 +939,32 @@ function permRow(d) {
   return li;
 }
 
+// 线接着、系统却没启用的显示器（Windows「仅电脑屏幕」）：本机设备下面一行，一键启用
+function idleRow(d) {
+  if (!d.local || !d.idle?.length) return null;
+  const li = document.createElement("li");
+  li.className = "perm-need idle-need";
+  const row = document.createElement("span");
+  row.className = "perm-item idle-item";
+  const label = document.createElement("span");
+  const names = d.idle.map((m) => m.name).join(t("listSep"));
+  const on = d.idle.find((m) => m.usedOn)?.usedOn;
+  label.textContent = on ? t("idleUsedOn", { name: names, other: on }) : t("idleOn", { name: names });
+  const b = document.createElement("button");
+  b.className = "btn small";
+  b.textContent = t("idleEnable");
+  b.title = t("idleEnableTip");
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    b.disabled = true;
+    await api.enableIdleMonitors();
+    setTimeout(() => (b.disabled = false), 4000);
+  });
+  row.append(label, b);
+  li.append(row);
+  return li;
+}
+
 function renderSide() {
   const list = $("device-list");
   list.replaceChildren();
@@ -961,6 +987,8 @@ function renderSide() {
         list.appendChild(deviceRow(d)).classList.add("in-group");
         const pr = permRow(d);
         if (pr) list.appendChild(pr).classList.add("in-group");
+        const ir = idleRow(d);
+        if (ir) list.appendChild(ir).classList.add("in-group");
       }
     }
   }
@@ -969,6 +997,8 @@ function renderSide() {
     list.appendChild(deviceRow(d));
     const pr = permRow(d);
     if (pr) list.appendChild(pr);
+    const ir = idleRow(d);
+    if (ir) list.appendChild(ir);
   }
 
   const sized = rects.filter((r) => selected.has(r.dev) && r.w !== baseSize(devices[devIndex(r.dev)].displays[r.di]).w);
@@ -1556,6 +1586,8 @@ async function onEngine(n) {
     }
     case "parkFailed":
       return showToast(t("parkFailed"), 8000);
+    case "idleEnabled":
+      return n.ok ? undefined : showToast(t("idleFailed"), 8000);
     case "inputLearn": {
       const local = devices.find((d) => d.local);
       const screen = local?.displays.find((s) => s.id === n.display)?.name ?? n.display;
@@ -1728,7 +1760,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.local, d.os, d.elsewhere ?? []]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.local, d.os, d.elsewhere ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

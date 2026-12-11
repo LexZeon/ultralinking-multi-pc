@@ -58,6 +58,13 @@ pub enum DragProbe {
     Drag(Vec<std::path::PathBuf>),
 }
 
+/// 接着但没启用的显示器
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdleMonitor {
+    pub name: String,
+    pub link: Option<crate::monitor::Link>,
+}
+
 pub trait Platform: Send + Sync + 'static {
     fn os(&self) -> &'static str;
     fn displays(&self) -> Vec<Display>;
@@ -142,6 +149,14 @@ pub trait Platform: Send + Sync + 'static {
     /// 返回 false：这个系统不会通知，只能轮询
     fn watch_displays(&self, _changed: Arc<dyn Fn() + Send + Sync>) -> bool {
         false
+    }
+    /// 线接着、系统却没启用的显示器（Windows「仅电脑屏幕」、被断开的屏）。快，可以在后台读显示器时顺便读
+    fn idle_monitors(&self) -> Vec<IdleMonitor> {
+        vec![]
+    }
+    /// 把接着但没启用的显示器都启用（扩展到它们）
+    fn enable_idle_monitors(&self) -> Result<(), String> {
+        Err("unsupported".into())
     }
     /// 诊断：本机能读 DDC 的接口各配给了哪块屏
     fn monitor_diag(&self) -> Vec<String> {

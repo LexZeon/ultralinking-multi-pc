@@ -283,5 +283,10 @@
   "dropCancel": "キャンセル",
   "xferWhy_permission": "送信側のコンピュータで「許可」をクリックしてください",
   "xferWhy_permissionDenied": "送信側のコンピュータにこのファイルを読む権限がありません（システム設定 › プライバシーとセキュリティ › ファイルとフォルダ）",
-  "xferWhy_timeout": "相手のコンピュータが応答しません"
+  "xferWhy_timeout": "相手のコンピュータが応答しません",
+  "idleOn": "{name} は接続済み・未使用",
+  "idleUsedOn": "{name} は未使用 · {other} で使用中",
+  "idleEnable": "使う",
+  "idleEnableTip": "このコンピュータのデスクトップをこの画面に拡張します（Win+P の「拡張」と同じ）",
+  "idleFailed": "この画面を有効にできませんでした。このコンピュータで Win+P を押して「拡張」を選んでください。"
 }

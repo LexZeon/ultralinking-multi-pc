@@ -128,6 +128,14 @@ fn pair_cancel(app: AppHandle) {
     }
 }
 
+/// 接着但没启用的显示器：在本机启用（扩展到它们）
+#[tauri::command]
+fn enable_idle_monitors(app: AppHandle) {
+    if let Some(e) = engine(&app) {
+        e.enable_idle_monitors();
+    }
+}
+
 #[tauri::command]
 fn forget_device(app: AppHandle, id: String) {
     if let Some(e) = engine(&app) {
@@ -591,6 +599,7 @@ pub fn run() {
             pair_code,
             pair_cancel,
             forget_device,
+            enable_idle_monitors,
             take_control,
             open_permission_settings,
             request_permissions,

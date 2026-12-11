@@ -1268,3 +1268,25 @@ async fn shared_monitor_switch_is_quick() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 线接着却没启用的显示器（Windows「仅电脑屏幕」）：认得出来，告诉用户它在哪台上用着，一键启用后立刻出现在排列里
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_monitor_is_seen_and_can_be_enabled() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let a = node("A", tmpdir("idle-a"), vec![named("DISPLAY1", "Display 1", 0)]).await;
+    let b = node("B", tmpdir("idle-b"), vec![named("5", "ASUS PA279", 0)]).await;
+    pair(&a, &b).await;
+    // 显示器接着但没启用；系统发了通知（插上线时 Windows 会发）
+    a.v.idle.lock().unwrap().push(named("DISPLAY5", "ASUS PA279", 2560));
+    a.v.fire_displays_changed();
+    let idle = |n: &Node| n.h.devices().into_iter().find(|d| d.local).map(|d| d.idle).unwrap_or_default();
+    until("A 认出接着但没启用的 ASUS，知道它在 B 上用着", || idle(&a).first().is_some_and(|m| m.name == "ASUS PA279" && m.used_on.as_deref() == Some("B"))).await;
+    assert_eq!(a.h.status().monitors.unwrap()["idle"][0]["name"], "ASUS PA279");
+    a.h.enable_idle_monitors();
+    let aid = a.h.status().id;
+    until("启用后马上出现在 A 的屏里", || a.h.devices()[0].displays.iter().any(|d| d.id == "DISPLAY5")).await;
+    until("B 也看到", || b.h.devices().into_iter().find(|d| d.id == aid).is_some_and(|d| d.displays.len() == 2)).await;
+    until("不再算没启用", || idle(&a).is_empty()).await;
+    a.h.shutdown();
+    b.h.shutdown();
+}

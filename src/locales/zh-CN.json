@@ -283,5 +283,10 @@
   "dropCancel": "取消",
   "xferWhy_permission": "请到发文件的那台电脑上点「允许」，让它能读这些文件",
   "xferWhy_permissionDenied": "发文件的那台电脑没有读取这些文件的权限（系统设置 › 隐私与安全性 › 文件和文件夹）",
-  "xferWhy_timeout": "那台电脑没有回应"
+  "xferWhy_timeout": "那台电脑没有回应",
+  "idleOn": "{name} 已接上，未启用",
+  "idleUsedOn": "{name} 未启用 · 在 {other} 上用着",
+  "idleEnable": "启用",
+  "idleEnableTip": "在这台电脑上扩展到这块显示器（和按 Win+P 选「扩展」一样）",
+  "idleFailed": "没能启用这块显示器。可以在这台电脑上按 Win+P 选「扩展」。"
 }
