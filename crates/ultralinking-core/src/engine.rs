@@ -64,11 +64,14 @@ pub struct Config {
     pub control_home: bool,
     /// 蓝牙通道（和局域网同时用；没有蓝牙的电脑自动跳过）
     pub bluetooth: bool,
+    /// 模拟器用：告诉对方往这个端口发 UDP（中间隔一个模拟 Wi-Fi 的转发器）
+    #[doc(hidden)]
+    pub udp_announce: Option<u16>,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true, udp_announce: None }
     }
 }
 
@@ -268,7 +271,7 @@ enum Cmd {
     View(String, ViewInput),
     Agent(AgentCmd, Option<agent_impl::Reply>),
     Shutdown,
-    /// `ultralinking probe`：对某台电脑的每条路每 5ms 发一个 Ping，测往返时间和抖动
+    /// `ultralinking probe`：对某台电脑的每条路每 20ms 发一个 Ping，测往返时间和抖动
     Probe { peer: String, ms: u64, watch: bool, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     ProbeTick,
     ProbeEnd,
@@ -334,7 +337,11 @@ impl Handle {
     /// 测试用：在本机和 other 之间接一条假的蓝牙链路（每个包晚 delay_ms 到），本机是去连的一方
     #[doc(hidden)]
     pub fn test_bluetooth_link(&self, other: &Handle, delay_ms: u64) {
-        let (a, b) = bluetooth::fake_link(delay_ms);
+        self.test_bluetooth_streams(other, bluetooth::fake_link(delay_ms));
+    }
+    /// 模拟器用：同上，链路由调用方给（bluetooth::fake_link_with 做的一对）
+    #[doc(hidden)]
+    pub fn test_bluetooth_streams(&self, other: &Handle, (a, b): (tokio::io::DuplexStream, tokio::io::DuplexStream)) {
         let _ = other.tx.send(Ev::Bt(BtEvent::Incoming(b)));
         self.cmd(Cmd::TestBtDial(a, other.status().id));
     }
@@ -780,6 +787,9 @@ enum MvPath {
     Udp,
     Bt,
 }
+
+/// 蓝牙热备用上两条鼠标副本（MvAlt）之间至少隔多久。实测蓝牙来回 p50 27~30ms，一秒能稳稳送三四十个小包
+const ALT_PACE: Duration = Duration::from_millis(25);
 
 /// 测量用的 Ping：最高位做记号，回来的 Pong 归到 probe 里（老版本照样原样回 Pong）
 const PROBE_BIT: u64 = 1 << 63;
@@ -1283,7 +1293,8 @@ impl Engine {
         self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), bt: HashMap::new(), bt_ticks: Vec::new(), watch: display, frames: 0, frame_bytes: 0, ticks: 0, reply });
         let ev = self.ev_tx.clone();
         tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_millis(5));
+            // 20ms 一个：5ms 一个（每秒几百包）会让正在用的鼠标卡（2026-12-11 真机上遇到过）
+            let mut iv = tokio::time::interval(Duration::from_millis(20));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let end = Instant::now() + Duration::from_millis(ms);
             while Instant::now() < end {
@@ -1304,8 +1315,8 @@ impl Engine {
         p.ticks += 1;
         for cid in [self.sessions.get(&p.peer), self.standby.get(&p.peer)].into_iter().flatten() {
             let Some(c) = self.conns.get(cid) else { continue };
-            // 蓝牙一秒只传得动几十个小包：每 50ms 测一次，不然测的是自己堆出来的队列
-            if c.via.is_bluetooth() && p.ticks % 10 != 1 {
+            // 蓝牙一秒只传得动几十个小包：每 40ms 测一次，不然测的是自己堆出来的队列
+            if c.via.is_bluetooth() && p.ticks % 2 != 1 {
                 continue;
             }
             if c.via.is_bluetooth() {
@@ -2796,7 +2807,7 @@ impl Engine {
                 let token = u64::from_le_bytes(b);
                 self.udp_tokens.lock().unwrap().insert(token, (up.conn, conn.cipher.clone()));
                 conn.udp_token = Some((self.udp_tokens.clone(), token));
-                let _ = conn.tx.send(Msg::UdpHello { token, port: *port });
+                let _ = conn.tx.send(Msg::UdpHello { token, port: self.cfg.udp_announce.unwrap_or(*port) });
             }
         }
         self.conns.insert(up.conn, conn);
@@ -2826,7 +2837,10 @@ impl Engine {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         c.last_rx = Instant::now();
         let peer = c.peer.clone();
-        if !matches!(msg, Msg::Mv { .. } | Msg::MvAlt { .. }) {
+        // 次序只数会和鼠标位移抢先后的消息。版本 12 起心跳（Ping/Pong）不算：Wi-Fi 卡住时心跳到不了，
+        // 不该把 UDP / 蓝牙先到的位移一直扣着
+        let beat = c.version >= VERSION_RACE && matches!(msg, Msg::Ping { .. } | Msg::Pong { .. });
+        if !matches!(msg, Msg::Mv { .. } | Msg::MvAlt { .. }) && !beat {
             c.rx_ord = c.rx_ord.wrapping_add(1);
         }
         if c.pair {
@@ -2889,6 +2903,19 @@ impl Engine {
                 return;
             }
             _ => {}
+        }
+        // 对方已经把这条热备用当成主连接在用了（它那边的主连接先断了）：本机也马上换过来，
+        // 不等自己这边 3.5 秒超时，免得这段时间对方发来的键鼠都被丢掉
+        if self.standby.get(&peer) == Some(&conn) && self.conns.get(&conn).is_some_and(|c| c.version >= VERSION_RACE) {
+            if let Some(old) = self.sessions.insert(peer.clone(), conn) {
+                self.standby.insert(peer.clone(), old);
+            }
+            let bt = self.conns.get(&conn).is_some_and(|c| c.via.is_bluetooth());
+            log::info!("{} 那边已换路，跟着换到{}", self.name_of(&peer), if bt { "蓝牙" } else { "局域网" });
+            if bt {
+                self.went_bluetooth(&peer);
+            }
+            self.notify(Notice::Devices);
         }
         if self.sessions.get(&peer) != Some(&conn) {
             return;
@@ -3729,6 +3756,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
     };
     let their_pair = matches!(their, Msg::Hello { pair: true, .. });
     let mv = matches!(their, Msg::Hello { version, .. } if version >= VERSION_UDP);
+    let beats_unordered = matches!(their, Msg::Hello { version, .. } if version >= VERSION_RACE);
     let (tx, mut rx) = unbounded_channel::<Msg>();
     let udp: UdpSlot = Arc::default();
     let slot = udp.clone();
@@ -3754,6 +3782,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                 }
                 // 别的连接抄过来的副本：原样转发，不算进这条连接的次序
                 m @ Msg::MvAlt { .. } => m,
+                m @ (Msg::Ping { .. } | Msg::Pong { .. }) if beats_unordered => m,
                 m => {
                     ord = ord.wrapping_add(1);
                     m
@@ -3777,6 +3806,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                     (_, m) => batch.push(m),
                 }
             }
+            let alt = batch.iter().any(|m| matches!(m, Msg::MvAlt { .. }));
             for m in batch.drain(..) {
                 if w.queue(&m).is_err() {
                     break 'run;
@@ -3784,6 +3814,11 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
             }
             if w.flush().await.is_err() {
                 break;
+            }
+            // 蓝牙上的鼠标副本：一次最多一条（只留最新的累计位置），隔 ALT_PACE 再发下一条。
+            // 写进去不等于发出去（中间有 64KB 的缓冲），不限速就会在蓝牙上越排越长，副本永远比 Wi-Fi 晚
+            if alt {
+                tokio::time::sleep(ALT_PACE).await;
             }
         }
         w.shutdown().await;

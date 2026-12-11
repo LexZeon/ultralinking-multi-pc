@@ -974,8 +974,8 @@ async fn probe_measures_each_path() {
     let p = paths.iter().find(|p| p["via"] == "lan").unwrap();
     // 局域网上还有一条 UDP 快速通道
     let u = paths.iter().find(|p| p["via"] == "udp").expect("应该有 UDP 快速通道");
-    assert!(u["received"].as_u64().unwrap() >= 150, "{v}");
-    assert!(p["sent"].as_u64().unwrap() >= 150, "{v}");
+    assert!(u["received"].as_u64().unwrap() >= 40, "{v}");
+    assert!(p["sent"].as_u64().unwrap() >= 40, "{v}");
     assert_eq!(p["lossPct"], 0.0, "{v}");
     assert!(p["p50"].as_f64().unwrap() < 20.0, "{v}");
     assert_eq!(a.h.probe("nobody", 100, false).await.unwrap()["error"], "notConnected");

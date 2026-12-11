@@ -70,9 +70,11 @@ pub enum BtState {
     Denied,
 }
 
-pub(crate) type SendFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+#[doc(hidden)]
+pub type SendFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 /// 发一个蓝牙包；返回 false 表示链路已断
-pub(crate) type SendFn = Box<dyn FnMut(Vec<u8>) -> SendFuture + Send>;
+#[doc(hidden)]
+pub type SendFn = Box<dyn FnMut(Vec<u8>) -> SendFuture + Send>;
 
 #[derive(Clone)]
 pub struct Bluetooth {
@@ -224,9 +226,15 @@ pub fn fake_link(delay_ms: u64) -> (DuplexStream, DuplexStream) {
             })
         })
     }
+    fake_link_with(185, |to| radio(to, delay_ms), |to| radio(to, delay_ms))
+}
+
+/// 模拟器用：两个方向的「无线电」由调用方给（收到要发的包，决定什么时候、送不送到 to）
+#[doc(hidden)]
+pub fn fake_link_with(mtu: usize, a_radio: impl FnOnce(UnboundedSender<Vec<u8>>) -> SendFn, b_radio: impl FnOnce(UnboundedSender<Vec<u8>>) -> SendFn) -> (DuplexStream, DuplexStream) {
     let (a_to_b, b_in) = tokio::sync::mpsc::unbounded_channel();
     let (b_to_a, a_in) = tokio::sync::mpsc::unbounded_channel();
-    (bridge(185, radio(a_to_b, delay_ms), a_in, Box::new(|| {})), bridge(185, radio(b_to_a, delay_ms), b_in, Box::new(|| {})))
+    (bridge(mtu, a_radio(a_to_b), a_in, Box::new(|| {})), bridge(mtu, b_radio(b_to_a), b_in, Box::new(|| {})))
 }
 
 /// 按 1 字节序号把包排回原来的顺序
