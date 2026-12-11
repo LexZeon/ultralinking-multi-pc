@@ -82,9 +82,9 @@ Send-Letters 'a'; Pump 300
 
 if (-not $NoCross) {
   # 2) 鼠标推出最左屏左边，到 Mac
-  [U]::SetCursorPos($b.X + 60, $b.Y + [Math]::Min($Y, $b.Height - 50)) | Out-Null; Pump 100
-  for ($i = 0; $i -lt 25; $i++) { [U]::Move(-20, 0); Pump 15 }
-  for ($i = 0; $i -lt 20; $i++) { [U]::Move(-10, 0); Pump 15 }
+  # 只推过边一点点：过去以后再走远了会穿过对面那块（可能很窄的）屏，点到别的窗口上
+  [U]::SetCursorPos($b.X + 20, $b.Y + [Math]::Min($Y, $b.Height - 50)) | Out-Null; Pump 100
+  for ($i = 0; $i -lt 6; $i++) { [U]::Move(-10, 0); Pump 15 }
   Pump 300
   "2 crossed: pos=$([U]::Pos())  $(Status)"
   # 3) 在 Mac 上点一下（落在 Mac 右半边的测试文本窗口里），打 "zq"：应进 Mac，不进本机
