@@ -14,6 +14,7 @@
       <h2 data-i18n="computers"></h2>
       <ul id="device-list" class="devices"></ul>
       <!-- 附近还没配对的电脑：不用打开「添加」就能看到，点「连接」直接开始配对 -->
+      <h2 id="nearby-h" data-i18n="nearbyTag" hidden></h2>
       <ul id="nearby" class="devices nearby" data-i18n-aria="nearby" hidden></ul>
       <button id="add-btn" class="add-btn"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5v10M5 10h10"/></svg><span data-i18n="addComputer"></span></button>
       <div id="perm" class="perm" hidden>
@@ -23,44 +24,25 @@
       <div class="only-arrange">
         <button id="group-btn" class="btn group-btn" hidden data-i18n="group"></button>
         <button id="size-btn" class="btn group-btn" hidden data-i18n="resetSize"></button>
-        <p id="group-hint" class="hint" data-i18n="groupHint"></p>
-        <h2 data-i18n="routes"></h2>
-        <ul id="edges" class="edges"></ul>
         <p id="lonely-note" class="hint" hidden></p>
       </div>
       <!-- 同一块显示器接在两台电脑上、认不出它此刻在显示谁时：问一句给谁用（排列和总览都显示） -->
       <div id="shared-note" class="shared-note" hidden></div>
-      <p class="hint only-overview" data-i18n="overviewNote"></p>
-      <p class="note" id="mode-note"></p>
+      <p class="note" id="mode-note" hidden></p>
       <!-- 接到 Claude、Cursor 等 AI 助手：一键写配置，或复制路径 / 提示词发给任何助手 -->
       <button id="ai-btn" class="add-btn ai-btn"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5l1.5 3.9 3.9 1.5-3.9 1.5L10 14.3l-1.5-3.9-3.9-1.5 3.9-1.5zM15.5 13l.6 1.5 1.4.5-1.4.5-.6 1.5-.6-1.5-1.4-.5 1.4-.5z"/></svg><span data-i18n="aiConnect"></span></button>
-      <label class="switch pref" data-i18n-title="prefBorderTip"><span data-i18n="prefBorder"></span>
-        <input type="checkbox" id="pref-border" role="switch" />
-        <span class="track" aria-hidden="true"><span class="thumb"></span></span>
-      </label>
-      <label class="switch pref" data-i18n-title="prefGameEdgeTip"><span data-i18n="prefGameEdge"></span>
-        <input type="checkbox" id="pref-game-edge" role="switch" />
-        <span class="track" aria-hidden="true"><span class="thumb"></span></span>
-      </label>
-      <label class="lang"><span data-i18n="language"></span>
-        <select id="lang"></select>
-      </label>
+      <!-- 不常用的开关都收进「设置」，侧栏只留电脑 -->
+      <button id="settings-btn" class="add-btn settings-btn"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h7M15 6h1M4 14h1M9 14h7"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg><span data-i18n="settings"></span></button>
     </aside>
 
     <!-- 内容层：排列区，不用玻璃 -->
     <section class="content">
       <header class="toolbar" data-tauri-drag-region>
-        <div class="heading" data-tauri-drag-region>
-          <nav class="views glass" role="tablist" data-i18n-aria="views">
-            <button role="tab" id="tab-arrange" data-view="arrange" data-i18n="viewArrange"></button>
-            <button role="tab" id="tab-overview" data-view="overview" data-i18n="viewOverview"></button>
-          </nav>
-          <h1 class="only-arrange" data-i18n="heading"></h1>
-          <p class="only-arrange" data-i18n="sub"></p>
-          <h1 class="only-overview" data-i18n="headingOverview"></h1>
-          <p class="only-overview live-sub-on" data-i18n="subOverview"></p>
-          <p class="only-overview live-sub-off"><span data-i18n="subOverviewOff"></span> <button id="live-cta" class="inline-cta" data-i18n="liveTurnOn"></button></p>
-        </div>
+        <nav class="views glass" role="tablist" data-i18n-aria="views">
+          <button role="tab" id="tab-arrange" data-view="arrange" data-i18n="viewArrange"></button>
+          <button role="tab" id="tab-overview" data-view="overview" data-i18n="viewOverview"></button>
+        </nav>
+        <span class="spacer" data-tauri-drag-region></span>
         <label class="switch" data-i18n-title="collabTip">
           <span id="collab-label" data-i18n="collab"></span>
           <input type="checkbox" id="collab" role="switch" />
@@ -72,6 +54,9 @@
         <div class="map-tools glass" role="toolbar">
           <button id="live-btn" class="live-btn only-overview" aria-pressed="false"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.75" y="4" width="14.5" height="10" rx="2.25"/><path d="M7.5 17h5"/><circle class="rec" cx="10" cy="9" r="1.6"/></svg><span></span></button>
           <span class="tool-sep only-overview"></span>
+          <button id="undo" class="icon-btn only-arrange" data-i18n-aria="undo" hidden><svg viewBox="0 0 20 20"><path d="M7.5 5L4.5 8l3 3"/><path d="M4.5 8h7a4 4 0 0 1 0 8H9"/></svg></button>
+          <button id="identify" class="icon-btn" data-i18n-title="identifyTip" data-i18n-aria="identify"><svg viewBox="0 0 20 20"><rect x="2.75" y="4" width="14.5" height="10" rx="2.25"/><path d="M7.5 17h5M9 7.5l1.25-1v5"/></svg></button>
+          <span class="tool-sep"></span>
           <button id="zoom-out" class="icon-btn" data-i18n-title="zoomOut" data-i18n-aria="zoomOut"><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
           <span id="zoom-level" class="zoom-level" aria-live="polite"></span>
           <button id="zoom-in" class="icon-btn" data-i18n-title="zoomIn" data-i18n-aria="zoomIn"><svg viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></svg></button>
@@ -79,18 +64,11 @@
           <button id="zoom-fit" class="icon-btn" data-i18n-title="fit" data-i18n-aria="fit"><svg viewBox="0 0 20 20"><path d="M4 8V4h4M12 4h4v4M16 12v4h-4M8 16H4v-4"/></svg></button>
         </div>
         <p class="map-hint only-arrange" data-i18n="mapHint"></p>
-        <p class="map-hint only-overview" data-i18n="mapHintOverview"></p>
+        <p class="map-hint only-overview live-hint-on" data-i18n="mapHintOverview"></p>
+        <p class="map-hint only-overview live-hint-off"><span data-i18n="subOverviewOff"></span> <button id="live-cta" class="inline-cta" data-i18n="liveTurnOn"></button></p>
         <div id="toast" class="toast glass" role="status" hidden></div>
       </div>
 
-      <footer class="actions">
-        <button id="identify" class="btn" data-i18n="identify"></button>
-        <button id="reset" class="btn only-arrange" data-i18n="reset"></button>
-        <span id="summary" class="status only-overview"></span>
-        <span class="spacer"></span>
-        <span id="status" class="status only-arrange" role="status"></span>
-        <button id="undo" class="btn only-arrange" data-i18n="undo" hidden></button>
-      </footer>
     </section>
   </div>
 
@@ -145,16 +123,47 @@
         <summary data-i18n="agentLog"></summary>
         <ul id="agent-log" class="agent-log"></ul>
       </details>
-      <h4 data-i18n="aiOther"></h4>
+      <details class="ai-other">
+      <summary data-i18n="aiOther"></summary>
       <p class="sheet-sub" data-i18n="aiOtherSub"></p>
       <div class="ai-copy">
         <button class="btn small prominent" id="ai-copy-prompt" data-i18n="aiCopyPrompt"></button>
         <button class="btn small" id="ai-copy-path" data-i18n="aiCopyPath"></button>
       </div>
       <code id="ai-path" class="ai-path"></code>
+      </details>
       <p class="sheet-foot left" data-i18n="aiFoot"></p>
       <div class="sheet-actions">
         <button type="button" class="btn" id="ai-close" data-i18n="close"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设置：这台电脑上不常改的选项 -->
+  <div id="settings-sheet" class="scrim" hidden>
+    <div class="sheet glass settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <h3 id="settings-title" data-i18n="settings"></h3>
+      <ul class="prefs">
+        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefBorder"></b><small data-i18n="prefBorderTip"></small></span>
+          <input type="checkbox" id="pref-border" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label></li>
+        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefGameEdge"></b><small data-i18n="prefGameEdgeTip"></small></span>
+          <input type="checkbox" id="pref-game-edge" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label></li>
+        <li id="pref-auto" hidden><label class="switch pref"><span class="pref-text"><b data-i18n="autoTitle"></b><small data-i18n="autoWhy"></small></span>
+          <input type="checkbox" id="pref-auto-on" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label></li>
+        <li><label class="pref lang"><b data-i18n="language"></b>
+          <select id="lang"></select>
+        </label></li>
+      </ul>
+      <div class="sheet-actions">
+        <button type="button" class="btn" id="reset" data-i18n="reset"></button>
+        <span class="spacer"></span>
+        <button type="button" class="btn prominent" id="settings-close" data-i18n="done"></button>
       </div>
     </div>
   </div>

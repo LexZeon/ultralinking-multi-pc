@@ -18,8 +18,6 @@ const $ = (id) => document.getElementById(id);
 const stage = $("stage");
 
 const OS_LABEL = { windows: "Windows", macos: "macOS" };
-const SIDE_KEY = { right: "sideRight", left: "sideLeft", bottom: "sideBottom", top: "sideTop" };
-const OPPOSITE = { right: "left", left: "right", bottom: "top", top: "bottom" };
 const MIN_SCALE = 0.01;
 const MAX_SCALE = 0.6;
 
@@ -846,9 +844,7 @@ function deviceRow(d) {
     li.querySelector(".dot").title += ` · ${t("bluetoothBackup")}`;
   }
   // 名字后面的小字：本机 / 几块屏 / 离线多久。空间不够时先缩这段，名字尽量完整
-  const extra = [d.local ? t("localTag") : null, d.displays.length > 1 && mode === "arrange" ? t("displays", { n: d.displays.length }) : null]
-    .filter(Boolean)
-    .join(" · ");
+  const extra = d.local ? t("localTag") : "";
   const c = document.createElement("span");
   c.className = "count";
   c.textContent = extra;
@@ -978,62 +974,15 @@ function renderSide() {
   const gb = $("group-btn");
   const canGroup = selected.size > 1 && !groups.some((g) => [...selected].every((s) => g.members.includes(s)) && g.members.length === selected.size);
   gb.hidden = !canGroup;
-  $("group-hint").hidden = canGroup || groups.length > 0;
-
-  const edges = $("edges");
-  edges.replaceChildren();
-  const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
-  // 只列跨电脑的路线；同一台电脑内部的屏之间由系统处理
-  const adj = adjacency(inUse()).filter((e) => devOf[e.from] !== devOf[e.to] && (devOf[e.from] === focus || devOf[e.to] === focus));
-  const selMulti = devices[devIndex(focus)]?.displays.length > 1;
-  if (adj.length === 0) {
-    const li = document.createElement("li");
-    li.className = "muted";
-    li.textContent = t("noNeighbor", { name: nameOf(focus) });
-    edges.appendChild(li);
-  }
-  for (const e of adj) {
-    const fromSel = devOf[e.from] === focus;
-    const mine = fromSel ? e.from : e.to;
-    const side = fromSel ? e.side : OPPOSITE[e.side];
-    const other = fromSel ? e.to : e.from;
-    const off = blocked(e.from, e.to);
-    const li = document.createElement("li");
-    li.className = off ? "off" : "";
-    const btn = document.createElement("button");
-    btn.className = "route";
-    btn.setAttribute("aria-pressed", String(!off));
-    btn.title = t(off ? "linkOff" : "linkOn", { a: screenName(mine), b: screenName(other) });
-    const here = selMulti ? rects.find((x) => x.id === mine) : null;
-    btn.textContent = (here ? devices[devIndex(focus)].displays[here.di].name + " · " : "") + t("exit", { side: t(SIDE_KEY[side]) });
-    const b = document.createElement("b");
-    b.textContent = screenName(other);
-    btn.append(b);
-    if (off) {
-      const tag = document.createElement("span");
-      tag.className = "tag";
-      tag.textContent = t("routeOff");
-      btn.append(tag);
-    }
-    btn.addEventListener("click", () => toggleLink(e.from, e.to));
-    li.append(btn);
-    edges.appendChild(li);
-  }
 
   autosave();
   const lonely = isolated(inUse(), localDev(), blocked);
-  const status = $("status");
-  status.textContent = t("autoSaved");
-  status.classList.add("ok");
   $("undo").hidden = !undoStack.length;
   $("undo").title = t("undoTip", { key: isMac() ? "⌘Z" : "Ctrl+Z" });
-  $("summary").textContent = t("summary", { n: devices.length, on: devices.filter((d) => d.online).length });
   // 没和本机连上的电脑：只是说明，不算错误
   const note = $("lonely-note");
   note.hidden = !lonely.length;
-  // 选中的那台已经在「鼠标走向」里说过没挨着，这里不再重复它的名字
-  const others = adj.length ? lonely : lonely.filter((id) => id !== focus);
-  note.textContent = others.length ? t("isolatedNote", { name: others.map(nameOf).join(t("listSep")) }) : "";
+  note.textContent = lonely.length ? t("isolatedNote", { name: lonely.map(nameOf).join(t("listSep")) }) : "";
   // 隔开放是允许的（不互联、只在总览里操控），所以不自动吸过去；给一个一键「靠过去」
   if (isolated(inUse(), localDev(), () => false).length) {
     const b = document.createElement("button");
@@ -1246,7 +1195,9 @@ function attachLonely() {
 async function setCollab(on, push = true) {
   collab = on;
   $("collab").checked = on;
-  $("mode-note").textContent = t(on ? "noteOn" : "noteOff", { esc: escKey() });
+  // 开着时一句话说清怎么回来；关着时不用解释
+  $("mode-note").textContent = on ? t("noteOn", { esc: escKey() }) : "";
+  $("mode-note").hidden = !on;
   document.body.classList.toggle("collab-on", on);
   updateFakeTray();
   if (push) await api.setCollabMode(on);
@@ -1340,15 +1291,36 @@ document.addEventListener("keydown", (e) => {
 });
 
 $("reset").addEventListener("click", () => {
+  closeSettings();
+  setView("arrange");
   rects = defaultRects(devices, unit);
   autoFit = true;
   fitView();
   render();
+  showToast(t("resetDone", { key: isMac() ? "⌘Z" : "Ctrl+Z" }), 3500, { label: t("undo"), run: undo });
 });
 
 $("identify").addEventListener("click", () => {
   stage.classList.add("identify");
   setTimeout(() => stage.classList.remove("identify"), 1800);
+});
+
+// —— 设置：不常改的开关收在这里，侧栏只留电脑 ——
+function openSettings() {
+  $("settings-sheet").hidden = false;
+  refreshAutostart();
+  $("settings-close").focus();
+}
+function closeSettings() {
+  $("settings-sheet").hidden = true;
+}
+$("settings-btn").addEventListener("click", openSettings);
+$("settings-close").addEventListener("click", closeSettings);
+$("settings-sheet").addEventListener("click", (e) => e.target === e.currentTarget && closeSettings());
+document.addEventListener("keydown", (e) => e.key === "Escape" && !$("settings-sheet").hidden && closeSettings());
+$("pref-auto-on").addEventListener("change", async (e) => {
+  const now = await api.setAutostart(e.target.checked);
+  if (now != null) e.target.checked = now;
 });
 
 // —— 浏览器预览用的假托盘 ——
@@ -1446,9 +1418,8 @@ async function renderNearby() {
   ul.replaceChildren(
     ...list.map((f) => {
       const li = document.createElement("li");
-      li.innerHTML = `<span class="swatch"></span><span class="dn"></span><span class="near"></span><button class="ctl"></button>`;
+      li.innerHTML = `<span class="swatch"></span><span class="dn"></span><button class="ctl"></button>`;
       li.querySelector(".dn").textContent = f.name;
-      li.querySelector(".near").textContent = t("nearbyTag");
       li.title = `${f.name} · ${OS_LABEL[f.os] ?? f.os}`;
       const b = li.querySelector("button");
       b.textContent = t("connect");
@@ -1461,7 +1432,7 @@ async function renderNearby() {
       return li;
     }),
   );
-  ul.hidden = !list.length;
+  ul.hidden = $("nearby-h").hidden = !list.length;
 }
 
 // 刚配对上：切到排列页、选中新电脑并把它指给用户看，告诉他放在了哪边、不对就拖
@@ -1683,8 +1654,8 @@ async function setupWelcome() {
 
 async function refreshAutostart() {
   const on = await api.getAutostart();
-  $("perm-auto").hidden = on == null;
-  $("perm-auto-on").checked = !!on;
+  $("perm-auto").hidden = $("pref-auto").hidden = on == null;
+  $("perm-auto-on").checked = $("pref-auto-on").checked = !!on;
 }
 
 function openWelcome() {
