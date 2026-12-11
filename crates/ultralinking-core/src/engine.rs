@@ -22,6 +22,8 @@ mod clip_impl;
 use clip_impl::ClipReq;
 #[path = "engine_power.rs"]
 mod power_impl;
+#[path = "engine_skip.rs"]
+mod skip_impl;
 
 use crate::proto::{Msg, SwitchMsg, VERSION_SWITCH, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
@@ -203,6 +205,9 @@ pub struct DeviceView {
     /// 线接着、系统却没启用的显示器（型号名）：比如 Windows 设成了「仅电脑屏幕」。只有本机知道
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub idle: Vec<IdleView>,
+    /// 在线但暂时不能用、光标跳过它：locked（锁屏）/ asleep（要睡了）/ noControl（没授权、钩子没装上）。离线看 online
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absent: Option<&'static str>,
 }
 
 /// 接着但没启用的显示器
@@ -267,6 +272,8 @@ pub struct Status {
     pub monitors: Option<serde_json::Value>,
     /// 保持唤醒：拿着没有、因为哪几台上有人在用；本机锁着没有
     pub power: serde_json::Value,
+    /// 暂时不在的电脑被跳过：本机自己的状态（me）、被跳过的电脑和原因（skipped）
+    pub skip: serde_json::Value,
 }
 
 #[derive(Default)]
@@ -286,6 +293,8 @@ enum Cmd {
     Lock(Option<bool>),
     /// 别的电脑交过来的光标在边上停够了没有
     DwellCheck,
+    /// 本机状态可能变了（系统说要睡了 / 醒了）：马上看一眼、告诉别的电脑
+    SkipTick,
     LocalPref(String, serde_json::Value),
     GameEdge(bool),
     BtRace(bool),
@@ -840,6 +849,8 @@ struct Engine {
     /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管），各自按着哪些键：
     /// 它走了只松开它自己按着的，正在这台上的鼠标那边按着的键不动
     kb_from: HashMap<String, HashSet<u16>>,
+    /// Mac 键盘操作 Windows：⌘ 按下后还没配别的键（单按 ⌘ 松开 = 按一下 Win，开始菜单）
+    cmd_tap: Option<u16>,
     /// 上次告诉别的电脑「这台刚点过」的时间：连点时不重复发
     click_said: Option<Instant>,
     /// 键鼠交出去以后本机光标该停在的位置（交出后第一次 tick 记下）。光标离开这里 = 冻结失效了
@@ -890,6 +901,7 @@ struct Engine {
     files: files_impl::FilesState,
     /// 保持唤醒、一起锁屏
     power: power_impl::PowerState,
+    skip: skip_impl::SkipState,
 }
 
 struct ProbeRun {
@@ -1153,6 +1165,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         rings: (0, String::new()),
         kb_to: None,
         kb_from: HashMap::new(),
+        cmd_tap: None,
         click_said: None,
         park: None,
         pairing: None,
@@ -1175,6 +1188,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         bt_race: true,
         files: files_impl::FilesState::new(),
         power: Default::default(),
+        skip: Default::default(),
         screen_asked: false,
         my_perms: Vec::new(),
         peer_perms: HashMap::new(),
@@ -1357,8 +1371,7 @@ impl Engine {
             }
         }
         {
-            let sessions = &self.sessions;
-            let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
+            let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || self.available(d));
             match landing {
                 Some(l) => {
                     // 拖着文件出去：本机这边的拖放先安全结束，文件清单随后交给控制方
@@ -1680,6 +1693,7 @@ impl Engine {
             elsewhere: Vec::new(),
             hotkey: None,
             idle: self.idle_views(),
+            absent: None,
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
         peers.sort_by_key(|p| p.paired_at);
@@ -1704,12 +1718,14 @@ impl Engine {
                 elsewhere: Vec::new(),
                 hotkey: None,
                 idle: Vec::new(),
+                absent: None,
             });
         }
         let nums = self.numbers();
         let away = self.elsewhere();
         for d in devices.iter_mut() {
             d.hotkey = nums.iter().find(|(_, id)| *id == d.id).map(|(n, _)| *n);
+            d.absent = self.absent(&d.id).filter(|&w| w != "offline");
             let prefix = format!("{}/", d.id);
             d.elsewhere = d.displays.iter().filter(|s| away.contains(&format!("{prefix}{}", s.id))).map(|s| s.id.clone()).collect();
         }
@@ -1748,6 +1764,7 @@ impl Engine {
             loop_stats: self.loop_stats.clone(),
             bt_race: self.bt_race,
             power: self.power_status(),
+            skip: self.skip_status(),
             wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
             drag: self.files.trace.iter().cloned().collect(),
             monitors: Some(self.monitors_status()),
@@ -2064,11 +2081,10 @@ impl Engine {
             self.hub.set_zones(vec![]);
             return;
         }
-        let sessions = &self.sessions;
-        let z = self.world().zones(&self.me.id, &|d| sessions.contains_key(d));
+        let z = self.world().zones(&self.me.id, &|d| self.available(d));
         self.shared.lock().unwrap().edges = z
             .iter()
-            .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev }))
+            .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev, "via": z.via }))
             .collect();
         self.hub.set_zones(z);
     }
@@ -2460,6 +2476,7 @@ impl Engine {
 
     fn lost_peer(&mut self, peer: &str) {
         self.power_lost(peer);
+        self.skip_lost(peer);
         self.drop_kb_from(peer);
         if self.kb_to.as_deref() == Some(peer) {
             self.kb_to = None;
@@ -2582,6 +2599,38 @@ impl Engine {
             }
         } else {
             self.drop_kb_from(peer);
+        }
+    }
+
+    /// 别的电脑的键盘按了一个键：Mac 和 Windows 之间 ⌘/Ctrl 对调（复制粘贴同一个手势）。
+    /// Mac 键盘操作 Windows 时 Win 键：Mac 的 Control = Win（Control+P 投屏、Control+D 桌面……），
+    /// 单按一下 ⌘ = 按一下 Win（开始菜单）。Win+L 系统不让模拟，直接锁屏
+    fn peer_key(&mut self, peer: &str, other_os: &str, raw: u16, down: bool) {
+        let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
+        let hid = if swap { keymap::swap_cmd_ctrl(raw) } else { raw };
+        let mac_on_win = other_os == "macos" && self.me.os == "windows";
+        let is_cmd = raw == keymap::L_GUI || raw == keymap::R_GUI;
+        if mac_on_win {
+            if down {
+                self.cmd_tap = if is_cmd { Some(raw) } else { None };
+            }
+            if down && hid == keymap::L_KEY && (self.injector.holds(keymap::L_GUI) || self.injector.holds(keymap::R_GUI)) {
+                log::info!("Win+L：锁屏");
+                self.cfg.platform.lock_screen();
+                return;
+            }
+        }
+        if let Some(held) = self.kb_from.get_mut(peer) {
+            if down {
+                held.insert(hid);
+            } else {
+                held.remove(&hid);
+            }
+        }
+        self.injector.key(hid, down);
+        if mac_on_win && !down && is_cmd && self.cmd_tap.take() == Some(raw) {
+            self.injector.key(keymap::L_GUI, true);
+            self.injector.key(keymap::L_GUI, false);
         }
     }
 
@@ -2892,6 +2941,7 @@ impl Engine {
         if n.is_multiple_of(4) {
             let t = Instant::now();
             self.power_tick();
+            self.skip_tick();
             self.loop_stats.record("tick.power", t);
         }
         // 显示器变化（插拔、改分辨率、改缩放）
@@ -3002,6 +3052,7 @@ impl Engine {
             Cmd::ProbeEnd => self.probe_end(),
             Cmd::Lock(on) => self.set_lock(on.unwrap_or(!self.locked)),
             Cmd::DwellCheck => self.dwell_check(),
+            Cmd::SkipTick => self.skip_tick(),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
             Cmd::TestBtDial(s, peer) => self.spawn_conn(Some(Wire::Bluetooth(s)), None, true, Some(peer), false),
             Cmd::BtRace(on) => {
@@ -3462,6 +3513,7 @@ impl Engine {
             let _ = conn.tx.send(self.peers_msg());
         }
         // 刚连上（或刚装好新版重启）的电脑：这台正有人在用就马上说一声，不等下一个 20 秒
+        self.skip_hello(&conn);
         if conn.version >= crate::proto::VERSION_POWER && self.power_using() {
             let _ = conn.tx.send(Msg::Power(crate::proto::PowerMsg::Active));
         }
@@ -3670,6 +3722,9 @@ impl Engine {
             Msg::Motion { dx, dy } => self.motion_in(&peer, dx, dy),
             Msg::Mv { s, x, y, .. } => self.on_mv(conn, s, x, y, MvPath::Tcp),
             Msg::Button { b, down } => {
+                if down {
+                    self.cmd_tap = None; // ⌘+点击不是单按 ⌘
+                }
                 if self.controlled_by.as_deref() == Some(&peer) && !(b == 0 && !down && self.drag_button_up()) {
                     self.injector.button(b, down);
                     // 别的电脑的鼠标过来在本机点了一下（越边过来的，或总览里点的）：也算本机被点。AI 的点击不算
@@ -3686,17 +3741,8 @@ impl Engine {
             Msg::Key { hid, down } => {
                 let mine = self.controlled_by.as_deref() == Some(&peer);
                 if mine || self.kb_from.contains_key(&peer) {
-                    let other_os = self.trusted.get(&peer).map(|p| p.os.as_str()).unwrap_or("");
-                    let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
-                    let hid = if swap { keymap::swap_cmd_ctrl(hid) } else { hid };
-                    if let Some(held) = self.kb_from.get_mut(&peer) {
-                        if down {
-                            held.insert(hid);
-                        } else {
-                            held.remove(&hid);
-                        }
-                    }
-                    self.injector.key(hid, down);
+                    let other_os = self.trusted.get(&peer).map(|p| p.os.clone()).unwrap_or_default();
+                    self.peer_key(&peer, &other_os, hid, down);
                 }
             }
             Msg::PointerHere => self.on_pointer_here(&peer),
@@ -3803,6 +3849,7 @@ impl Engine {
             }
             m @ (Msg::Agent { .. } | Msg::AgentStop | Msg::EnterHere | Msg::Paste { .. } | Msg::ClipboardGet | Msg::ClipboardText { .. } | Msg::AsciiInput { .. }) => self.agent_msg(peer, m),
             Msg::Power(m) => self.power_msg(peer, m),
+            Msg::Presence(p) => self.presence_msg(peer, p),
             Msg::Hello { .. } | Msg::PairShowing | Msg::PairSpake(_) | Msg::PairConfirm(_) | Msg::PairResult { .. } => {}
         }
     }
@@ -4033,8 +4080,7 @@ impl Engine {
                     self.hub.release(None);
                     return;
                 }
-                let sessions = &self.sessions;
-                match self.world().cross(&self.me.id, &display, side, x, y, &|d| sessions.contains_key(d)) {
+                match self.world().cross(&self.me.id, &display, side, x, y, &|d| self.available(d)) {
                     Some(l) => {
                         self.enter_remote(l.dev, l.display, l.x, l.y, (x, y));
                         self.drag_crossed_local();

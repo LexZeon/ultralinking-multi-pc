@@ -236,9 +236,27 @@ pub fn set_input(id: &str, code: u16) -> bool {
 // 「仅消息」窗口（收不到广播），所以建一个从不显示的普通顶层窗口。
 
 static DISPLAY_CHANGED: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+/// 系统要睡（true）/ 醒来（false）：同一个窗口收 WM_POWERBROADCAST（顶层窗口都会收到）
+static SLEEP_CHANGED: std::sync::OnceLock<std::sync::Arc<dyn Fn(bool) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// 登记睡眠通知（窗口由 [`watch`] 建；它没建起来时收不到，靠断线兜底）
+pub fn watch_sleep(changed: std::sync::Arc<dyn Fn(bool) + Send + Sync>) {
+    let _ = SLEEP_CHANGED.set(changed);
+}
 
 unsafe extern "system" fn watch_proc(h: windows_sys::Win32::Foundation::HWND, msg: u32, w: windows_sys::Win32::Foundation::WPARAM, l: LPARAM) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if msg == WM_POWERBROADCAST {
+        // PBT_APMSUSPEND = 4：几秒内就睡；PBT_APMRESUMESUSPEND = 7 / PBT_APMRESUMEAUTOMATIC = 0x12：醒了
+        let asleep = match w as u32 {
+            4 => Some(true),
+            7 | 0x12 => Some(false),
+            _ => None,
+        };
+        if let (Some(a), Some(f)) = (asleep, SLEEP_CHANGED.get()) {
+            f(a);
+        }
+    }
     let hit = match msg {
         WM_DISPLAYCHANGE | WM_DPICHANGED => true,
         // 改缩放、任务栏挪屏都会改工作区

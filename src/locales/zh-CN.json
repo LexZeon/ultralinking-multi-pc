@@ -310,5 +310,10 @@
   "prefKeepAwake": "用一台时，其他几台保持唤醒",
   "prefKeepAwakeTip": "在用其中一台时，其他几台不因闲置黑屏、睡眠、锁屏",
   "prefLockTogether": "一起锁屏",
-  "prefLockTogetherTip": "锁上正在用的这台，其他几台跟着锁"
+  "prefLockTogetherTip": "锁上正在用的这台，其他几台跟着锁",
+  "skip_locked": "已锁屏 · 光标跳过它",
+  "skip_asleep": "要睡了 · 光标跳过它",
+  "skip_noControl": "没授权 · 光标跳过它",
+  "linkAway": "{name} 暂时用不了，这条边先不通；它回来后自动接上。",
+  "bridgeTip": "{skipped} 暂时不在，{a} 和 {b} 先直接连着，像拔掉了一块显示器；它回来后自动恢复原样。"
 }

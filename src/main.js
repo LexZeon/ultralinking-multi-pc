@@ -343,6 +343,49 @@ function setupMap() {
 // place() 只改位置和大小，平移缩放时每帧最多跑一次，不碰 DOM 结构。
 const els = new Map(); // rect id → 元素
 let linkEls = []; // [{ el, line, e }] 跨电脑的连接点
+let bridgeEls = []; // [{ el, b }] 跳过暂时不在的电脑、临时接上的两台之间的虚线
+
+// 光标能不能推进这台：在线、没锁屏/睡着/没授权（核心库的 absent）
+const usable = (d) => !!d && (d.local || (d.online && !d.absent));
+const skipText = (d) => (!d.online ? offlineText(d) : t(`skip_${d.absent}`));
+
+// 像拔掉一块显示器：某台暂时不在时，它左右（上下）两边挨着它的电脑临时接上（和核心库 geometry.rs 的 routes 一样）。
+// 只往右、往下找，每对只画一次；只穿过真挨着的电脑，不跨空白，不穿用户断开的连接
+function bridges() {
+  const rs = inUse();
+  const devOf = (r) => devices[devIndex(r.dev)];
+  const touch = (a, b, side) => {
+    if (a === b || blocked(a.id, b.id)) return null;
+    const ok = side === "right" ? a.x + a.w === b.x : a.y + a.h === b.y;
+    if (!ok) return null;
+    const lo = side === "right" ? Math.max(a.y, b.y) : Math.max(a.x, b.x);
+    const hi = side === "right" ? Math.min(a.y + a.h, b.y + b.h) : Math.min(a.x + a.w, b.x + b.w);
+    return hi > lo ? [lo, hi] : null;
+  };
+  const out = [];
+  for (const a of rs) {
+    if (!usable(devOf(a))) continue;
+    for (const side of ["right", "bottom"]) {
+      const walk = (s, via, depth) => {
+        if (depth > 8) return;
+        for (const c of rs) {
+          if (c.dev === a.dev || !touch(s, c, side)) continue;
+          if (usable(devOf(c))) {
+            // 中间那台不在了，两边直接对上：共享段按 a 和 c 自己的重叠算
+            const lo = side === "right" ? Math.max(a.y, c.y) : Math.max(a.x, c.x);
+            const hi = side === "right" ? Math.min(a.y + a.h, c.y + c.h) : Math.min(a.x + a.w, c.x + c.w);
+            if (hi > lo && !out.some((o) => o.a === a && o.c === c)) out.push({ a, c, side, lo, hi, via });
+          } else walk(c, via.includes(c.dev) ? via : [...via, c.dev], depth + 1);
+        }
+      };
+      for (const b of rs) {
+        if (b.dev === a.dev || usable(devOf(b)) || !touch(a, b, side)) continue;
+        walk(b, [b.dev], 0);
+      }
+    }
+  }
+  return out;
+}
 let frameEls = []; // [{ el, g }] 分组外框
 let guideEls = []; // 参考线
 let guides = []; // 当前要画的参考线（世界坐标）
@@ -373,7 +416,7 @@ function build() {
     const el = document.createElement("div");
     el.className = `monitor d${r.di}`;
     el.classList.toggle("selected", selected.has(r.dev));
-    el.classList.toggle("offline", !d.online);
+    el.classList.toggle("offline", !usable(d));
     // 自动识别：同一块显示器接在两台电脑上，此刻切到了另一台（读显示器的输入源得知）
     const shows = showsElsewhere(d, s);
     el.classList.toggle("away", away.has(r.id) || !!shows);
@@ -382,10 +425,11 @@ function build() {
     el.innerHTML = `<span class="art a${(n - 1) % 5}"></span><span class="num"></span>
       <span class="label"><span class="name"></span><span class="meta"></span></span>`;
     // 离线（关机、软件没开、断网）：屏幕中间写明，键鼠不会穿过去；上线后自动恢复
-    if (!d.online) {
+    // 锁屏、要睡、没授权：同样变淡，写明光标暂时跳过它
+    if (!usable(d)) {
       const pill = document.createElement("span");
       pill.className = "off-pill";
-      pill.textContent = offlineText(d);
+      pill.textContent = skipText(d);
       el.append(pill);
     }
     if (shows && d.online) {
@@ -443,17 +487,28 @@ function buildOverlays() {
   frameEls.forEach(({ el, label }) => (el.remove(), label?.remove()));
   linkEls = [];
   frameEls = [];
+  bridgeEls.forEach(({ el }) => el.remove());
+  bridgeEls = [];
+  for (const b of bridges()) {
+    const el = document.createElement("div");
+    el.className = `bridge ${b.side === "right" ? "h" : "v"}`;
+    const names = b.via.map((id) => devices[devIndex(id)]?.name ?? id);
+    el.title = t("bridgeTip", { skipped: names.join("、"), a: devices[devIndex(b.a.dev)].name, b: devices[devIndex(b.c.dev)].name });
+    el.setAttribute("aria-label", el.title);
+    stage.append(el);
+    bridgeEls.push({ el, b });
+  }
   const devOf = Object.fromEntries(rects.map((r) => [r.id, r.dev]));
   for (const e of adjacency(inUse())) {
     if (devOf[e.from] === devOf[e.to]) continue; // 电脑内部的屏之间由系统处理
     const off = disabled.has(linkKey(e.from, e.to));
     // 一头的电脑离线：这条边现在走不通，画成灰色虚线；上线后自动接上
-    const down = [devOf[e.from], devOf[e.to]].map((id) => devices.find((d) => d.id === id)).find((d) => d && !d.online);
+    const down = [devOf[e.from], devOf[e.to]].map((id) => devices.find((d) => d.id === id)).find((d) => d && !usable(d));
     const line = document.createElement("div");
     line.className = `link-line ${e.side === "right" ? "v" : "h"}${off ? " off" : ""}${down && !off ? " idle" : ""}`;
     const el = document.createElement("button");
     el.className = `link${off ? " off" : ""}${down && !off ? " idle" : ""}`;
-    el.title = t(off ? "linkOff" : "linkOn", { a: screenName(e.from), b: screenName(e.to) }) + (down && !off ? " " + t("linkIdle", { name: down.name }) : "");
+    el.title = t(off ? "linkOff" : "linkOn", { a: screenName(e.from), b: screenName(e.to) }) + (down && !off ? " " + t(down.online ? "linkAway" : "linkIdle", { name: down.name }) : "");
     el.setAttribute("aria-label", el.title);
     el.setAttribute("aria-pressed", String(!off));
     el.innerHTML = off
@@ -523,6 +578,21 @@ function place() {
     if (el.classList.contains("mini") !== mini) el.classList.toggle("mini", mini);
     const half = mini ? 9 : 13;
     el.style.transform = `translate3d(${X(x) - half}px, ${Y(y) - half}px, 0)`;
+  }
+  for (const { el, b } of bridgeEls) {
+    // 从 a 的边画到 c 的边，横穿被跳过的电脑，在重叠段中间
+    const mid = (b.lo + b.hi) / 2;
+    if (b.side === "right") {
+      const x0 = X(b.a.x + b.a.w);
+      el.style.transform = `translate3d(${x0}px, ${Y(mid) - 11}px, 0)`;
+      el.style.width = `${Math.max(0, X(b.c.x) - x0)}px`;
+      el.style.height = "";
+    } else {
+      const y0 = Y(b.a.y + b.a.h);
+      el.style.transform = `translate3d(${X(mid) - 11}px, ${y0}px, 0)`;
+      el.style.height = `${Math.max(0, Y(b.c.y) - y0)}px`;
+      el.style.width = "";
+    }
   }
   for (const { el, dev, label } of frameEls) {
     const rs = rects.filter((r) => r.dev === dev);
@@ -864,12 +934,12 @@ function deviceRow(d) {
   li.classList.toggle("selected", selected.has(d.id));
   li.tabIndex = 0;
   li.setAttribute("aria-selected", String(selected.has(d.id)));
-  li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${d.online ? "on" : ""}" title="${d.online ? t("online") : offlineText(d)}"></span>`;
+  li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${usable(d) ? "on" : d.online ? "away" : ""}" title="${usable(d) ? t("online") : skipText(d)}"></span>`;
   li.querySelector(".dn").textContent = d.name;
   li.title = d.name;
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
   // 走蓝牙：在线圆点换成同样绿色的蓝牙记号（不占地方）；局域网带蓝牙热备用只在提示里说
-  if (d.online && d.link === "bluetooth") {
+  if (usable(d) && d.link === "bluetooth") {
     const dot = li.querySelector(".dot");
     const bt = btGlyph("viaBluetooth");
     bt.title += dot.title.replace(t("online"), "");
@@ -1870,7 +1940,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.local, d.os, d.elsewhere ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();
