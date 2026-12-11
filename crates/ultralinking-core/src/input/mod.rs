@@ -1042,6 +1042,11 @@ impl Injector {
         self.p.inject_wheel(dx, dy);
     }
 
+    /// 这个键现在被注入按着
+    pub fn holds(&self, hid: u16) -> bool {
+        self.keys.contains(&hid)
+    }
+
     pub fn key(&mut self, hid: u16, down: bool) {
         if down {
             self.keys.insert(hid);
