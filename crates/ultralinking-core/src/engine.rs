@@ -256,6 +256,8 @@ enum Cmd {
     Showing(crate::monitor::Report),
     /// 系统说显示器变了（插拔、分辨率、缩放、排列、睡醒）：马上重新看，不等轮询
     DisplaysChanged,
+    /// 后台线程读完了显示器：结果、谁要的、花了多少毫秒
+    DisplaysRead(Vec<Display>, &'static str, f32),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -711,6 +713,12 @@ struct Engine {
     display_event_at: Option<Instant>,
     /// 最近一次发现屏幕列表真的变了，是谁发现的（event / poll）和时间
     display_change: Option<(&'static str, Instant)>,
+    /// 系统最近一次报的显示器（不含摘掉的）。枚举显示器在 Windows 上偶尔要几百毫秒（CreateDC、读 EDID），
+    /// 所以放到单独的线程里做，主循环只用这份结果，不能等（等的时候键鼠全卡住）
+    real: Vec<Display>,
+    /// 正在后台读显示器；读的时候又有人要读：读完再读一次（记下是谁要的）
+    displays_busy: bool,
+    displays_again: Option<&'static str>,
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
@@ -821,6 +829,8 @@ pub struct LoopStats {
     pub max_what: String,
     /// 收到的鼠标位移之间隔了超过 40ms 的次数（被控时；对方在连续移动时说明路上卡了）
     pub gaps: u64,
+    /// 后台读一次显示器最慢花了多少毫秒（不在主循环里，只是记下来）
+    pub displays_max_ms: f32,
     /// 鼠标位移先从哪条路到的（另一份到了就丢掉）
     pub udp_first: u64,
     pub tcp_first: u64,
@@ -922,7 +932,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let (private, public) = store.identity();
     let id = device_id(&public);
     let parked = Parked::load(&cfg.dir);
-    let me = DeviceInfo { id: id.clone(), name: cfg.name.clone(), os: cfg.platform.os().into(), displays: parked.merge(cfg.platform.displays()) };
+    let real0 = cfg.platform.displays();
+    let me = DeviceInfo { id: id.clone(), name: cfg.name.clone(), os: cfg.platform.os().into(), displays: parked.merge(real0.clone()) };
 
     let listener = match TcpListener::bind(("0.0.0.0", cfg.port)).await {
         Ok(l) => l,
@@ -999,6 +1010,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         display_event_count: 0,
         display_event_at: None,
         display_change: None,
+        real: real0,
+        displays_busy: false,
+        displays_again: None,
         collab,
         collab_rev,
         prefs,
@@ -1836,7 +1850,7 @@ impl Engine {
         // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号也算「给别的电脑用」
         let mut away_now = away.clone();
         away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| away.contains(old)).map(|(new, _)| new));
-        self.parked.sync(&self.cfg.platform, &self.cfg.dir, &away_now, &claimed, &self.ev_tx);
+        self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &claimed, &self.ev_tx);
         self.refresh_monitor_ids();
         // 本机自己读出「在显示别的电脑」的屏：光标也不进去（推出来的只影响连接，不挡本机光标，免得推错了挡住看得见的屏）
         if let Some(r) = self.showing.get(&self.me.id) {
@@ -1874,7 +1888,41 @@ impl Engine {
     }
 
     fn refresh_displays_from(&mut self, by: &'static str) {
-        let real = self.cfg.platform.displays();
+        if self.displays_busy {
+            // 系统通知优先：记成 event，读完马上再读一次
+            if self.displays_again != Some("event") {
+                self.displays_again = Some(by);
+            }
+            return;
+        }
+        self.displays_busy = true;
+        let (p, tx) = (self.cfg.platform.clone(), self.ev_tx.clone());
+        let spawned = std::thread::Builder::new().name("ulpc-displays".into()).spawn(move || {
+            let t = Instant::now();
+            let real = p.displays();
+            let _ = tx.send(Ev::Cmd(Cmd::DisplaysRead(real, by, t.elapsed().as_secs_f32() * 1000.0)));
+        });
+        if spawned.is_err() {
+            self.displays_busy = false;
+        }
+    }
+
+    fn on_displays_read(&mut self, real: Vec<Display>, by: &'static str, ms: f32) {
+        self.displays_busy = false;
+        if ms > 50.0 {
+            log::info!("读显示器花了 {ms:.0}ms（{by}，在后台线程，没卡键鼠）");
+        }
+        self.loop_stats.displays_max_ms = self.loop_stats.displays_max_ms.max(ms);
+        if !real.is_empty() {
+            self.real = real.clone();
+        }
+        self.apply_displays(real, by);
+        if let Some(again) = self.displays_again.take() {
+            self.refresh_displays_from(again);
+        }
+    }
+
+    fn apply_displays(&mut self, real: Vec<Display>, by: &'static str) {
         let d = self.parked.merge(real.clone());
         if d != self.me.displays && !real.is_empty() {
             self.display_change = Some((by, Instant::now()));
@@ -2624,6 +2672,7 @@ impl Engine {
                 self.on_showing(me, r);
             }
             Cmd::DisplaysChanged => self.on_displays_changed(),
+            Cmd::DisplaysRead(real, by, ms) => self.on_displays_read(real, by, ms),
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
                 *self.parked.failed.lock().unwrap() = failed;
@@ -4102,7 +4151,7 @@ impl Parked {
 
     /// 让「摘掉的屏」和排列里标的一致：新标的摘掉，取消标记的恢复。
     /// claimed：本机没标、但别的电脑上同一块显示器被标成「给别的电脑用」的屏 —— 意思是它该给本机用了
-    fn sync(&self, platform: &Arc<dyn Platform>, dir: &std::path::Path, away: &HashSet<String>, claimed: &HashSet<String>, ev: &UnboundedSender<Ev>) {
+    fn sync(&self, platform: &Arc<dyn Platform>, real: &[Display], dir: &std::path::Path, away: &HashSet<String>, claimed: &HashSet<String>, ev: &UnboundedSender<Ev>) {
         use std::sync::atomic::Ordering;
         if !platform.can_detach() || self.busy.load(Ordering::Acquire) {
             return;
@@ -4118,7 +4167,6 @@ impl Parked {
             n
         };
         let failed_before = self.failed.lock().unwrap().as_ref() == Some(&want);
-        let real = platform.displays();
         let parked = self.list.lock().unwrap().clone();
         let detach: Vec<Display> = if failed_before { vec![] } else { real.iter().filter(|d| away.contains(&d.id)).cloned().collect() };
         let restored: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id)).map(|d| d.id.clone()).collect();
