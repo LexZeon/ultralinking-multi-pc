@@ -109,10 +109,12 @@ export async function setLanguage(lang) {
 // 所有电脑共用的偏好（语言、边框）：在一台上改，其他电脑跟着变
 export async function sharedPrefs() {
   if (inTauri) return (await tauri.core.invoke("shared_prefs")) ?? {};
-  return {};
+  try { return JSON.parse(store.get("ul.prefs") ?? "{}"); } catch { return {}; }
 }
 export async function setSharedPref(key, value) {
   if (inTauri) return tauri.core.invoke("set_shared_pref", { key, value });
+  const p = await sharedPrefs();
+  store.set("ul.prefs", JSON.stringify({ ...p, [key]: value }));
 }
 export function onPrefsChanged(cb) {
   if (inTauri) tauri.event.listen("prefs-changed", (e) => cb(e.payload ?? {}));
@@ -138,7 +140,7 @@ export async function foundDevices() {
 
 export async function engineStatus() {
   if (inTauri) return tauri.core.invoke("engine_status");
-  return { collab: store.get(KEY_MODE) === "1", permission: true, input: true, focus: null, controlledBy: null };
+  return { collab: store.get(KEY_MODE) === "1", permission: true, input: true, focus: null, controlledBy: null, locked: previewLocked };
 }
 
 export async function pairStart(id) {
@@ -165,6 +167,13 @@ export async function forgetDevice(id) {
   const i = MOCK_DEVICES.findIndex((d) => d.id === id);
   if (i >= 0) MOCK_DEVICES.splice(i, 1);
   emitPreview({ type: "devices" });
+}
+
+// 把光标锁在它此刻所在的电脑上（推到屏边不走）/ 放开
+let previewLocked = false;
+export async function setLock(on) {
+  if (inTauri) return tauri.core.invoke("set_lock", { on });
+  previewLocked = on;
 }
 
 // 地图总览：键鼠直接交给这台电脑（不要求挨着）

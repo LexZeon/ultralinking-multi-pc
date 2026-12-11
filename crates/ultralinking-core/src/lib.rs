@@ -16,6 +16,7 @@ pub mod perms;
 pub mod proto;
 pub mod screen;
 pub mod store;
+pub mod switch;
 pub mod wifi;
 
 pub use engine::{start, Config, DeviceView, FoundView, Handle, Notice, Status};

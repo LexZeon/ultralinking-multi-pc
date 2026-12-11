@@ -32,6 +32,10 @@ static PARK: AtomicI64 = AtomicI64::new(0);
 static CURSOR_TX: OnceLock<Mutex<mpsc::Sender<bool>>> = OnceLock::new();
 /// 钩子线程的 id：协同开关时发消息让它装上 / 摘掉钩子（钩子只能由装它的线程摘）
 static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 钩子最近收到事件的时刻（事件自带的系统毫秒计时，和 GetLastInputInfo 同一把尺）
+static HOOK_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 钩子该开着吗（协同关着时会主动摘掉，看门狗别去装回来）
+static HOOKS_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 const WM_HOOKS_OFF: u32 = WM_APP + 1;
 const WM_HOOKS_ON: u32 = WM_APP + 2;
 const WM_HOOKS_REFRESH: u32 = WM_APP + 3;
@@ -61,6 +65,7 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 
 unsafe fn mouse_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        HOOK_SEEN.store((*(l as *const MSLLHOOKSTRUCT)).time, Ordering::Relaxed);
         if let Some(hub) = HUB.get() {
             let m = &*(l as *const MSLLHOOKSTRUCT);
             if m.dwExtraInfo != MAGIC {
@@ -102,6 +107,7 @@ unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 unsafe fn key_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        HOOK_SEEN.store((*(l as *const KBDLLHOOKSTRUCT)).time, Ordering::Relaxed);
         if let Some(hub) = HUB.get() {
             let k = &*(l as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != MAGIC {
@@ -331,10 +337,38 @@ impl Platform for Win {
                 }
             })
             .map_err(|e| e.to_string())?;
-        rx.recv().map_err(|e| e.to_string())?
+        rx.recv().map_err(|e| e.to_string())??;
+        // 看门狗：开机时、系统很忙时回调一慢，Windows 会悄悄把低级钩子摘掉（不报错、也不再调我们），
+        // 之后热键、急停、锁光标的解锁键都收不到。系统记下的最近一次输入比钩子收到的新了 1.5 秒以上，就重新装钩子
+        std::thread::Builder::new()
+            .name("ulpc-hook-watch".into())
+            .spawn(|| {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+                let mut last_seen_input = 0u32;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+                    if unsafe { GetLastInputInfo(&mut li) } == 0 || li.dwTime == last_seen_input {
+                        continue;
+                    }
+                    last_seen_input = li.dwTime;
+                    let seen = HOOK_SEEN.load(Ordering::Relaxed);
+                    if HOOKS_WANTED.load(Ordering::Relaxed) && li.dwTime.wrapping_sub(seen) > 1500 && li.dwTime.wrapping_sub(seen) < 0x8000_0000 {
+                        let tid = HOOK_TID.load(Ordering::Acquire);
+                        if tid != 0 {
+                            super::HOOK_REVIVES.fetch_add(1, Ordering::Relaxed);
+                            HOOK_SEEN.store(li.dwTime, Ordering::Relaxed);
+                            unsafe { PostThreadMessageW(tid, WM_HOOKS_REFRESH, 0, 0) };
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn set_active(&self, on: bool) {
+        HOOKS_WANTED.store(on, Ordering::Relaxed);
         let tid = HOOK_TID.load(Ordering::Acquire);
         if tid != 0 {
             unsafe { PostThreadMessageW(tid, if on { WM_HOOKS_ON } else { WM_HOOKS_OFF }, 0, 0) };

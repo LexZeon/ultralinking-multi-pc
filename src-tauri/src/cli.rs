@@ -18,6 +18,7 @@
 //!   ultralinking perms                   每台电脑缺哪些系统权限（辅助功能、屏幕录制、防火墙）
 //!   ultralinking perm request <id> <kind> 让那台电脑弹出这一项的授权（那台前的人点允许）
 //!   ultralinking release                 键鼠回到本机（和 Ctrl+Alt+Esc 一样）
+//!   ultralinking lock [on|off]           光标锁在它此刻所在的电脑上（推到屏边不走）/ 放开；不带参数就切换
 //!   ultralinking forget <id>             忘掉一台电脑
 //!   ultralinking test push <side>        测试：假装光标从本机某条边推出去
 //!   ultralinking test move <dx> <dy>     测试：键鼠在别的电脑上时假装鼠标移动
@@ -70,7 +71,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
     2
 }
 
@@ -339,9 +340,16 @@ pub fn main(args: &[String]) -> i32 {
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
         ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),
+        // 共用偏好：switchKeys ctrlAlt|ctrlShift|altShift|off、edgeMode instant|dwell|double、edgeDelay 毫秒、edgeCorners / findCursor true|false、switchNums '{"id":1}'
+        ["pref", key, value] => {
+            let v = serde_json::from_str::<serde_json::Value>(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+            live("setPref", serde_json::json!({ "key": key, "value": v }))
+        }
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),
+        ["lock"] => live("lock", serde_json::json!({})),
+        ["lock", on @ ("on" | "off")] => live("lock", serde_json::json!({ "on": *on == "on" })),
         ["agent"] | ["agent", "access"] => live("agentAccess", serde_json::json!({})),
         // 授权只能在面板里点（本机任何程序都能跑命令行，包括助手自己）：这里只把面板打开到那一栏
         ["agent", "request", rest @ ..] | ["agent", "allow", rest @ ..] => {
