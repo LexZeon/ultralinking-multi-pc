@@ -4,6 +4,7 @@
 //! 什么时候该交给别的电脑，由 Hub 按「本机通往别的电脑的边」同步判断，不经过网络线程，
 //! 所以光标推到边上的那一下就能接住，不会先在本机抖一下。
 
+use std::time::{Duration, Instant};
 use crate::geometry::{Display, Side, Zone};
 use crate::keymap;
 use std::collections::HashSet;
@@ -167,6 +168,21 @@ struct Held {
 }
 
 /// 钩子诊断（`ultralinking status` 里的 hook）：钩子真的收到键了吗、急停有没有在拦
+/// 本机真鼠标（不是注入的）上次动的时刻（进程启动后的毫秒，0 = 没动过）：
+/// 被控时系统光标对不上注入位置，只有本机的人刚动过鼠标才以系统光标为准；否则只是系统处理落后，不拽回
+pub static LOCAL_MOVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+pub fn mono_ms() -> u64 {
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+pub fn note_local_move() {
+    LOCAL_MOVE_MS.store(mono_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+fn local_moved_within(at: &std::sync::atomic::AtomicU64, ms: u64) -> bool {
+    let t = at.load(std::sync::atomic::Ordering::Relaxed);
+    t != 0 && mono_ms().saturating_sub(t) <= ms
+}
+
 pub static KEYS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ESC_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 最近一次按下 Esc 时按着的修饰键：bit0 Ctrl、bit1 Alt、bit2 Shift、bit3 Win
@@ -433,6 +449,9 @@ impl Hub {
 
     /// 返回 true 表示吞掉这个事件（本机不处理）
     pub fn on_motion(&self, x: i32, y: i32, dx: f64, dy: f64) -> bool {
+        if dx != 0.0 || dy != 0.0 {
+            note_local_move();
+        }
         if self.grabbed() {
             let s = *self.scale.lock().unwrap();
             return self.forward(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
@@ -599,6 +618,10 @@ pub struct Injector {
     /// 最近注入过的光标位置。系统光标比注入慢一拍（Mac 事件异步投递、Windows SendInput 还要过钩子），
     /// 读到的是几帧前的位置时不能当成「本机的人动了鼠标」把位置拽回去，不然光标会往回跳（抽搐）
     recent: std::collections::VecDeque<(i32, i32)>,
+    /// 系统光标从什么时候起对不上注入位置（本机的人没动鼠标）：对不上太久才以系统光标为准
+    off_since: Option<Instant>,
+    /// 本机真鼠标上次动的时刻（平时就是 LOCAL_MOVE_MS；测试里各用各的）
+    local_move: &'static std::sync::atomic::AtomicU64,
     pub stats: InjectStats,
 }
 
@@ -615,7 +638,7 @@ pub struct InjectStats {
 }
 
 /// 记住最近多少个注入位置（1000Hz 鼠标约 32ms）
-const RECENT: usize = 32;
+const RECENT: usize = 128;
 
 /// 推出边：从哪块屏的哪条边、边上的哪个点（系统坐标）
 #[derive(Debug, Clone, PartialEq)]
@@ -637,6 +660,8 @@ impl Injector {
             leaving: false,
             frac: (0.0, 0.0),
             recent: std::collections::VecDeque::with_capacity(RECENT),
+            off_since: None,
+            local_move: &LOCAL_MOVE_MS,
             stats: InjectStats::default(),
         }
     }
@@ -672,13 +697,19 @@ impl Injector {
         let (sx, sy) = self.p.cursor();
         if (sx as f64 - self.pos.0).abs() > 2.0 || (sy as f64 - self.pos.1).abs() > 2.0 {
             let near = |p: &(i32, i32)| (p.0 - sx).abs() <= 2 && (p.1 - sy).abs() <= 2;
-            if self.recent.iter().any(near) {
+            // 系统忙（WindowServer、游戏）时光标能落后几十上百毫秒，比记住的注入点还旧：
+            // 本机的人没动鼠标就仍算落后，不拽回；对不上超过 150ms（别的程序、游戏挪了光标）才对齐
+            let stale = self.off_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(150);
+            if self.recent.iter().any(near) || (!local_moved_within(self.local_move, 250) && !stale) {
                 self.stats.lag_skips += 1;
             } else {
                 self.stats.resyncs += 1;
                 self.pos = (sx as f64, sy as f64);
                 self.recent.clear();
+                self.off_since = None;
             }
+        } else {
+            self.off_since = None;
         }
         let (cx, cy) = self.pos();
         let d = displays.iter().find(|d| d.contains(cx, cy)).unwrap_or_else(|| {
@@ -809,6 +840,8 @@ mod tests {
     fn lagging_cursor_does_not_snap_back() {
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let mut inj = Injector::new(v.clone());
+        let moved: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        inj.local_move = moved;
         inj.enter(100, 500);
         v.cursor_lag.store(3, std::sync::atomic::Ordering::Relaxed);
         let ds = v.displays();
@@ -821,9 +854,17 @@ mod tests {
         assert_eq!(*xs.last().unwrap(), 300);
         assert_eq!(inj.stats.resyncs, 0);
         assert!(inj.stats.lag_skips > 40);
+        // 系统落后很多（比记住的注入点还旧）、本机的人没动：也不拽回
+        let before = inj.pos();
+        v.cursor_lag.store(0, std::sync::atomic::Ordering::Relaxed);
+        v.set_cursor(5, 5);
+        inj.motion(&ds, 1.0, 0.0);
+        assert_eq!(inj.pos(), (before.0 + 1, before.1));
+        assert_eq!(inj.stats.resyncs, 0);
         // 本机的人把鼠标挪到别处
         v.cursor_lag.store(0, std::sync::atomic::Ordering::Relaxed);
         v.set_cursor(1500, 200);
+        moved.store(mono_ms(), std::sync::atomic::Ordering::Relaxed);
         inj.motion(&ds, 1.0, 0.0);
         assert_eq!(inj.pos(), (1501, 200));
         assert_eq!(inj.stats.resyncs, 1);
