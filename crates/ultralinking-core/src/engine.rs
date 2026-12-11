@@ -212,6 +212,7 @@ pub struct DeviceView {
 
 /// 接着但没启用的显示器
 #[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct IdleView {
     pub name: String,
     /// 别的在线电脑上正用着同型号的屏（多半就是这一块，切到了那台）：那台的名字
@@ -313,6 +314,8 @@ enum Cmd {
     EnableIdle,
     /// 启用做完了（成功与否）
     EnableIdleDone(Result<(), String>),
+    /// 这些显示器已经为它们自动启用过（见 wake_idle）
+    IdleWoken(HashSet<String>),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -809,6 +812,8 @@ struct Engine {
     displays_again: Option<&'static str>,
     /// 接着但没启用的显示器（后台读显示器时一起读）
     idle: Vec<crate::input::IdleMonitor>,
+    /// 已经为它自动启用过的显示器（型号名）：条件不变时不再重复启用
+    idle_woken: HashSet<String>,
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
@@ -1118,6 +1123,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         displays_busy: false,
         displays_again: None,
         idle: Vec::new(),
+        idle_woken: HashSet::new(),
         collab,
         collab_rev,
         prefs,
@@ -1949,7 +1955,16 @@ impl Engine {
     fn refresh_monitor_ids(&self) {
         let Some(t) = &self.monitor_thread else { return };
         let others: Vec<&[Display]> = self.trusted.values().map(|p| p.displays.as_slice()).collect();
-        let ids = crate::monitor::shared_candidates(&self.me.displays, &others);
+        // 同型号出现在别的电脑上的先读；另外本机所有屏也读：别的电脑可能把同一块屏「接着没启用」，
+        // 它的屏单里看不到，但本机读出切走了，它才知道该把那块屏启用起来。读不出结论的屏会自己退到 15 秒
+        let mut ids = crate::monitor::shared_candidates(&self.me.displays, &others);
+        if !self.trusted.is_empty() {
+            for d in &self.me.displays {
+                if !ids.contains(&d.id) {
+                    ids.push(d.id.clone());
+                }
+            }
+        }
         let mut cur = self.monitor_ids.lock().unwrap();
         if *cur != ids {
             let wake = cur.is_empty() && !ids.is_empty();
@@ -1994,7 +2009,11 @@ impl Engine {
         // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号也算「给别的电脑用」
         let mut away_now = away.clone();
         away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| away.contains(old)).map(|(new, _)| new));
-        self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &claimed, &self.ev_tx);
+        // 别的电脑亲自读出这块显示器正在显示它：本机这一份自动从桌面上摘掉（Windows），切回来时自动恢复
+        let auto = self.auto_away(&away_now);
+        away_now.extend(auto.iter().cloned());
+        self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &auto, &claimed, &self.ev_tx);
+        self.wake_idle();
         self.refresh_monitor_ids();
         // 本机自己读出「在显示别的电脑」的屏：光标也不进去（推出来的只影响连接，不挡本机光标，免得推错了挡住看得见的屏）
         if let Some(r) = self.showing.get(&self.me.id) {
@@ -2012,6 +2031,68 @@ impl Engine {
             .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev, "via": z.via }))
             .collect();
         self.hub.set_zones(z);
+    }
+
+    /// 本机接着但没启用的显示器，别的在线电脑亲自读出「它切走了、不在显示我」：多半是切到了本机这一路，
+    /// 自动启用（Windows 扩展到它），用户不用再按 Win+P。协同开着才做；同一次切换只启用一次
+    fn wake_idle(&self) {
+        let want = self.idle_to_wake();
+        let fresh: Vec<&String> = want.iter().filter(|n| !self.idle_woken.contains(*n)).collect();
+        if !fresh.is_empty() {
+            log::info!("别的电脑读出显示器切走了，在本机启用：{fresh:?}");
+            let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle));
+        }
+        let _ = self.ev_tx.send(Ev::Cmd(Cmd::IdleWoken(want)));
+    }
+
+    fn idle_to_wake(&self) -> HashSet<String> {
+        if !self.collab || self.idle.is_empty() || !self.cfg.platform.can_detach() {
+            return HashSet::new();
+        }
+        let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        let parked = self.parked.list.lock().unwrap().clone();
+        self.idle
+            .iter()
+            .filter(|m| !parked.iter().any(|p| crate::geometry::same_monitor(&p.name, &m.name)))
+            .filter(|m| !pins.iter().any(|p| crate::geometry::same_monitor(p, &m.name)))
+            .filter(|m| {
+                self.trusted.values().filter(|p| self.sessions.contains_key(&p.id)).any(|p| {
+                    let away = self.showing.get(&p.id).map(|r| &r.away);
+                    p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &m.name) && away.is_some_and(|a| a.contains(&d.id)))
+                })
+            })
+            .map(|m| m.name.clone())
+            .collect()
+    }
+
+    /// 本机该自动摘掉的屏：另一台在线电脑自己读出「这块显示器在显示我」，本机同型号的那一份就是看不见的。
+    /// 只信别的电脑亲自读到的（本机自己读到的只挡光标：摘掉以后本机就读不到了，会摘了又放）。
+    /// 协同开着才做；用户在面板里指定过「给谁用」的显示器听用户的
+    fn auto_away(&self, already: &HashSet<String>) -> HashSet<String> {
+        if !self.collab || !self.cfg.platform.can_detach() {
+            return HashSet::new();
+        }
+        let mut others = self.showing.clone();
+        others.remove(&self.me.id);
+        if others.values().all(|r| r.here.is_empty()) {
+            return HashSet::new();
+        }
+        let infos = self.device_infos();
+        let online: Vec<(&str, &[Display])> =
+            infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
+        let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        let prefix = format!("{}/", self.me.id);
+        // 本机自己读出在显示本机的：两边说法矛盾，不摘
+        let mine_here = self.showing.get(&self.me.id).map(|r| r.here.clone()).unwrap_or_default();
+        crate::monitor::elsewhere(&online, &others)
+            .into_iter()
+            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
+            .filter(|id| !already.contains(id) && !mine_here.contains(id))
+            .filter(|id| {
+                let name = self.me.displays.iter().find(|d| &d.id == id).map(|d| d.name.as_str()).unwrap_or("");
+                !pins.iter().any(|p| crate::geometry::same_monitor(p, name))
+            })
+            .collect()
     }
 
     /// 本机没标、但别的电脑上同一块显示器（型号名一样）被标成「给别的电脑用」的屏：它该给本机用了
@@ -2059,6 +2140,7 @@ impl Engine {
             log::info!("接着但没启用的显示器：{:?}", idle.iter().map(|m| m.name.as_str()).collect::<Vec<_>>());
             self.idle = idle;
             self.notify(Notice::Devices);
+            self.wake_idle();
         }
         if ms > 50.0 {
             log::info!("读显示器花了 {ms:.0}ms（{by}，在后台线程，没卡键鼠）");
@@ -2978,6 +3060,7 @@ impl Engine {
                     let _ = tx.send(Ev::Cmd(Cmd::EnableIdleDone(r)));
                 });
             }
+            Cmd::IdleWoken(w) => self.idle_woken = w,
             Cmd::EnableIdleDone(r) => {
                 if let Err(e) = &r {
                     log::warn!("启用显示器失败：{e}");
@@ -4440,6 +4523,8 @@ struct Parked {
     /// Windows 把摘掉的屏重新编了号又接回来（显示器唤醒、输入切回来）：新编号 → 摘掉时的编号。
     /// 排列里照旧叫原来的编号，新编号不当成一块新屏
     alias: Mutex<HashMap<String, String>>,
+    /// 自动摘掉的屏（别的电脑读出这块显示器正显示它，不是用户标的）：摘和恢复都不去切显示器的输入
+    auto: Mutex<HashSet<String>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, Debug, PartialEq)]
@@ -4453,7 +4538,7 @@ impl Parked {
         let read = |f: &str| std::fs::read(dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let inputs = read("monitor-inputs.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default() }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default() }
     }
 
     fn save(dir: &std::path::Path, list: &[Display]) {
@@ -4486,7 +4571,7 @@ impl Parked {
 
     /// 让「摘掉的屏」和排列里标的一致：新标的摘掉，取消标记的恢复。
     /// claimed：本机没标、但别的电脑上同一块显示器被标成「给别的电脑用」的屏 —— 意思是它该给本机用了
-    fn sync(&self, platform: &Arc<dyn Platform>, real: &[Display], dir: &std::path::Path, away: &HashSet<String>, claimed: &HashSet<String>, ev: &UnboundedSender<Ev>) {
+    fn sync(&self, platform: &Arc<dyn Platform>, real: &[Display], dir: &std::path::Path, away: &HashSet<String>, auto: &HashSet<String>, claimed: &HashSet<String>, ev: &UnboundedSender<Ev>) {
         use std::sync::atomic::Ordering;
         if !platform.can_detach() || self.busy.load(Ordering::Acquire) {
             return;
@@ -4510,6 +4595,13 @@ impl Parked {
         }
         *self.failed.lock().unwrap() = None;
         self.busy.store(true, Ordering::Release);
+        // 自动的：之前自动摘的 + 这次要自动摘的，这些都不碰显示器输入（显示器自己已经切走 / 切回来了）
+        let quiet: HashSet<String> = {
+            let mut a = self.auto.lock().unwrap();
+            let q: HashSet<String> = a.iter().chain(auto.iter()).cloned().collect();
+            *a = auto.iter().filter(|id| away.contains(*id)).cloned().collect();
+            q
+        };
         let (list, busy, p, dir, ev, inputs) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone(), self.inputs.clone());
         let alias = self.aliases();
         std::thread::spawn(move || {
@@ -4527,13 +4619,19 @@ impl Parked {
                 std::thread::sleep(Duration::from_millis(800));
             }
             // 给回本机的屏：切回本机那一路输入
-            for id in restored.iter().chain(new_claims.iter()) {
+            for id in restored.iter().chain(new_claims.iter()).filter(|id| !quiet.contains(*id)) {
                 if !switch_here(&*p, id, inp.entry(id.clone()).or_default()) {
                     learn.push(id.clone());
                 }
             }
             // 新标走的屏：显示器还在本机这一路就切到别的电脑那一路；已经切过去了就记住那一路的编码
             for d in &detach {
+                if quiet.contains(&d.id) {
+                    if !keep.iter().any(|k| k.id == d.id) {
+                        keep.push(d.clone());
+                    }
+                    continue;
+                }
                 // 换了编号的屏：输入源编码记在原来的编号下，列表里也只留原来那一项
                 let key = alias.get(&d.id).cloned().unwrap_or_else(|| d.id.clone());
                 let e = inp.entry(key).or_default();
