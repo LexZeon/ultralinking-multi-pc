@@ -1347,7 +1347,8 @@ impl Engine {
                 j
             })
             .collect();
-        let sent = main.and_then(|m| paths.iter().find(|j| j["conn"] == m && j["via"] != "udp")).and_then(|j| j["sent"].as_u64()).unwrap_or(0) as u32;
+        // best 按每一拍记一份：发了几拍就是几个（中途换过路也不会算出负的丢包率）
+        let sent = p.ticks;
         // 只在蓝牙也发了 Ping 的那些时刻对比：只走局域网（TCP+UDP 先到的） vs 再加上蓝牙、谁先到用谁
         let lan_main = main.and_then(|m| self.conns.get(&m)).is_some_and(|c| !c.via.is_bluetooth());
         let race = (lan_main && !p.bt_ticks.is_empty()).then(|| {
