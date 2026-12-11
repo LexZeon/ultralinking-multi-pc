@@ -168,3 +168,65 @@ pub fn get_input(id: &str) -> Option<u16> {
 pub fn set_input(id: &str, code: u16) -> bool {
     with_physical(id, |h| unsafe { (SetVCPFeature(h, VCP_INPUT, code as u32) != 0).then_some(()) }).is_some()
 }
+
+// —— 显示器变化的系统通知 ——
+//
+// 插拔、改分辨率、改缩放、改排列、显示器睡醒时 Windows 会给顶层窗口广播 WM_DISPLAYCHANGE / WM_SETTINGCHANGE，
+// 显示器设备出现或消失还会发 WM_DEVICECHANGE（要先登记关心显示器这一类设备）。只收广播的窗口不能是
+// 「仅消息」窗口（收不到广播），所以建一个从不显示的普通顶层窗口。
+
+static DISPLAY_CHANGED: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+unsafe extern "system" fn watch_proc(h: windows_sys::Win32::Foundation::HWND, msg: u32, w: windows_sys::Win32::Foundation::WPARAM, l: LPARAM) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let hit = match msg {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => true,
+        // 改缩放、任务栏挪屏都会改工作区
+        WM_SETTINGCHANGE => w as u32 == SPI_SETWORKAREA || w == 0,
+        WM_DEVICECHANGE => matches!(w as u32, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE),
+        _ => false,
+    };
+    if hit {
+        if let Some(f) = DISPLAY_CHANGED.get() {
+            f();
+        }
+    }
+    DefWindowProcW(h, msg, w, l)
+}
+
+/// 开始收显示器变化的通知（只开一次）
+pub fn watch(changed: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if DISPLAY_CHANGED.set(changed).is_err() {
+        return true;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("ulpc-display-watch".into()).spawn(move || unsafe {
+        let class: Vec<u16> = "UltraLinkingDisplayWatch\0".encode_utf16().collect();
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(watch_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
+        if hwnd.is_null() {
+            let _ = tx.send(false);
+            return;
+        }
+        // 显示器这一类设备接口 {E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}
+        let mut filter: DEV_BROADCAST_DEVICEINTERFACE_W = std::mem::zeroed();
+        filter.dbcc_size = std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
+        filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        filter.dbcc_classguid = windows_sys::core::GUID::from_u128(0xE6F07B5F_EE97_4A90_B076_33F57BF4EAA7);
+        RegisterDeviceNotificationW(hwnd, &filter as *const _ as *const _, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let _ = tx.send(true);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    spawned.is_ok() && rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
+}

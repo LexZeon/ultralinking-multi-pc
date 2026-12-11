@@ -48,6 +48,9 @@ pub struct Virtual {
     pub dragging: Mutex<Option<Vec<std::path::PathBuf>>>,
     /// 本机发起的系统拖放：左键按下开始，松开放下，Esc 取消
     source: Mutex<Option<(Vec<std::path::PathBuf>, DragDone, bool)>>,
+    /// 模拟系统的显示器变化通知；display_events=false 时模拟不会通知的系统
+    changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub display_events: std::sync::atomic::AtomicBool,
 }
 
 impl Virtual {
@@ -81,6 +84,8 @@ impl Virtual {
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
             links: Mutex::default(),
+            changed: Mutex::default(),
+            display_events: std::sync::atomic::AtomicBool::new(true),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -99,6 +104,17 @@ impl Virtual {
 
     pub fn set_displays(&self, d: Vec<Display>) {
         *self.displays.lock().unwrap() = d;
+    }
+
+    /// 测试用：像系统那样通知「显示器变了」（要先 watch 开着）
+    pub fn fire_displays_changed(&self) -> bool {
+        match self.changed.lock().unwrap().clone() {
+            Some(f) => {
+                f();
+                true
+            }
+            None => false,
+        }
     }
 
     /// 测试用：模拟本机用户动鼠标
@@ -183,6 +199,10 @@ impl Platform for Virtual {
     }
     fn can_read_input(&self) -> bool {
         true
+    }
+    fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+        *self.changed.lock().unwrap() = Some(changed);
+        self.display_events.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         self.links.lock().unwrap().get(id).copied()

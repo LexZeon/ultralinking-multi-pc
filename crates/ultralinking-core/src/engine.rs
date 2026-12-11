@@ -225,6 +225,9 @@ pub struct Status {
     /// 拖放传文件最近几步（诊断）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drag: Vec<String>,
+    /// 显示器检测（诊断）：靠系统通知还是轮询、收到几次变化、每块共享屏最近读到的输入源
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -251,6 +254,8 @@ enum Cmd {
     InputLearn { display: String, done: bool },
     /// 本机读显示器输入源的结果变了（见 monitor.rs）
     Showing(crate::monitor::Report),
+    /// 系统说显示器变了（插拔、分辨率、缩放、排列、睡醒）：马上重新看，不等轮询
+    DisplaysChanged,
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -696,6 +701,16 @@ struct Engine {
     /// 本机读输入源的线程该读哪些屏（别的电脑上有同型号显示器的屏）；空了它就睡着
     monitor_ids: Arc<Mutex<Vec<String>>>,
     monitor_thread: Option<std::thread::Thread>,
+    /// 读输入源线程和引擎共用的：读得多快、每块屏最近读到什么
+    mon: Arc<MonWatch>,
+    /// 系统会在显示器变化时通知（不用靠轮询发现）
+    display_events: bool,
+    /// 收到系统通知后还要再看几次的时刻（系统往往分几步改完：先出现、再定分辨率、再挪位置）
+    display_recheck: Vec<Instant>,
+    display_event_count: u64,
+    display_event_at: Option<Instant>,
+    /// 最近一次发现屏幕列表真的变了，是谁发现的（event / poll）和时间
+    display_change: Option<(&'static str, Instant)>,
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
@@ -978,6 +993,12 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         showing: HashMap::new(),
         monitor_ids: Arc::default(),
         monitor_thread: None,
+        mon: Arc::default(),
+        display_events: false,
+        display_recheck: Vec::new(),
+        display_event_count: 0,
+        display_event_at: None,
+        display_change: None,
         collab,
         collab_rev,
         prefs,
@@ -1074,6 +1095,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     }
     e.ensure_input(false);
     e.start_monitor_watch();
+    e.start_display_events();
     e.files_sync_trusted();
     {
         let d = e.cfg.dir.clone();
@@ -1565,6 +1587,7 @@ impl Engine {
             bt_race: self.bt_race,
             wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
             drag: self.files.trace.iter().cloned().collect(),
+            monitors: Some(self.monitors_status()),
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;
@@ -1611,33 +1634,58 @@ impl Engine {
         out
     }
 
-    /// 读显示器输入源的线程（只有能读 DDC/CI 的系统有）。没有要读的屏时一直睡着，不花任何开销
+    /// 读显示器输入源的线程（只有能读 DDC/CI 的系统有）。没有要读的屏时一直睡着，不花任何开销。
+    ///
+    /// 显示器切了输入，系统一般什么都不说（线还插着），只能问显示器。协同开着每秒问一次；
+    /// 刚有动静（屏幕变了、读到的变了）的几秒里每 300 毫秒问一次，切换在一秒内就能反映出来；
+    /// 读不出所以然的屏（外星人那种固定回 0x1111 的）连续几次后改成 15 秒才问一次，不白占总线
     fn start_monitor_watch(&mut self) {
         if !self.cfg.platform.can_read_input() {
             return;
         }
-        let (ids, p, ev, inputs) = (self.monitor_ids.clone(), self.cfg.platform.clone(), self.ev_tx.clone(), self.parked.inputs.clone());
+        let (ids, p, ev, inputs, mon) = (self.monitor_ids.clone(), self.cfg.platform.clone(), self.ev_tx.clone(), self.parked.inputs.clone(), self.mon.clone());
+        mon.collab.store(self.collab, std::sync::atomic::Ordering::Relaxed);
         let h = std::thread::Builder::new()
             .name("monitor-input".into())
             .spawn(move || {
                 let mut last: Option<crate::monitor::Report> = None;
+                // 每块屏：连续读不出结论的次数、下次该读的时刻
+                let mut dull: HashMap<String, (u32, Instant)> = HashMap::new();
                 loop {
                     let want = ids.lock().unwrap().clone();
                     if want.is_empty() {
                         if last.take().is_some_and(|l| l != crate::monitor::Report::default()) {
                             let _ = ev.send(Ev::Cmd(Cmd::Showing(Default::default())));
                         }
+                        mon.readings.lock().unwrap().clear();
                         std::thread::park();
                         continue;
                     }
+                    let kicked = mon.kick.swap(false, std::sync::atomic::Ordering::AcqRel);
+                    if kicked {
+                        // 屏幕刚变过：读不出的屏也重新给机会
+                        dull.clear();
+                        mon.burst(Duration::from_secs(5));
+                    }
                     let learned = inputs.lock().unwrap().clone();
-                    let mut r = crate::monitor::Report::default();
+                    let mut r = last.clone().unwrap_or_default();
+                    r.here.retain(|i| want.contains(i));
+                    r.away.retain(|i| want.contains(i));
+                    let now = Instant::now();
                     for id in &want {
+                        if dull.get(id).is_some_and(|(_, next)| now < *next) {
+                            continue;
+                        }
                         let e = learned.get(id).copied().unwrap_or_default();
-                        // 偶尔读错一次（显示器回的消息不对），读两次取一致的
+                        // 偶尔读错一次（显示器回的消息不对），读不到就再读一次
+                        let t = Instant::now();
                         let a = p.ddc_input(id);
                         let code = if a.is_some() { a } else { p.ddc_input(id) };
-                        match crate::monitor::verdict(p.monitor_link(id), code, e.here, e.away) {
+                        let link = p.monitor_link(id);
+                        let v = crate::monitor::verdict(link, code, e.here, e.away);
+                        r.here.remove(id);
+                        r.away.remove(id);
+                        match v {
                             Some(true) => {
                                 r.here.insert(id.clone());
                             }
@@ -1646,18 +1694,97 @@ impl Engine {
                             }
                             None => {}
                         }
+                        if v.is_some() {
+                            dull.remove(id);
+                        } else {
+                            let n = dull.get(id).map_or(0, |d| d.0) + 1;
+                            let next = if n >= 5 { now + Duration::from_secs(15) } else { now };
+                            dull.insert(id.clone(), (n, next));
+                        }
+                        mon.readings.lock().unwrap().insert(
+                            id.clone(),
+                            MonReading { code, link: link.map(|l| format!("{l:?}").to_lowercase()), verdict: v, ms: t.elapsed().as_millis() as u32, at: Instant::now() },
+                        );
                     }
+                    mon.readings.lock().unwrap().retain(|k, _| want.contains(k));
                     if last.as_ref() != Some(&r) {
+                        if last.is_some() {
+                            // 刚切了输入：接下来几秒读快点，显示器常常要过一会儿才报稳定的值
+                            mon.burst(Duration::from_secs(5));
+                        }
                         last = Some(r.clone());
                         if ev.send(Ev::Cmd(Cmd::Showing(r))).is_err() {
                             return;
                         }
                     }
-                    std::thread::park_timeout(Duration::from_secs(3));
+                    std::thread::park_timeout(mon.interval());
                 }
             })
             .ok();
         self.monitor_thread = h.map(|h| h.thread().clone());
+    }
+
+    /// 屏幕刚变过：让读输入源的线程马上读一遍
+    fn kick_monitor_watch(&self) {
+        if let Some(t) = &self.monitor_thread {
+            self.mon.kick.store(true, std::sync::atomic::Ordering::Release);
+            t.unpark();
+        }
+    }
+
+    /// 请系统在显示器变化时通知（Windows WM_DISPLAYCHANGE/设备通知，Mac 显示器重新配置回调）。
+    /// 通知只是叫醒引擎去看一眼，真正的变化照旧由 refresh_displays 比出来
+    fn start_display_events(&mut self) {
+        let tx = self.ev_tx.clone();
+        self.display_events = self.cfg.platform.watch_displays(Arc::new(move || {
+            let _ = tx.send(Ev::Cmd(Cmd::DisplaysChanged));
+        }));
+        if !self.display_events {
+            log::info!("这个系统不会通知显示器变化，靠轮询");
+        }
+    }
+
+    fn on_displays_changed(&mut self) {
+        let now = Instant::now();
+        self.display_event_count += 1;
+        self.display_event_at = Some(now);
+        self.refresh_displays_from("event");
+        // 系统往往分几步改完，过一会儿再看几次
+        self.display_recheck = [300u64, 1000, 2500].iter().map(|&ms| now + Duration::from_millis(ms)).collect();
+        self.kick_monitor_watch();
+    }
+
+    fn monitors_status(&self) -> serde_json::Value {
+        let ago = |t: Option<Instant>| t.map(|t| t.elapsed().as_millis() as u64);
+        let readings: serde_json::Map<String, serde_json::Value> = self
+            .mon
+            .readings
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    serde_json::json!({
+                        "code": r.code.map(|c| format!("0x{c:02X}")),
+                        "link": r.link,
+                        "showingHere": r.verdict,
+                        "readMs": r.ms,
+                        "agoMs": r.at.elapsed().as_millis() as u64,
+                    }),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "watch": if self.display_events { "events" } else { "poll" },
+            "events": self.display_event_count,
+            "lastEventAgoMs": ago(self.display_event_at),
+            "lastChange": self.display_change.map(|(by, t)| serde_json::json!({ "by": by, "agoMs": t.elapsed().as_millis() as u64 })),
+            "ddc": self.cfg.platform.can_read_input(),
+            "ddcEveryMs": self.monitor_thread.as_ref().map(|_| self.mon.interval().as_millis() as u64),
+            "reading": readings,
+            "ports": self.cfg.platform.monitor_diag(),
+        })
     }
 
     /// 更新读输入源线程的屏单（显示器或配对的电脑变了时）
@@ -1743,9 +1870,21 @@ impl Engine {
 
     /// 显示器变化（插拔、改分辨率、改缩放、摘掉 / 恢复）
     fn refresh_displays(&mut self) {
+        self.refresh_displays_from("poll");
+    }
+
+    fn refresh_displays_from(&mut self, by: &'static str) {
         let real = self.cfg.platform.displays();
         let d = self.parked.merge(real.clone());
         if d != self.me.displays && !real.is_empty() {
+            self.display_change = Some((by, Instant::now()));
+            // 系统说会通知、却是轮询先看到的（比如 Mac 上没有主运行循环）：不再信通知，回到勤快的轮询
+            if by == "poll" && self.display_events && self.display_event_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+                log::info!("屏幕变了但系统没通知，改回轮询");
+                self.display_events = false;
+            }
+            // 换了屏、分辨率或位置：共享屏可能也换了输入，马上读一遍
+            self.kick_monitor_watch();
             self.me.displays = d.clone();
             self.hub.set_displays(real);
             for &cid in self.sessions.values() {
@@ -2284,8 +2423,15 @@ impl Engine {
             self.refresh_perms();
             self.loop_stats.record("tick.perms", t);
         }
-        // 屏幕变化：协同开着每 2 秒看一次，关着 8 秒一次（枚举显示器在 Mac 上不算便宜）
-        if (self.collab && n % 8 == 0) || n % 32 == 0 {
+        // 收到系统通知后的几次复查
+        if self.display_recheck.first().is_some_and(|t| now >= *t) {
+            self.display_recheck.remove(0);
+            self.refresh_displays_from("event");
+        }
+        // 屏幕变化：系统会通知时只是兜底（协同开着 10 秒、关着 30 秒看一次）；
+        // 不会通知时协同开着每 2 秒看一次，关着 8 秒一次（枚举显示器在 Mac 上不算便宜）
+        let (on, off) = if self.display_events { (40, 120) } else { (8, 32) };
+        if (self.collab && n.is_multiple_of(on)) || n.is_multiple_of(off) {
             let t = Instant::now();
             self.refresh_displays();
             self.loop_stats.record("tick.displays", t);
@@ -2477,6 +2623,7 @@ impl Engine {
                 let me = self.me.id.clone();
                 self.on_showing(me, r);
             }
+            Cmd::DisplaysChanged => self.on_displays_changed(),
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
                 *self.parked.failed.lock().unwrap() = failed;
@@ -2640,6 +2787,10 @@ impl Engine {
     /// prompt：本机用户亲手开的才弹系统授权框；别的电脑同步过来的只检查，不弹框、不动系统设置
     fn set_collab(&mut self, on: bool, prompt: bool) {
         self.collab = on;
+        self.mon.collab.store(on, std::sync::atomic::Ordering::Relaxed);
+        if on {
+            self.kick_monitor_watch();
+        }
         self.save_settings();
         if on {
             self.ensure_input(prompt);
@@ -3847,6 +3998,43 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                 let _ = ev.send(Ev::Down { conn: id });
                 return;
             }
+        }
+    }
+}
+
+/// 读显示器输入源的线程和引擎共用的状态
+#[derive(Default)]
+struct MonWatch {
+    /// 协同开着：读得勤一点
+    collab: std::sync::atomic::AtomicBool,
+    /// 屏幕刚变过，醒来要马上全读一遍
+    kick: std::sync::atomic::AtomicBool,
+    /// 到这个时刻之前读得很勤（刚有动静）
+    fast_until: Mutex<Option<Instant>>,
+    readings: Mutex<HashMap<String, MonReading>>,
+}
+
+struct MonReading {
+    code: Option<u16>,
+    link: Option<String>,
+    verdict: Option<bool>,
+    ms: u32,
+    at: Instant,
+}
+
+impl MonWatch {
+    fn burst(&self, d: Duration) {
+        *self.fast_until.lock().unwrap() = Some(Instant::now() + d);
+    }
+
+    /// 下一轮读之前等多久
+    fn interval(&self) -> Duration {
+        if self.fast_until.lock().unwrap().is_some_and(|t| Instant::now() < t) {
+            Duration::from_millis(300)
+        } else if self.collab.load(std::sync::atomic::Ordering::Relaxed) {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(4)
         }
     }
 }

@@ -17,6 +17,8 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(target_os = "macos")]
 mod drag_mac;
 #[cfg(target_os = "macos")]
+mod mac_ddc;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod drag_win;
@@ -135,6 +137,15 @@ pub trait Platform: Send + Sync + 'static {
     /// 本机用什么接口接这块屏
     fn monitor_link(&self, _id: &str) -> Option<crate::monitor::Link> {
         None
+    }
+    /// 请系统在显示器变化时（插拔、分辨率、缩放、排列、睡醒）调 changed。可能在任意线程、一次变化调好几次。
+    /// 返回 false：这个系统不会通知，只能轮询
+    fn watch_displays(&self, _changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+        false
+    }
+    /// 诊断：本机能读 DDC 的接口各配给了哪块屏
+    fn monitor_diag(&self) -> Vec<String> {
+        vec![]
     }
 }
 

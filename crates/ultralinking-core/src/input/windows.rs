@@ -433,6 +433,10 @@ impl Platform for Win {
         super::win_display::link(id)
     }
 
+    fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+        super::win_display::watch(changed)
+    }
+
     fn drag_probe(&self) -> super::DragProbe {
         let (x, y) = cursor_pos();
         // 挪一下光标（再挪回来），系统的拖放才会发现光标下换成了挡板

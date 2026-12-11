@@ -1216,3 +1216,56 @@ async fn mouse_races_over_bluetooth_standby_without_doubling() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 显示器一变（插拔、改分辨率）：系统通知一到马上更新，另一台电脑也马上知道，不等轮询
+#[tokio::test(flavor = "multi_thread")]
+async fn display_change_shows_up_at_once() {
+    let a = node("A", tmpdir("dchg-a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("dchg-b"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    let aid = a.h.status().id;
+    assert_eq!(a.h.status().monitors.unwrap()["watch"], "events");
+    let screens = |n: &Node| n.h.devices().into_iter().find(|d| d.id == aid).map(|d| d.displays.len()).unwrap_or(0);
+    until("B 看到 A 的一块屏", || screens(&b) == 1).await;
+    // 插上第二块屏，系统发通知
+    a.v.set_displays(vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 1920, 1080, 1920, 0, 1.0)]);
+    let t = Instant::now();
+    assert!(a.v.fire_displays_changed());
+    until("A 自己马上更新", || screens(&a) == 2).await;
+    until("B 也马上知道", || screens(&b) == 2).await;
+    assert!(t.elapsed() < Duration::from_millis(600), "通知到了却慢了：{:?}", t.elapsed());
+    let m = a.h.status().monitors.unwrap();
+    assert_eq!(m["events"], 1);
+    assert_eq!(m["lastChange"]["by"], "event");
+    // 系统分几步改完（先出现、过一会儿才挪到位置）：不再发通知也要被复查到
+    a.v.set_displays(vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 1920, 1080, 0, 1080, 1.0)]);
+    until("复查看到新位置", || a.h.devices().into_iter().find(|d| d.id == aid).is_some_and(|d| d.displays.iter().any(|s| s.id == "2" && s.y == 1080))).await;
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+/// 共享屏切了输入：协同开着时一秒左右就反映出来（以前固定 3 秒读一次）
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_monitor_switch_is_quick() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let a = node("A", tmpdir("swq-a"), vec![named("1", "Display 1", 0), named("2", "ASUS PA279", 2560)]).await;
+    let b = node("B", tmpdir("swq-b"), vec![named("5", "ASUS PA279", 0)]).await;
+    a.v.links.lock().unwrap().insert("2".into(), ultralinking_core::monitor::Link::Dp);
+    a.v.inputs.lock().unwrap().insert("2".into(), 0x0F);
+    pair(&a, &b).await;
+    a.h.set_collab(true);
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    let elsewhere = |n: &Node, dev: &str| n.h.devices().into_iter().find(|d| d.id == dev).map(|d| d.elsewhere).unwrap_or_default();
+    until("B 的 ASUS 在显示别人", || elsewhere(&b, &bid) == vec!["5".to_string()]).await;
+    until("A 读得勤", || a.h.status().monitors.unwrap()["ddcEveryMs"].as_u64().is_some_and(|ms| ms <= 1000)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    a.v.inputs.lock().unwrap().insert("2".into(), 0x11);
+    let t = Instant::now();
+    until("B 马上知道 ASUS 切给了自己", || elsewhere(&b, &aid) == vec!["2".to_string()] && elsewhere(&b, &bid).is_empty()).await;
+    assert!(t.elapsed() < Duration::from_millis(1500), "切输入反映得太慢：{:?}", t.elapsed());
+    let m = a.h.status().monitors.unwrap();
+    assert_eq!(m["reading"]["2"]["code"], "0x11");
+    assert_eq!(m["reading"]["2"]["showingHere"], false);
+    a.h.shutdown();
+    b.h.shutdown();
+}
