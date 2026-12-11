@@ -198,11 +198,13 @@ async fn udp_proxy(listen: Arc<UdpSocket>, target: Arc<Mutex<u16>>, mut dir: Wif
     }
 }
 
+type Queued = (Vec<u8>, tokio::sync::oneshot::Sender<bool>);
+
 /// BLE 一个方向：包排队，每个连接间隔最多带走 per_event 个；间隔可能被占掉，或和 Wi-Fi 一起卡
 fn ble_radio(sc: Scenario, air: AirRef, seed: u64) -> impl FnOnce(UnboundedSender<Vec<u8>>) -> SendFn {
     move |to| {
         // 包和「发出去了」的回执：和真的蓝牙一样，上一包没上天，下一包不往下交
-        let q: Arc<Mutex<VecDeque<(Vec<u8>, tokio::sync::oneshot::Sender<bool>)>>> = Arc::default();
+        let q: Arc<Mutex<VecDeque<Queued>>> = Arc::default();
         let q2 = q.clone();
         tokio::spawn(async move {
             let mut rng = Rng::new(seed);
@@ -435,7 +437,7 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
     for (t, e) in &log {
         let Injected::Move { x, y } = e else { continue };
         let Some(s) = step_of(*x as i64, *y as i64) else { continue };
-        if s + 1 <= done || s as usize >= sent.len() {
+        if s < done || s as usize >= sent.len() {
             continue;
         }
         for j in done..=s {
