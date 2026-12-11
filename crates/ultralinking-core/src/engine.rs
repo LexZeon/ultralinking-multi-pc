@@ -1809,7 +1809,8 @@ impl Engine {
     ///
     /// 显示器切了输入，系统一般什么都不说（线还插着），只能问显示器。协同开着每秒问一次；
     /// 刚有动静（屏幕变了、读到的变了）的几秒里每 300 毫秒问一次，切换在一秒内就能反映出来；
-    /// 读不出所以然的屏（外星人那种固定回 0x1111 的）连续几次后改成 15 秒才问一次，不白占总线
+    /// 读不出所以然的屏（外星人那种固定回 0x1111 的）连续几次后改成 15 秒才问一次，不白占总线；
+    /// 根本不回话的屏连续 3 次后一分钟才问一次，屏幕有变化马上再问
     fn start_monitor_watch(&mut self) {
         if !self.cfg.platform.can_read_input() {
             return;
@@ -1869,7 +1870,15 @@ impl Engine {
                             dull.remove(id);
                         } else {
                             let n = dull.get(id).map_or(0, |d| d.0) + 1;
-                            let next = if n >= 5 { now + Duration::from_secs(15) } else { now };
+                            // 根本不回话的屏（Mac 的 HDMI 口经转换芯片接的那种）：每次白等半秒多，
+                            // 连续 3 次后改成一分钟问一次；屏幕一变（插拔、换输入、开协同）马上再问
+                            let next = if code.is_none() && n >= 3 {
+                                now + Duration::from_secs(60)
+                            } else if n >= 5 {
+                                now + Duration::from_secs(15)
+                            } else {
+                                now
+                            };
                             dull.insert(id.clone(), (n, next));
                         }
                         mon.readings.lock().unwrap().insert(
