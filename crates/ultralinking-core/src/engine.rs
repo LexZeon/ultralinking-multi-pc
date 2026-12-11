@@ -9,6 +9,7 @@ use crate::discovery::{self, Beacon, Seen};
 use crate::geometry::{DeviceInfo, Display, World};
 use crate::input::{Captured, Hub, Injector, Platform};
 use crate::keymap;
+use crate::switch::{EdgeGate, SwitchCfg, Verdict};
 use crate::net::{self, Link, Via, Wire};
 use crate::perms::{self, PermState};
 #[path = "engine_agent.rs"]
@@ -17,7 +18,7 @@ pub use agent_impl::{AgentCmd, AgentOp};
 #[path = "engine_files.rs"]
 mod files_impl;
 
-use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
+use crate::proto::{Msg, SwitchMsg, VERSION_SWITCH, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -130,6 +131,10 @@ pub enum Notice {
     AgentStopped,
     /// 助手请人给授权：打开面板的「助手能做什么」，标出那台（None = 所有电脑）
     AgentAccessRequested { dev: Option<String>, name: Option<String>, level: String, why: String },
+    /// 在本机光标周围亮一圈（系统坐标）。kind：find 找光标 / lock 锁住了 / unlock 放开了 / here 热键切到了这台
+    Ring { x: i32, y: i32, kind: String },
+    /// 本机的光标锁（热键 / 托盘 / 面板）变了
+    Locked { on: bool },
     /// 拖放传文件的进度。incoming：本机在收（dev = 文件来自哪台）；否则是本机在总览里发给 dev 的
     Transfer { id: u64, dev: String, name: String, label: String, done: u64, total: u64, state: crate::files::State, incoming: bool, reason: String },
 }
@@ -181,6 +186,8 @@ pub struct DeviceView {
     pub perms: Vec<PermState>,
     /// 这台电脑上此刻在显示别的电脑的屏（同一块显示器接在两台电脑上、切到了另一路输入），自动识别的
     pub elsewhere: Vec<String>,
+    /// 热键编号：修饰键 + 这个数字直达这台（None = 没有编号）
+    pub hotkey: Option<u8>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -201,6 +208,8 @@ pub struct Status {
     pub input: bool,
     pub focus: Option<String>,
     pub controlled_by: Option<String>,
+    /// 光标锁在当前所在的那台电脑上（推到屏边不走）
+    pub locked: bool,
     /// 本机键盘跟去了哪台电脑（鼠标没动，那台刚被它自己的鼠标点过）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<String>,
@@ -240,6 +249,10 @@ struct Shared {
 
 enum Cmd {
     SetPref(String, serde_json::Value),
+    /// 锁住 / 放开光标（None = 切换）
+    Lock(Option<bool>),
+    /// 别的电脑交过来的光标在边上停够了没有
+    DwellCheck,
     LocalPref(String, serde_json::Value),
     GameEdge(bool),
     BtRace(bool),
@@ -404,6 +417,18 @@ impl Handle {
     pub fn shutdown(&self) {
         self.cmd(Cmd::Shutdown)
     }
+    /// 把光标锁在它此刻所在的电脑上（推到屏边不走）/ 放开；None = 切换
+    pub fn set_lock(&self, on: Option<bool>) {
+        self.cmd(Cmd::Lock(on))
+    }
+
+    /// 热键编号（修饰键 + 数字 → 电脑 id）
+    pub fn hotkeys(&self) -> Vec<(u8, String)> {
+        let mut v: Vec<(u8, String)> = self.devices().into_iter().filter_map(|d| d.hotkey.map(|n| (n, d.id))).collect();
+        v.sort();
+        v
+    }
+
     /// 和急停一样：键鼠回到本机
     pub fn release(&self) {
         self.cmd(Cmd::Release)
@@ -710,6 +735,14 @@ struct Engine {
     injector: Injector,
     focus: Focus,
     controlled_by: Option<String>,
+    /// 热键、防误切、找光标的设置（共用偏好里来）
+    switch: SwitchCfg,
+    /// 本机的人把光标锁住了（锁在光标此刻所在的那台）
+    locked: bool,
+    /// 控制本机的那台说光标锁在这里（它的 id）：推到屏边不走
+    lock_from: Option<String>,
+    /// 别的电脑交过来的光标的防误切状态
+    in_gate: EdgeGate,
     /// 本机键盘跟去了哪台（那台的人刚用它自己的鼠标点过；本机鼠标留在本机）
     kb_to: Option<String>,
     /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管），各自按着哪些键：
@@ -988,6 +1021,10 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         injector,
         focus: Focus::Local,
         controlled_by: None,
+        switch: SwitchCfg::default(),
+        locked: false,
+        lock_from: None,
+        in_gate: EdgeGate::default(),
         kb_to: None,
         kb_from: HashMap::new(),
         click_said: None,
@@ -1018,6 +1055,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         agent: agent_impl::AgentState::new(crate::agent::Access::load(&cfg.dir)),
         cfg,
     };
+    e.apply_switch();
     if e.cfg.beacon_port != 0 || e.cfg.mdns {
         let (seen_tx, mut seen_rx) = unbounded_channel();
         let b = Beacon { id: e.me.id.clone(), name: e.me.name.clone(), os: e.me.os.clone(), port };
@@ -1193,13 +1231,56 @@ impl Engine {
         if self.drag_holding() {
             return; // 已经松手，正等文件取完在松手处放下：光标不动
         }
-        if let Some(push) = self.injector.motion(&self.hub.usable_displays(), dx, dy) {
+        let displays = self.hub.usable_displays();
+        let push = self.injector.motion(&displays, dx, dy);
+        let Some(push) = push else {
+            let (x, y) = self.injector.pos();
+            self.in_gate.moved(x, y);
+            return;
+        };
+        {
+            if self.lock_from.is_some() && self.lock_from == self.controlled_by {
+                crate::input::note_edge(9);
+                self.injector.stay();
+                return;
+            }
             // 这台电脑上在玩游戏（全屏游戏、光标被藏起或锁住）：别的电脑的键鼠推到屏边也不走，
             // 不然游戏里推屏边拖视角就回去了。要回去按急停键（设置里可以放开）
             if !self.hub.may_leave(push.x, push.y) {
                 self.injector.stay();
                 return;
             }
+            self.push_out(peer, push, &displays);
+        }
+    }
+
+    /// 别的电脑交过来的光标推到了本机屏边（游戏、锁已经查过）：防误切过了就交出去
+    fn push_out(&mut self, peer: &str, push: crate::input::Push, displays: &[Display]) {
+        if let Some(d) = displays.iter().find(|d| d.id == push.display) {
+            // 这条边不通往别处时不用等（也不算「第一下」）
+            let leads = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|_| true).is_some();
+            if leads {
+                match self.in_gate.push(&self.switch, d, push.side, push.x, push.y, Instant::now()) {
+                    Verdict::Go => {}
+                    Verdict::Hold(code) => {
+                        crate::input::note_edge(code);
+                        self.injector.stay();
+                        return;
+                    }
+                    Verdict::Wait(after) => {
+                        crate::input::note_edge(10);
+                        self.injector.stay();
+                        let ev = self.ev_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(after + Duration::from_millis(5)).await;
+                            let _ = ev.send(Ev::Cmd(Cmd::DwellCheck));
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        {
             let sessions = &self.sessions;
             let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || sessions.contains_key(d));
             match landing {
@@ -1503,6 +1584,7 @@ impl Engine {
             last_seen: None,
             perms: self.my_perms.clone(),
             elsewhere: Vec::new(),
+            hotkey: None,
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
         peers.sort_by_key(|p| p.paired_at);
@@ -1525,10 +1607,13 @@ impl Engine {
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
                 elsewhere: Vec::new(),
+                hotkey: None,
             });
         }
+        let nums = self.numbers();
         let away = self.elsewhere();
         for d in devices.iter_mut() {
+            d.hotkey = nums.iter().find(|(_, id)| *id == d.id).map(|(n, _)| *n);
             let prefix = format!("{}/", d.id);
             d.elsewhere = d.displays.iter().filter(|s| away.contains(&format!("{prefix}{}", s.id))).map(|s| s.id.clone()).collect();
         }
@@ -1554,6 +1639,7 @@ impl Engine {
                 Focus::Remote { peer, .. } => Some(peer.clone()),
             },
             controlled_by: self.controlled_by.clone(),
+            locked: self.locked,
             keyboard: self.kb_to.clone(),
             port: self.port,
             pairing: self.pairing.as_ref().map(|p| p.peer.clone()),
@@ -2027,6 +2113,9 @@ impl Engine {
             self.send(peer, Msg::Reject);
             return;
         }
+        // 重新接管时锁的状态由控制方随后再说（Lock 跟在 Enter 后面）
+        self.lock_from = None;
+        self.in_gate.reset();
         if let Some(old) = self.controlled_by.replace(peer.to_string()) {
             if old != peer {
                 self.injector.release_all();
@@ -2154,6 +2243,144 @@ impl Engine {
         let legacy = self.peer_version(&p).is_none_or(|v| v < VERSION_KB_ONLY);
         self.send(&p, if legacy { Msg::Release } else { Msg::KeyboardGone });
         self.notify(Notice::Keyboard { dev: None, name: None });
+    }
+
+    /// 键鼠直接跳到那台（地图总览「操控」、热键），不管挨不挨着
+    fn cmd_take_control(&mut self, id: String) {
+        if !self.collab || !self.input_ok || !self.sessions.contains_key(&id) {
+            return;
+        }
+        let Some(d) = self.trusted.get(&id).and_then(|p| p.displays.first().cloned()) else { return };
+        if let Focus::Remote { peer, .. } = &self.focus {
+            let p = peer.clone();
+            self.send(&p, Msg::Release);
+        } else if !self.hub.force_grab() {
+            return;
+        }
+        let exit = self.cfg.platform.cursor();
+        let (x, y) = (d.x + d.width as i32 / 2, d.y + d.height as i32 / 2);
+        self.enter_remote(id, d.id, x, y, exit);
+    }
+
+    // —— 热键切电脑、防误切、找光标 ——
+
+    fn apply_switch(&mut self) {
+        self.switch = SwitchCfg::from_prefs(&self.prefs);
+        self.hub.set_switch(self.switch.clone());
+        self.in_gate.reset();
+    }
+
+    fn peer_has(&self, peer: &str, v: u16) -> bool {
+        self.sessions.get(peer).and_then(|c| self.conns.get(c)).is_some_and(|c| c.version >= v)
+    }
+
+    /// 热键编号（1..9 → 电脑 id）：所有电脑按同一份排列和偏好算，同一个数字在每台上都指同一台
+    fn numbers(&self) -> Vec<(u8, String)> {
+        let w = World::new(&self.layout, &self.device_infos());
+        let mut pos: HashMap<&str, (i64, i64)> = HashMap::new();
+        for r in &w.rects {
+            let e = pos.entry(r.dev.as_str()).or_insert((r.x, r.y));
+            *e = (e.0.min(r.x), e.1.min(r.y));
+        }
+        let mut ids: Vec<(&str, &str)> = vec![(self.me.id.as_str(), self.me.name.as_str())];
+        ids.extend(self.trusted.values().map(|p| (p.id.as_str(), p.name.as_str())));
+        // 不在排列里的按名字排（每台电脑算出来一样）
+        ids.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)));
+        let devs: Vec<(String, Option<(i64, i64)>)> = ids.iter().map(|(id, _)| (id.to_string(), pos.get(id).copied())).collect();
+        crate::switch::numbering(&devs, self.prefs.get("switchNums").unwrap_or(&serde_json::Value::Null))
+    }
+
+    /// 修饰键 + 数字：键鼠直接去那台（不管挨不挨着），到了亮一圈告诉人光标在哪
+    fn switch_to(&mut self, n: u8) {
+        let Some((_, id)) = self.numbers().into_iter().find(|(k, _)| *k == n) else { return };
+        if id == self.me.id {
+            self.release_local(None);
+            self.end_view("released");
+            let (x, y) = self.cfg.platform.cursor();
+            self.notify(Notice::Ring { x, y, kind: "here".into() });
+            return;
+        }
+        if matches!(&self.focus, Focus::Remote { peer, .. } if *peer == id) {
+            self.find_cursor("here");
+            return;
+        }
+        if !self.collab || !self.input_ok || !self.sessions.contains_key(&id) {
+            log::info!("热键切到 {id}：没开协同或对方不在线");
+            return;
+        }
+        self.end_view("released");
+        self.cmd_take_control(id.clone());
+        if matches!(&self.focus, Focus::Remote { peer, .. } if *peer == id) && self.peer_has(&id, VERSION_SWITCH) {
+            self.send(&id, Msg::Switch(SwitchMsg::FindCursor));
+        }
+    }
+
+    fn set_lock(&mut self, on: bool) {
+        self.locked = on;
+        self.hub.set_locked(on);
+        match &self.focus {
+            Focus::Remote { peer, .. } if self.peer_has(peer, VERSION_SWITCH) => {
+                let p = peer.clone();
+                self.send(&p, Msg::Switch(SwitchMsg::Lock(on)));
+            }
+            _ => {
+                let (x, y) = self.cfg.platform.cursor();
+                self.notify(Notice::Ring { x, y, kind: if on { "lock" } else { "unlock" }.into() });
+            }
+        }
+        self.notify(Notice::Locked { on });
+        self.publish();
+    }
+
+    /// 光标在哪台就在哪台亮一圈
+    fn find_cursor(&mut self, kind: &str) {
+        if let Focus::Remote { peer, .. } = &self.focus {
+            if self.peer_has(peer, VERSION_SWITCH) {
+                let p = peer.clone();
+                self.send(&p, Msg::Switch(SwitchMsg::FindCursor));
+            }
+            return;
+        }
+        let (x, y) = if self.controlled_by.is_some() { self.injector.pos() } else { self.cfg.platform.cursor() };
+        self.notify(Notice::Ring { x, y, kind: kind.into() });
+    }
+
+    fn on_switch_msg(&mut self, peer: &str, m: SwitchMsg) {
+        let mine = self.controlled_by.as_deref() == Some(peer);
+        let (x, y) = if mine { self.injector.pos() } else { self.cfg.platform.cursor() };
+        match m {
+            SwitchMsg::FindCursor => self.notify(Notice::Ring { x, y, kind: "find".into() }),
+            SwitchMsg::Lock(on) => {
+                if !mine {
+                    return;
+                }
+                let was = self.lock_from.as_deref() == Some(peer);
+                self.lock_from = on.then(|| peer.to_string());
+                if was != on {
+                    self.notify(Notice::Ring { x, y, kind: if on { "lock" } else { "unlock" }.into() });
+                }
+            }
+        }
+    }
+
+    /// 别的电脑交过来的光标在边上停够了：还在那条边上就交出去
+    fn dwell_check(&mut self) {
+        let Some(peer) = self.controlled_by.clone() else { return };
+        let Some((display, side)) = self.in_gate.due(&self.switch, Instant::now()) else { return };
+        let displays = self.hub.usable_displays();
+        let Some(d) = displays.iter().find(|d| d.id == display) else { return };
+        let (x, y) = self.injector.pos();
+        let on_edge = match side {
+            crate::geometry::Side::Left => x <= d.x,
+            crate::geometry::Side::Right => x >= d.x + d.width as i32 - 1,
+            crate::geometry::Side::Top => y <= d.y,
+            crate::geometry::Side::Bottom => y >= d.y + d.height as i32 - 1,
+        };
+        if !on_edge || (self.lock_from.is_some() && self.lock_from == self.controlled_by) || !self.hub.may_leave(x, y) {
+            return;
+        }
+        let push = crate::input::Push { display, side, x, y };
+        self.push_out(&peer, push, &displays);
     }
 
     fn release_local(&mut self, warp: Option<(i32, i32)>) {
@@ -2356,6 +2583,8 @@ impl Engine {
                 let _ = reply.send(self.transfers());
             }
             Cmd::ProbeEnd => self.probe_end(),
+            Cmd::Lock(on) => self.set_lock(on.unwrap_or(!self.locked)),
+            Cmd::DwellCheck => self.dwell_check(),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
             Cmd::TestBtDial(s, peer) => self.spawn_conn(Some(Wire::Bluetooth(s)), None, true, Some(peer), false),
             Cmd::BtRace(on) => {
@@ -2379,6 +2608,7 @@ impl Engine {
                     o.insert("rev".into(), rev.into());
                 }
                 self.save_prefs();
+                self.apply_switch();
                 let m = Msg::Prefs { rev, json: self.prefs.to_string() };
                 self.broadcast(VERSION_COLLAB, m);
                 self.publish();
@@ -2450,21 +2680,7 @@ impl Engine {
                     self.notify(Notice::Devices);
                 }
             }
-            Cmd::TakeControl(id) => {
-                if !self.collab || !self.input_ok || !self.sessions.contains_key(&id) {
-                    return;
-                }
-                let Some(d) = self.trusted.get(&id).and_then(|p| p.displays.first().cloned()) else { return };
-                if let Focus::Remote { peer, .. } = &self.focus {
-                    let p = peer.clone();
-                    self.send(&p, Msg::Release);
-                } else if !self.hub.force_grab() {
-                    return;
-                }
-                let exit = self.cfg.platform.cursor();
-                let (x, y) = (d.x + d.width as i32 / 2, d.y + d.height as i32 / 2);
-                self.enter_remote(id, d.id, x, y, exit);
-            }
+            Cmd::TakeControl(id) => self.cmd_take_control(id),
             Cmd::RequestPermissions => {
                 self.ensure_input(true);
                 self.refresh_zones();
@@ -2937,6 +3153,7 @@ impl Engine {
                         if v.is_object() {
                             self.prefs = v;
                             self.save_prefs();
+                            self.apply_switch();
                             self.publish();
                             self.notify(Notice::Prefs);
                         }
@@ -3030,6 +3247,8 @@ impl Engine {
             Msg::PointerHere => self.on_pointer_here(&peer),
             Msg::KeyboardHere => self.on_keyboard_from(&peer, true),
             Msg::KeyboardGone => self.on_keyboard_from(&peer, false),
+            Msg::Switch(m) => self.on_switch_msg(&peer, m),
+            Msg::_Res13 => {}
             // —— 拖放传文件 ——
             Msg::DragIn { offer } => {
                 let ok = self.controlled_by.as_deref() == Some(&peer);
@@ -3054,8 +3273,8 @@ impl Engine {
             // —— 控制方 ——
             Msg::Leave { dev, display, x, y } => {
                 let Focus::Remote { peer: cur, exit } = &self.focus else { return };
-                if *cur != peer {
-                    return;
+                if *cur != peer || self.locked {
+                    return; // 锁着：老版本的对方不认 Lock，光标照样推出来，这里不接
                 }
                 let exit = *exit;
                 if dev == self.me.id {
@@ -3340,6 +3559,9 @@ impl Engine {
             return;
         }
         self.focus = Focus::Remote { peer: peer.clone(), exit };
+        if self.locked && self.peer_has(&peer, VERSION_SWITCH) {
+            self.send(&peer, Msg::Switch(SwitchMsg::Lock(true)));
+        }
         if let Some(c) = &self.clip {
             let _ = c.send(ClipReq::Read { peer: peer.clone() });
         }
@@ -3366,6 +3588,9 @@ impl Engine {
             }
             Captured::LocalClick => self.on_local_click(),
             Captured::DropRelease => self.local_drop_release(),
+            Captured::SwitchTo(n) => self.switch_to(n),
+            Captured::ToggleLock => self.set_lock(!self.locked),
+            Captured::FindCursor => self.find_cursor("find"),
             Captured::Key { hid, down } if matches!(self.focus, Focus::Local) && self.kb_to.is_some() => {
                 let p = self.kb_to.clone().unwrap();
                 if !self.send(&p, Msg::Key { hid, down }) {

@@ -144,12 +144,33 @@
     <div class="sheet glass settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <h3 id="settings-title" data-i18n="settings"></h3>
       <ul class="prefs">
-        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefBorder"></b><small data-i18n="prefBorderTip"></small></span>
-          <input type="checkbox" id="pref-border" role="switch" />
+        <li class="prefs-head" data-i18n="prefSwitchHead"></li>
+        <li><label class="pref lang"><span class="pref-text"><b data-i18n="prefSwitchKeys"></b><small id="pref-switch-tip"></small></span>
+          <select id="pref-switch-keys"></select>
+        </label>
+          <ol class="hotkeys" id="pref-nums"></ol></li>
+        <li><label class="pref lang"><span class="pref-text"><b data-i18n="prefEdgeMode"></b><small data-i18n="prefEdgeModeTip"></small></span>
+          <select id="pref-edge-mode"></select>
+        </label></li>
+        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefCorners"></b><small data-i18n="prefCornersTip"></small></span>
+          <input type="checkbox" id="pref-corners" role="switch" />
           <span class="track" aria-hidden="true"><span class="thumb"></span></span>
         </label></li>
         <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefGameEdge"></b><small data-i18n="prefGameEdgeTip"></small></span>
           <input type="checkbox" id="pref-game-edge" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label></li>
+        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefLock"></b><small id="pref-lock-tip"></small></span>
+          <input type="checkbox" id="pref-lock" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label></li>
+        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefFind"></b><small data-i18n="prefFindTip"></small></span>
+          <input type="checkbox" id="pref-find" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label></li>
+        <li class="prefs-head" data-i18n="prefGeneralHead"></li>
+        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefBorder"></b><small data-i18n="prefBorderTip"></small></span>
+          <input type="checkbox" id="pref-border" role="switch" />
           <span class="track" aria-hidden="true"><span class="thumb"></span></span>
         </label></li>
         <li id="pref-auto" hidden><label class="switch pref"><span class="pref-text"><b data-i18n="autoTitle"></b><small data-i18n="autoWhy"></small></span>

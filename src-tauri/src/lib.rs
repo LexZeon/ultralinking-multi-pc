@@ -19,6 +19,7 @@ use ultralinking_core::screen::Want;
 use ultralinking_core::{DeviceView, FoundView, Handle, Notice, Status};
 
 mod border;
+mod ring;
 mod transfer;
 
 /// 布局按原样存取（JSON）。v2：{"version":2,"devices":[{"id","x","y","pose":null}],"links":{...},"rev":...}，
@@ -27,6 +28,7 @@ type Layout = serde_json::Value;
 
 struct TrayItems {
     toggle: CheckMenuItem<Wry>,
+    lock: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
     open: MenuItem<Wry>,
     overview: MenuItem<Wry>,
@@ -132,6 +134,19 @@ fn pair_cancel(app: AppHandle) {
 fn forget_device(app: AppHandle, id: String) {
     if let Some(e) = engine(&app) {
         e.forget(&id);
+    }
+}
+
+/// 托盘里「锁住光标」那一项（快捷键作为菜单的加速键显示在右边）
+fn tray_lock_text(l: &str) -> String {
+    i18n::t(l, "trayLock")
+}
+
+/// 锁住 / 放开光标（None = 切换）
+#[tauri::command]
+fn set_lock(app: AppHandle, on: Option<bool>) {
+    if let Some(e) = engine(&app) {
+        e.set_lock(on);
     }
 }
 
@@ -481,6 +496,13 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
+            // 找光标 / 热键切到这台 / 锁住光标：光标周围亮一圈
+            Notice::Ring { x, y, kind } => ring::show(&h, x, y, &kind),
+            Notice::Locked { on } => {
+                if let Some(items) = h.state::<AppState>().items.lock().unwrap().as_ref() {
+                    let _ = items.lock.set_checked(on);
+                }
+            }
             Notice::LocalPref { key, value } if key == "gameEdge" => {
                 let _ = h.emit("prefs-changed", serde_json::json!({ "gameEdge": value }));
             }
@@ -538,6 +560,7 @@ fn set_language(app: AppHandle, lang: String) {
     let l = i18n::normalize(&lang);
     if let Some(items) = state.items.lock().unwrap().as_ref() {
         let _ = items.toggle.set_text(i18n::t(&l, "trayCollab"));
+        let _ = items.lock.set_text(tray_lock_text(&l));
         let _ = items.open.set_text(i18n::t(&l, "trayOpen"));
         let _ = items.overview.set_text(i18n::t(&l, "trayOverview"));
         let _ = items.ai.set_text(i18n::t(&l, "trayAi"));
@@ -592,6 +615,7 @@ pub fn run() {
             pair_cancel,
             forget_device,
             take_control,
+            set_lock,
             open_permission_settings,
             request_permissions,
             needs_onboarding,
@@ -681,6 +705,7 @@ pub fn run() {
             let open = MenuItem::with_id(app, "open", i18n::t(&l, "trayOpen"), true, None::<&str>)?;
             let overview = MenuItem::with_id(app, "overview", i18n::t(&l, "trayOverview"), true, None::<&str>)?;
             let ai = MenuItem::with_id(app, "ai", i18n::t(&l, "trayAi"), true, None::<&str>)?;
+            let lock = CheckMenuItem::with_id(app, "lock", tray_lock_text(&l), true, false, Some("Ctrl+Alt+L"))?;
             let sep = PredefinedMenuItem::separator(app)?;
             // 开机自动运行：装好的版本第一次运行时默认打开，这里可以关
             if let Ok(dir) = app.path().app_config_dir() {
@@ -689,10 +714,11 @@ pub fn run() {
             let auto = CheckMenuItem::with_id(app, "autostart", i18n::t(&l, "trayAutostart"), autostart::installed(), autostart::enabled(), None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", i18n::t(&l, "trayQuit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &open, &overview, &ai, &sep, &auto, &sep2, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &lock, &open, &overview, &ai, &sep, &auto, &sep2, &quit])?;
             *app.state::<AppState>().items.lock().unwrap() = Some(TrayItems {
                 autostart: auto.clone(),
                 toggle: toggle.clone(),
+                lock: lock.clone(),
                 open: open.clone(),
                 overview: overview.clone(),
                 ai: ai.clone(),
@@ -708,6 +734,12 @@ pub fn run() {
                     "toggle" => {
                         let on = !engine(app).map(|e| e.status().collab).unwrap_or(false);
                         apply_collab(app, on);
+                    }
+                    "lock" => {
+                        // 以核心的状态为准（Locked 通知回来再勾上）
+                        if let Some(e) = engine(app) {
+                            e.set_lock(None);
+                        }
                     }
                     "open" | "overview" | "ai" => {
                         show_panel(app);

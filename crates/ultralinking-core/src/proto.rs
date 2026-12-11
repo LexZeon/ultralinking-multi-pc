@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 14;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -25,6 +25,8 @@ pub const VERSION_FILES: u16 = 9;
 pub const VERSION_SHOWING: u16 = 10;
 /// 从这一版起只交键盘用 KeyboardHere / KeyboardGone（不再借 EnterHere，不会把正在这台上的别的鼠标挤走）
 pub const VERSION_KB_ONLY: u16 = 11;
+/// 从这一版起认 Switch（找光标、锁住光标）
+pub const VERSION_SWITCH: u16 = 14;
 /// 从这一版起认 MvAlt（局域网为主时，鼠标位移同时从蓝牙热备用发一份，谁先到用谁）
 pub const VERSION_RACE: u16 = 12;
 
@@ -165,6 +167,21 @@ pub enum Msg {
     /// 主连接（局域网）上那条 Mv 的副本，从蓝牙热备用连接发：s/b/x/y 都是主连接的值。
     /// 收方按主连接的序号去重，先到的那份用上；Wi-Fi 卡一下时鼠标从蓝牙过去，不等 Wi-Fi
     MvAlt { s: u32, b: u32, x: f64, y: f64 },
+
+    /// 占位：版本 13 剪贴板/截屏线程的 Clip(ClipMsg)，合并时换成它（postcard 按下标编码，顺序不能乱）
+    _Res13,
+
+    // —— 版本 14：热键切电脑、防误切、找光标 ——
+    Switch(SwitchMsg),
+}
+
+/// 版本 14 的消息（控制方 → 光标所在的那台）
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum SwitchMsg {
+    /// 连按两下 Ctrl：在你那边的光标周围亮一圈
+    FindCursor,
+    /// 光标锁在你那台上（on）/ 放开：锁着时光标推到屏边不离开
+    Lock(bool),
 }
 
 /// 一次拖放里的文件：items 是拖着的那几项（文件或文件夹），文件夹展开成里面的每一项，

@@ -73,6 +73,7 @@ async function init() {
   const pg = $("pref-game-edge");
   pg.checked = await api.getGameEdge();
   pg.addEventListener("change", () => api.setGameEdge(pg.checked));
+  setupSwitchPrefs();
   live.init({
     stage,
     mode: () => mode,
@@ -1309,6 +1310,7 @@ $("identify").addEventListener("click", () => {
 function openSettings() {
   $("settings-sheet").hidden = false;
   refreshAutostart();
+  renderSwitchPrefs();
   $("settings-close").focus();
 }
 function closeSettings() {
@@ -1322,6 +1324,86 @@ $("pref-auto-on").addEventListener("change", async (e) => {
   const now = await api.setAutostart(e.target.checked);
   if (now != null) e.target.checked = now;
 });
+
+// —— 切换电脑：热键直达、过屏边、四角、锁住光标、找光标（共用偏好，所有电脑一样）——
+const SWITCH_KEYS = ["ctrlAlt", "ctrlShift", "altShift", "off"];
+let switchPrefs = {};
+
+function modsLabel(k) {
+  const mac = isMac();
+  return { ctrlAlt: mac ? "Ctrl+Option" : "Ctrl+Alt", ctrlShift: "Ctrl+Shift", altShift: mac ? "Option+Shift" : "Alt+Shift" }[k] ?? "";
+}
+
+async function setupSwitchPrefs() {
+  switchPrefs = await api.sharedPrefs();
+  const keys = $("pref-switch-keys");
+  const mode = $("pref-edge-mode");
+  keys.addEventListener("change", () => setSwitchPref("switchKeys", keys.value));
+  mode.addEventListener("change", () => setSwitchPref("edgeMode", mode.value));
+  $("pref-corners").addEventListener("change", (e) => setSwitchPref("edgeCorners", e.target.checked));
+  $("pref-find").addEventListener("change", (e) => setSwitchPref("findCursor", e.target.checked));
+  $("pref-lock").addEventListener("change", (e) => api.setLock(e.target.checked));
+  renderSwitchPrefs();
+}
+
+function setSwitchPref(k, v) {
+  switchPrefs = { ...switchPrefs, [k]: v };
+  api.setSharedPref(k, v);
+  renderSwitchPrefs();
+}
+
+async function renderSwitchPrefs() {
+  const p = switchPrefs;
+  const k = SWITCH_KEYS.includes(p.switchKeys) ? p.switchKeys : "ctrlAlt";
+  const keys = $("pref-switch-keys");
+  keys.replaceChildren(...SWITCH_KEYS.map((v) => new Option(v === "off" ? t("switchOff") : modsLabel(v), v)));
+  keys.value = k;
+  const mods = modsLabel(k === "off" ? "ctrlAlt" : k);
+  $("pref-switch-tip").textContent = t("prefSwitchKeysTip", { keys: mods });
+  $("pref-lock-tip").textContent = t("prefLockTip", { keys: mods });
+  const mode = $("pref-edge-mode");
+  mode.replaceChildren(...[["instant", "edgeInstant"], ["dwell", "edgeDwell"], ["double", "edgeDouble"]].map(([v, l]) => new Option(t(l), v)));
+  mode.value = ["dwell", "double"].includes(p.edgeMode) ? p.edgeMode : "instant";
+  $("pref-corners").checked = p.edgeCorners !== false;
+  $("pref-find").checked = p.findCursor !== false;
+  const st = await api.engineStatus();
+  $("pref-lock").checked = !!st?.locked;
+  await renderHotkeyNums(k !== "off");
+}
+
+// 每台电脑一个编号（1..9）：在这里改，所有电脑跟着改
+async function renderHotkeyNums(on) {
+  const list = $("pref-nums");
+  list.hidden = !on;
+  if (!on) return list.replaceChildren();
+  const devs = await api.listDevices();
+  const nums = Object.fromEntries(devs.map((d, i) => [d.id, d.hotkey ?? (i < 9 ? i + 1 : 0)]));
+  list.replaceChildren(
+    ...[...devs]
+      .sort((a, b) => (nums[a.id] || 99) - (nums[b.id] || 99))
+      .map((d) => {
+        const li = document.createElement("li");
+        const sel = document.createElement("select");
+        sel.setAttribute("aria-label", d.name);
+        sel.append(new Option(t("hotkeyNone"), "0"), ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => new Option(String(n), String(n))));
+        sel.value = String(nums[d.id] || 0);
+        sel.addEventListener("change", () => {
+          const n = Number(sel.value);
+          const next = { ...nums };
+          // 这个号原来是别的电脑的：两台对调
+          const other = Object.keys(next).find((id) => id !== d.id && next[id] === n && n > 0);
+          if (other) next[other] = nums[d.id];
+          next[d.id] = n;
+          setSwitchPref("switchNums", next);
+          setTimeout(() => renderHotkeyNums(true), 300); // 等核心按新编号算完
+        });
+        const name = document.createElement("span");
+        name.textContent = d.name;
+        li.append(sel, name);
+        return li;
+      }),
+  );
+}
 
 // —— 浏览器预览用的假托盘 ——
 function setupFakeTray() {
@@ -1364,6 +1446,7 @@ async function setupLang() {
     render();
     renderNearby();
     setCollab(collab, false);
+    renderSwitchPrefs();
   };
   sel.addEventListener("change", () => {
     relang(sel.value);
@@ -1373,6 +1456,10 @@ async function setupLang() {
     if (p.lang && languages()[p.lang] && p.lang !== lang) relang(p.lang);
     if (typeof p.ring === "boolean") $("pref-border").checked = p.ring;
     if (typeof p.gameEdge === "boolean") $("pref-game-edge").checked = p.gameEdge;
+    if (p.rev) {
+      switchPrefs = p;
+      renderSwitchPrefs();
+    }
   });
 }
 
@@ -1562,6 +1649,9 @@ async function onEngine(n) {
       }
       closeAdd();
       showToast(t(PAIR_REASON[n.reason] ?? "pairFailed", { name: n.peer }), 4000);
+      return;
+    case "locked":
+      $("pref-lock").checked = n.on;
       return;
     case "focus":
       return showToast(n.dev ? t("focusRemote", { name: n.name, key: escKey() }) : t("focusBack"), n.dev ? 3500 : 1600);

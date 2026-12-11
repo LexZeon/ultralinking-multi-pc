@@ -1216,3 +1216,107 @@ async fn mouse_races_over_bluetooth_standby_without_doubling() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 热键直达、锁住光标、找光标、在边上停一下 / 连推两下才过（A | B | C 一字排开）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hotkeys_lock_find_and_edge_guard() {
+    let a = node("A", tmpdir("ha"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("hb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let c = node("C", tmpdir("hc"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    introduce(&b, &c);
+    for (n, ids) in [(&a, [&bid, &cid]), (&b, [&aid, &cid]), (&c, [&aid, &bid])] {
+        until("全部连上", || ids.iter().all(|id| online(n, id))).await;
+    }
+    a.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":1920,"y":0},{"id":cid,"x":3840,"y":0}],"links":{"disabled":[]}}));
+    for n in [&b, &c] {
+        until("排列同步", || n.h.layout().is_some_and(|l| l["devices"][2]["x"] == 3840)).await;
+    }
+    // 编号按排列从左到右，每台算出来一样
+    for n in [&a, &b, &c] {
+        until("编号", || { n.h.hotkeys() == vec![(1, aid.clone()), (2, bid.clone()), (3, cid.clone())] }).await;
+    }
+    let hub = a.v.hub().unwrap();
+    let press = |keys: &[u16]| {
+        for k in keys {
+            hub.on_key(*k, true);
+        }
+        let mut eaten = false;
+        for k in keys.iter().rev() {
+            eaten |= hub.on_key(*k, false);
+        }
+        eaten
+    };
+    let rings = |n: &Node| n.notes.lock().unwrap().iter().filter(|x| matches!(x, Notice::Ring { .. })).count();
+
+    // —— Ctrl+Alt+3：直接到不挨着的 C，C 上亮一圈 ——
+    hub.on_key(0xE0, true);
+    hub.on_key(0xE2, true);
+    assert!(hub.on_key(0x20, true), "热键要吞掉");
+    assert!(hub.on_key(0x20, false));
+    hub.on_key(0xE2, false);
+    hub.on_key(0xE0, false);
+    until("热键到 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    until("C 亮一圈", || rings(&c) >= 1).await;
+    // —— Ctrl+Alt+1：回到 A ——
+    press(&[0xE0, 0xE2, 0x1E]);
+    until("回到 A", || !hub.grabbed() && c.h.status().controlled_by.is_none()).await;
+    // —— Ctrl+Alt+2 到 B；连按两下 Ctrl：B 上亮一圈 ——
+    press(&[0xE0, 0xE2, 0x1F]);
+    until("到 B", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    n_clear(&a);
+    n_clear(&b);
+    press(&[0xE0]);
+    press(&[0xE0]);
+    until("找光标在 B 亮", || rings(&b) >= 1).await;
+    assert_eq!(rings(&a), 0, "光标不在 A，A 不亮");
+
+    // —— Ctrl+Alt+L 锁住：B 推右边不去 C ——
+    press(&[0xE0, 0xE2, 0x0F]);
+    until("A 锁住", || a.h.status().locked).await;
+    until("B 收到锁", || b.notes.lock().unwrap().iter().any(|x| matches!(x, Notice::Ring { kind, .. } if kind == "lock"))).await;
+    hub.on_motion(0, 0, 5000.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(a.h.status().focus.as_deref(), Some(bid.as_str()), "锁着不过边");
+    assert!(c.h.status().controlled_by.is_none());
+    // 放开后照常过
+    press(&[0xE0, 0xE2, 0x0F]);
+    until("放开", || !a.h.status().locked).await;
+    hub.on_motion(0, 0, -20.0, 0.0);
+    hub.on_motion(0, 0, 5000.0, 0.0);
+    until("交给 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    press(&[0xE0, 0xE2, 0x1E]);
+    until("回到 A", || !hub.grabbed()).await;
+
+    // —— 停一下才过：本机光标 ——
+    a.h.set_pref("edgeMode", serde_json::json!("dwell"));
+    a.h.set_pref("edgeDelay", serde_json::json!(300));
+    until("设置同步到 B", || b.h.prefs()["edgeDelay"] == 300).await;
+    a.v.set_cursor(1919, 500);
+    let t = Instant::now();
+    assert!(!hub.on_motion(1919, 500, 5.0, 0.0), "第一下不过");
+    assert!(!hub.grabbed());
+    until("停够了自己过去", || hub.grabbed()).await;
+    assert!(t.elapsed() >= Duration::from_millis(290), "{:?}", t.elapsed());
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    // B 上推右边：也要停一下
+    hub.on_motion(0, 0, 5000.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(c.h.status().controlled_by.is_none(), "还没停够");
+    until("B 停够了交给 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    press(&[0xE0, 0xE2, 0x1E]);
+    until("回到 A", || !hub.grabbed()).await;
+
+    // —— 连推两下才过；四角不切 ——
+    a.h.set_pref("edgeMode", serde_json::json!("double"));
+    until("设置同步到 B", || b.h.prefs()["edgeMode"] == "double").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!hub.on_motion(1919, 3, 5.0, 0.0), "角上不过");
+    assert!(!hub.on_motion(1919, 500, 5.0, 0.0), "第一下");
+    assert!(!hub.on_motion(1919, 500, 5.0, 0.0), "一直顶着不算第二下");
+    assert!(!hub.on_motion(1900, 500, -19.0, 0.0));
+    assert!(hub.on_motion(1919, 500, 19.0, 0.0), "第二下过去");
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+}

@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 use crate::geometry::{Display, Side, Zone};
 use crate::keymap;
+use crate::switch::{DoubleTap, EdgeGate, SwitchCfg, Verdict};
 use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -45,6 +46,12 @@ pub enum Captured {
     LocalClick,
     /// 拖着别的电脑传来的文件时本机物理左键松开了（先拦下：文件没取完就等取完再放下）
     DropRelease,
+    /// 热键直达第几台电脑（修饰键 + 1..9）
+    SwitchTo(u8),
+    /// 热键锁住 / 放开光标（修饰键 + L）
+    ToggleLock,
+    /// 连按两下 Ctrl：找光标
+    FindCursor,
 }
 
 /// 光标拖着东西离开本机屏边时，本机系统里有没有一次拖放
@@ -159,6 +166,15 @@ pub fn native() -> Arc<dyn Platform> {
 
 const BUTTON_BASE: u16 = 0x1000;
 
+/// 按着的修饰键（左右不分）：1 Ctrl、2 Alt/Option、4 Shift、8 Win/⌘
+fn mods_of(down: &HashSet<u16>) -> u8 {
+    let has = |a: u16, b: u16| down.contains(&a) || down.contains(&b);
+    (has(keymap::L_CTRL, keymap::R_CTRL) as u8) * crate::switch::M_CTRL
+        | (has(keymap::L_ALT, keymap::R_ALT) as u8) * crate::switch::M_ALT
+        | (has(keymap::L_SHIFT, keymap::R_SHIFT) as u8) * crate::switch::M_SHIFT
+        | (has(keymap::L_GUI, keymap::R_GUI) as u8) * crate::switch::M_GUI
+}
+
 #[derive(Default)]
 struct Held {
     /// 本机物理上按着的键和鼠标键（鼠标键 = BUTTON_BASE + b）
@@ -196,7 +212,7 @@ pub static GAME_EDGE: AtomicBool = AtomicBool::new(false);
 pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn edge_reason(code: u8) -> &'static str {
-    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack", "justBumped"].get(code as usize).copied().unwrap_or("none")
+    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack", "justBumped", "corner", "waitingSecondPush", "lockedHere", "waitingDwell"].get(code as usize).copied().unwrap_or("none")
 }
 /// 拖放诊断：平台代码记下最近一步做了什么（status.drag 里能看到），远程排查用
 pub static DRAG_NOTE: Mutex<String> = Mutex::new(String::new());
@@ -242,13 +258,26 @@ pub struct Hub {
     kb_follow: AtomicBool,
     /// 本机正拖着别的电脑传来的文件：物理左键松开先拦下交给引擎
     hold_up: AtomicBool,
+    /// 热键、防误切、找光标的设置（共用偏好里来）
+    switch: RwLock<SwitchCfg>,
+    /// 本机光标的防误切状态
+    gate: Mutex<EdgeGate>,
+    /// gate 里有没有正在等的（平时不用每次移动都去锁它）
+    gate_busy: AtomicBool,
+    /// 光标锁在这台电脑上：推到屏边也不走（热键切换照样能走）
+    locked: AtomicBool,
+    tap: Mutex<DoubleTap>,
+    /// 热键吞掉了按下，松开也吞掉
+    eaten: Mutex<HashSet<u16>>,
+    /// 在边上停够了再交出时要从别的线程回调自己
+    me: std::sync::Weak<Hub>,
     tx: UnboundedSender<Captured>,
     platform: Arc<dyn Platform>,
 }
 
 impl Hub {
     pub fn new(platform: Arc<dyn Platform>, tx: UnboundedSender<Captured>) -> Arc<Hub> {
-        Arc::new(Hub {
+        Arc::new_cyclic(|me| Hub {
             grabbed: AtomicBool::new(false),
             zones: RwLock::new(Vec::new()),
             displays: RwLock::new(platform.displays()),
@@ -261,9 +290,123 @@ impl Hub {
             bumped_at: Mutex::new(None),
             kb_follow: AtomicBool::new(false),
             hold_up: AtomicBool::new(false),
+            switch: RwLock::new(SwitchCfg::default()),
+            gate: Mutex::new(EdgeGate::default()),
+            gate_busy: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
+            tap: Mutex::new(DoubleTap::default()),
+            eaten: Mutex::new(HashSet::new()),
+            me: me.clone(),
             tx,
             platform,
         })
+    }
+
+    pub fn set_switch(&self, c: SwitchCfg) {
+        *self.switch.write().unwrap() = c;
+        self.gate.lock().unwrap().reset();
+        self.gate_busy.store(false, Ordering::Release);
+    }
+
+    pub fn switch_cfg(&self) -> SwitchCfg {
+        self.switch.read().unwrap().clone()
+    }
+
+    pub fn set_locked(&self, on: bool) {
+        self.locked.store(on, Ordering::Release);
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+
+    /// 推到通往别处的边上这一下过不过（锁住、四角、停一下、连推两下）。Wait 时安排到点再查一次
+    fn gate_push(&self, z: &Zone, x: i32, y: i32) -> bool {
+        if self.locked() {
+            note_edge(9);
+            return false;
+        }
+        let Some(d) = self.displays.read().unwrap().iter().find(|d| d.id == z.display).cloned() else { return true };
+        let cfg = self.switch.read().unwrap().clone();
+        let mut g = self.gate.lock().unwrap();
+        let v = g.push(&cfg, &d, z.side, x, y, Instant::now());
+        self.gate_busy.store(g.waiting(), Ordering::Release);
+        drop(g);
+        match v {
+            Verdict::Go => true,
+            Verdict::Hold(code) => {
+                note_edge(code);
+                false
+            }
+            Verdict::Wait(after) => {
+                note_edge(10);
+                // 停着不动时系统不再报移动：到点自己再查一次
+                if let Some(me) = self.me.upgrade() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(after + Duration::from_millis(5));
+                        me.dwell_fire();
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    /// 停够了：光标还在那条边上就交出去
+    fn dwell_fire(&self) {
+        if self.grabbed() || self.locked() {
+            return;
+        }
+        let cfg = self.switch.read().unwrap().clone();
+        let Some((display, side)) = self.gate.lock().unwrap().due(&cfg, Instant::now()) else { return };
+        let (x, y) = self.platform.cursor();
+        let zones = self.zones.read().unwrap();
+        let Some(z) = zones
+            .iter()
+            .find(|z| {
+                let (along, at) = match z.side {
+                    Side::Left | Side::Right => (y, x),
+                    Side::Top | Side::Bottom => (x, y),
+                };
+                z.display == display && z.side == side && (at - z.at).abs() <= 1 && along >= z.from && along < z.to
+            })
+            .cloned()
+        else {
+            return;
+        };
+        drop(zones);
+        if self.displays_settling() || self.just_bumped() || self.game_holds(x, y) != 1 {
+            return;
+        }
+        let cfg2 = cfg.clone();
+        let Some(d) = self.displays.read().unwrap().iter().find(|d| d.id == z.display).cloned() else { return };
+        if cfg2.corners && crate::switch::in_corner(&d, z.side, x, y) {
+            return;
+        }
+        self.gate.lock().unwrap().reset();
+        self.gate_busy.store(false, Ordering::Release);
+        note_edge(1);
+        let (cx, cy) = match z.side {
+            Side::Left | Side::Right => (z.at, y),
+            Side::Top | Side::Bottom => (x, z.at),
+        };
+        if self.begin_grab(cx, cy, Some(&z.display)) {
+            let _ = self.tx.send(Captured::Cross { display: z.display, side: z.side, x: cx, y: cy });
+        }
+    }
+
+    /// 热键：按下的是「修饰键 + 1..9 / L」吗。返回要交给引擎的动作
+    fn hotkey(&self, down: &HashSet<u16>, code: u16) -> Option<Captured> {
+        let want = self.switch.read().unwrap().mods;
+        if want == 0 || mods_of(down) != want {
+            return None;
+        }
+        match code {
+            0x1E..=0x26 => Some(Captured::SwitchTo((code - 0x1E + 1) as u8)),
+            0x59..=0x61 => Some(Captured::SwitchTo((code - 0x59 + 1) as u8)),
+            0x0F => Some(Captured::ToggleLock),
+            _ => None,
+        }
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {
@@ -496,8 +639,15 @@ impl Hub {
             note_edge(why);
             why == 1
         });
+        let hit = hit.filter(|z| self.gate_push(z, x, y));
         let Some(z) = hit else {
             drop(zones);
+            if self.gate_busy.load(Ordering::Acquire) && !still {
+                let mut g = self.gate.lock().unwrap();
+                // 往边外推的那几下已经在 gate_push 里算过了；其余的移动看是不是从边上退回来了
+                g.moved(x, y);
+                self.gate_busy.store(g.waiting(), Ordering::Release);
+            }
             if let Some((cx, cy)) = confined {
                 self.platform.warp(cx, cy);
                 return true;
@@ -540,6 +690,27 @@ impl Hub {
                 | (has(keymap::L_SHIFT, keymap::R_SHIFT) as u8) << 2
                 | (has(keymap::L_GUI, keymap::R_GUI) as u8) << 3;
             ESC_MODS.store(m, Ordering::Relaxed);
+        }
+        if code < BUTTON_BASE {
+            // 热键：吞掉这个键（按下和松开），交给引擎
+            if !down && self.eaten.lock().unwrap().remove(&code) {
+                return true;
+            }
+            if down {
+                if let Some(act) = self.hotkey(&h.down, code) {
+                    self.eaten.lock().unwrap().insert(code);
+                    drop(h);
+                    let _ = self.tx.send(act);
+                    return true;
+                }
+            }
+            let is_ctrl = code == keymap::L_CTRL || code == keymap::R_CTRL;
+            let others = h.down.iter().any(|&c| c != keymap::L_CTRL && c != keymap::R_CTRL);
+            if self.tap.lock().unwrap().key(is_ctrl, down, others, Instant::now()) && self.switch.read().unwrap().find {
+                let _ = self.tx.send(Captured::FindCursor);
+            }
+        } else if down {
+            self.tap.lock().unwrap().clear();
         }
         if !self.grabbed() && code == BUTTON_BASE && !down && self.hold_up.load(Ordering::Acquire) {
             drop(h);

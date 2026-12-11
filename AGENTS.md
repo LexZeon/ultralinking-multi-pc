@@ -70,6 +70,7 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking perm request <id> <kind>` | Make that computer show the system prompt or settings page for this permission; the person at that computer still has to allow it |
 | `ultralinking collab on\|off` | Turn shared control on or off |
 | `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
+| `ultralinking lock [on\|off]` | Keep the pointer on the computer it is on now (pushing a screen edge won't leave; hotkeys still switch) / let it go; no argument toggles. Same as Ctrl+Alt+L. `devices` shows each computer's `hotkey` number: Ctrl+Alt+that number jumps straight to it |
 | `ultralinking forget <id>` | Unpair a computer |
 | `ultralinking send <id\|name> <file>... [--at nx,ny] [--screen id]` | Drop files on that computer at that spot (0..1 of the screen, default the middle of its main screen), like dragging them onto its picture in Overview. It fetches them over an encrypted data connection, then does a real system drag-and-drop there, so they land in whatever folder or app is under that point. Shared control must be on there |
 | `ultralinking transfers` / `ultralinking transfer cancel <id>` | Recent file transfers with progress and state (`receiving`, `retrying`, `done`, `dropped`, `cancelled`, `failed`) / cancel one |

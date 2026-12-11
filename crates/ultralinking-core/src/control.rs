@@ -216,6 +216,10 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             h.release();
             ok
         }
+        "lock" => {
+            h.set_lock(a.get("on").and_then(Value::as_bool));
+            ok
+        }
         "testPush" => match side(&s("side")) {
             Some(sd) => {
                 h.test_push(sd);
