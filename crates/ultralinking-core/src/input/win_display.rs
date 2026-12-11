@@ -6,20 +6,24 @@
 
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
     SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 
 fn active() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    query(QDC_ONLY_ACTIVE_PATHS)
+}
+
+fn query(flags: u32) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     unsafe {
         for _ in 0..3 {
             let (mut np, mut nm) = (0u32, 0u32);
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != 0 {
+            if GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) != 0 {
                 return None;
             }
             let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![std::mem::zeroed(); np as usize];
             let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![std::mem::zeroed(); nm as usize];
-            let r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut());
+            let r = QueryDisplayConfig(flags, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut());
             // 122 = ERROR_INSUFFICIENT_BUFFER：两次调用之间显示器变了，重来
             if r == 122 {
                 continue;
@@ -70,16 +74,46 @@ fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
 /// 本机用什么接口接这块屏（CCD 的 outputTechnology）。USB-C 走 DP 时显示器那边常是各家自定的编码，
 /// 照样报 Dp，读到的编码不认就当不知道
 pub fn link(id: &str) -> Option<crate::monitor::Link> {
-    use crate::monitor::Link;
     let (paths, _) = active()?;
     let p = paths.iter().find(|p| source_id(p).as_deref() == Some(id))?;
-    match p.targetInfo.outputTechnology {
+    link_of_tech(p.targetInfo.outputTechnology)
+}
+
+fn link_of_tech(t: i32) -> Option<crate::monitor::Link> {
+    use crate::monitor::Link;
+    match t {
         0 => Some(Link::Vga),
         4 => Some(Link::Dvi),
         5 => Some(Link::Hdmi),
         10 | 19 => Some(Link::Dp),
         _ => None,
     }
+}
+
+/// 线接着、却没启用的显示器（「仅电脑屏幕」、在显示设置里断开的）：系统列出了这个显示器
+/// （targetAvailable），但没有一条启用的路径通到它。按显卡 + 目标编号去重
+pub fn idle() -> Vec<super::IdleMonitor> {
+    let Some((all, _)) = query(QDC_ALL_PATHS) else { return vec![] };
+    let key = |p: &DISPLAYCONFIG_PATH_INFO| (p.targetInfo.adapterId.LowPart, p.targetInfo.adapterId.HighPart, p.targetInfo.id);
+    // 1 = DISPLAYCONFIG_PATH_ACTIVE
+    let on: Vec<_> = all.iter().filter(|p| p.flags & 1 != 0).map(key).collect();
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for p in all.iter().filter(|p| p.targetInfo.targetAvailable != 0) {
+        let k = key(p);
+        if on.contains(&k) || seen.contains(&k) {
+            continue;
+        }
+        seen.push(k);
+        // 0x80000000 = 内屏（笔记本合上盖子等）：不算可以启用的外接屏
+        if p.targetInfo.outputTechnology == i32::MIN {
+            continue;
+        }
+        if let Some(name) = target_name(p) {
+            out.push(super::IdleMonitor { name, link: link_of_tech(p.targetInfo.outputTechnology) });
+        }
+    }
+    out
 }
 
 /// GDI 名字 → 显示器型号名

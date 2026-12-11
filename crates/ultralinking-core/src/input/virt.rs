@@ -50,6 +50,8 @@ pub struct Virtual {
     source: Mutex<Option<(Vec<std::path::PathBuf>, DragDone, bool)>>,
     /// 模拟系统的显示器变化通知；display_events=false 时模拟不会通知的系统
     changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 模拟接着但没启用的显示器；启用后挪进 displays
+    pub idle: Mutex<Vec<Display>>,
     pub display_events: std::sync::atomic::AtomicBool,
 }
 
@@ -85,6 +87,7 @@ impl Virtual {
             inputs: Mutex::new(std::collections::HashMap::new()),
             links: Mutex::default(),
             changed: Mutex::default(),
+            idle: Mutex::default(),
             display_events: std::sync::atomic::AtomicBool::new(true),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
         }
@@ -213,6 +216,15 @@ impl Platform for Virtual {
     }
     fn can_read_input(&self) -> bool {
         true
+    }
+    fn idle_monitors(&self) -> Vec<super::IdleMonitor> {
+        self.idle.lock().unwrap().iter().map(|d| super::IdleMonitor { name: d.name.clone(), link: None }).collect()
+    }
+    fn enable_idle_monitors(&self) -> Result<(), String> {
+        let back: Vec<Display> = self.idle.lock().unwrap().drain(..).collect();
+        self.displays.lock().unwrap().extend(back);
+        self.notify_displays();
+        Ok(())
     }
     fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
         *self.changed.lock().unwrap() = Some(changed);

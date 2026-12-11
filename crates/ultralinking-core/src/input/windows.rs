@@ -471,6 +471,15 @@ impl Platform for Win {
         super::win_display::watch(changed)
     }
 
+    fn idle_monitors(&self) -> Vec<super::IdleMonitor> {
+        super::win_display::idle()
+    }
+
+    fn enable_idle_monitors(&self) -> Result<(), String> {
+        // 扩展 = 所有接着的显示器都用上（像 Win+P 选「扩展」），回到系统记住的扩展排列
+        super::win_display::restore()
+    }
+
     fn drag_probe(&self) -> super::DragProbe {
         let (x, y) = cursor_pos();
         // 挪一下光标（再挪回来），系统的拖放才会发现光标下换成了挡板

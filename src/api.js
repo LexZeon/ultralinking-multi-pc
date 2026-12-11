@@ -162,6 +162,10 @@ export async function pairCancel() {
   if (inTauri) return tauri.core.invoke("pair_cancel");
 }
 
+export async function enableIdleMonitors() {
+  if (inTauri) return tauri.core.invoke("enable_idle_monitors");
+}
+
 export async function forgetDevice(id) {
   if (inTauri) return tauri.core.invoke("forget_device", { id });
   const i = MOCK_DEVICES.findIndex((d) => d.id === id);

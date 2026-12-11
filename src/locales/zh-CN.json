@@ -290,5 +290,10 @@
   "prefLockTip": "留在它现在所在的电脑上 · {keys}+L",
   "prefFind": "连按两下 Ctrl 找光标",
   "prefFindTip": "光标在哪台，哪台就在光标周围亮一圈",
-  "hotkeyNone": "—"
+  "hotkeyNone": "—",
+  "idleOn": "{name} 已接上，未启用",
+  "idleUsedOn": "{name} 未启用 · 在 {other} 上用着",
+  "idleEnable": "启用",
+  "idleEnableTip": "在这台电脑上扩展到这块显示器（和按 Win+P 选「扩展」一样）",
+  "idleFailed": "没能启用这块显示器。可以在这台电脑上按 Win+P 选「扩展」。"
 }

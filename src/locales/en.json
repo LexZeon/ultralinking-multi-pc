@@ -290,5 +290,10 @@
   "prefLockTip": "Stays on the computer it's on now · {keys}+L",
   "prefFind": "Press Ctrl Twice to Find It",
   "prefFindTip": "A ring lights up around the pointer, on whichever computer it is",
-  "hotkeyNone": "—"
+  "hotkeyNone": "—",
+  "idleOn": "{name} is plugged in, not used",
+  "idleUsedOn": "{name} not used here · on {other}",
+  "idleEnable": "Use It",
+  "idleEnableTip": "Extend this computer's desktop onto it (the same as Win+P › Extend)",
+  "idleFailed": "Couldn't turn this screen on. You can press Win+P on this computer and pick Extend."
 }
