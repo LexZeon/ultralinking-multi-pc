@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -25,6 +25,8 @@ pub const VERSION_FILES: u16 = 9;
 pub const VERSION_SHOWING: u16 = 10;
 /// 从这一版起只交键盘用 KeyboardHere / KeyboardGone（不再借 EnterHere，不会把正在这台上的别的鼠标挤走）
 pub const VERSION_KB_ONLY: u16 = 11;
+/// 从这一版起认 MvAlt（局域网为主时，鼠标位移同时从蓝牙热备用发一份，谁先到用谁）
+pub const VERSION_RACE: u16 = 12;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -158,6 +160,11 @@ pub enum Msg {
     KeyboardHere,
     /// 发送方的键盘回去了：松开它按着的键
     KeyboardGone,
+
+    // —— 版本 12 ——
+    /// 主连接（局域网）上那条 Mv 的副本，从蓝牙热备用连接发：s/b/x/y 都是主连接的值。
+    /// 收方按主连接的序号去重，先到的那份用上；Wi-Fi 卡一下时鼠标从蓝牙过去，不等 Wi-Fi
+    MvAlt { s: u32, b: u32, x: f64, y: f64 },
 }
 
 /// 一次拖放里的文件：items 是拖着的那几项（文件或文件夹），文件夹展开成里面的每一项，

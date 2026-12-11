@@ -968,7 +968,7 @@ async fn probe_measures_each_path() {
     pair(&a, &b).await;
     let bid = b.h.status().id;
     until("连上", || online(&a, &bid)).await;
-    let v = a.h.probe("B", 1000).await.unwrap();
+    let v = a.h.probe("B", 1000, false).await.unwrap();
     assert_eq!(v["ok"], true, "{v}");
     let paths = v["paths"].as_array().unwrap();
     let p = paths.iter().find(|p| p["via"] == "lan").unwrap();
@@ -978,7 +978,7 @@ async fn probe_measures_each_path() {
     assert!(p["sent"].as_u64().unwrap() >= 150, "{v}");
     assert_eq!(p["lossPct"], 0.0, "{v}");
     assert!(p["p50"].as_f64().unwrap() < 20.0, "{v}");
-    assert_eq!(a.h.probe("nobody", 100).await.unwrap()["error"], "notConnected");
+    assert_eq!(a.h.probe("nobody", 100, false).await.unwrap()["error"], "notConnected");
     a.h.shutdown();
     b.h.shutdown();
 }
@@ -1160,4 +1160,59 @@ async fn keyboard_goes_where_the_last_click_was_from_any_mouse() {
     assert_eq!(w.h.status().focus.as_deref(), Some(mid.as_str()));
     assert!(w.h.status().keyboard.is_none());
     assert!(!hl.on_key(0x07, true), "L 的键盘打在 L 上");
+}
+
+/// 局域网为主、蓝牙热备用连着：鼠标位移两条路各发一份，收方只用一次（不会走双倍），
+/// 关掉 bt-race 后蓝牙上不再有副本；probe 分别测三条路并算出「两条路同时发」的效果
+#[tokio::test(flavor = "multi_thread")]
+async fn mouse_races_over_bluetooth_standby_without_doubling() {
+    let a = node("A", tmpdir("rca"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("rcb"), vec![disp("1", 1920, 1080, 1920, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    a.h.test_bluetooth_link(&b.h, 2);
+    until("蓝牙热备用连上", || a.h.devices().iter().any(|d| d.id == bid && d.backup) && b.h.devices().iter().any(|d| d.id == aid && d.backup)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 收到进入", || b.v.log().iter().any(|e| matches!(e, Injected::Move { .. }))).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let last = |n: &Node| n.v.log().iter().rev().find_map(|e| if let Injected::Move { x, y } = e { Some((*x, *y)) } else { None }).unwrap();
+    let alt = |n: &Node| {
+        let l = serde_json::to_value(n.h.status()).unwrap()["loop"].clone();
+        l["btFirst"].as_u64().unwrap() + l["btLate"].as_u64().unwrap()
+    };
+    let start = last(&b);
+    for _ in 0..150 {
+        ha.on_motion(0, 0, 1.0, 1.0);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    until("B 走了 150", || last(&b) == (start.0 + 150, start.1 + 150)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(last(&b), (start.0 + 150, start.1 + 150), "不能走双倍");
+    let before = alt(&b);
+    assert!(before > 0, "蓝牙上应该有副本");
+
+    // 关掉：蓝牙上不再发副本
+    a.h.set_bt_race(false);
+    until("bt-race 关了", || !a.h.status().bt_race).await;
+    for _ in 0..50 {
+        ha.on_motion(0, 0, 1.0, 0.0);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    until("B 又走了 50", || last(&b) == (start.0 + 200, start.1 + 150)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(alt(&b), before, "关了以后不该再有副本");
+
+    let v = a.h.probe("B", 1000, false).await.unwrap();
+    assert!(v["paths"].as_array().unwrap().iter().any(|p| p["via"] == "bluetooth" && p["received"].as_u64().unwrap() > 5), "{v}");
+    assert!(v["race"]["lanPlusBluetooth"]["received"].as_u64().unwrap() > 5, "{v}");
+    a.h.shutdown();
+    b.h.shutdown();
 }

@@ -306,9 +306,11 @@ pub fn main(args: &[String]) -> i32 {
         ["transfers"] => live("transfers", serde_json::json!({})),
         ["transfer", "cancel", id] => live("cancelTransfer", serde_json::json!({ "id": id.parse::<u64>().unwrap_or(0) })),
         ["probe", id, rest @ ..] => {
-            let secs = rest.first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(10.0);
-            live("probe", serde_json::json!({ "id": id, "seconds": secs }))
+            let secs = rest.iter().find_map(|s| s.parse::<f64>().ok()).unwrap_or(10.0);
+            let watch = rest.contains(&"--watch");
+            live("probe", serde_json::json!({ "id": id, "seconds": secs, "watch": watch }))
         }
+        ["bt-race", on @ ("on" | "off")] => live("btRace", serde_json::json!({ "on": *on == "on" })),
         ["pair", "preset", code, rest @ ..] => {
             let Some(dir) = config_dir() else { return 1 };
             let minutes: u64 = rest.first().and_then(|m| m.parse().ok()).unwrap_or(10);

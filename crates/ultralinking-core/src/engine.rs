@@ -17,7 +17,7 @@ pub use agent_impl::{AgentCmd, AgentOp};
 #[path = "engine_files.rs"]
 mod files_impl;
 
-use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
+use crate::proto::{Msg, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -217,6 +217,8 @@ pub struct Status {
     pub loop_stats: LoopStats,
     /// Windows：Wi-Fi 低延迟模式开着（几块无线网卡）
     pub wifi_low_latency: Option<u32>,
+    /// 鼠标位移同时从蓝牙热备用发一份（`ultralinking bt-race`）
+    pub bt_race: bool,
     /// 拖放传文件最近几步（诊断）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drag: Vec<String>,
@@ -237,6 +239,9 @@ enum Cmd {
     SetPref(String, serde_json::Value),
     LocalPref(String, serde_json::Value),
     GameEdge(bool),
+    BtRace(bool),
+    /// 测试用：从这条（假的）蓝牙链路去连 expect
+    TestBtDial(tokio::io::DuplexStream, String),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
     /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
@@ -264,7 +269,7 @@ enum Cmd {
     Agent(AgentCmd, Option<agent_impl::Reply>),
     Shutdown,
     /// `ultralinking probe`：对某台电脑的每条路每 5ms 发一个 Ping，测往返时间和抖动
-    Probe { peer: String, ms: u64, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
+    Probe { peer: String, ms: u64, watch: bool, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     ProbeTick,
     ProbeEnd,
     /// 总览：把文件放到那台电脑那块屏的 (nx, ny) 处
@@ -321,6 +326,17 @@ impl Handle {
     /// 「玩游戏时也能从屏边切走」（只存本机，默认关）
     pub fn game_edge(&self) -> bool {
         crate::input::GAME_EDGE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// 局域网为主时鼠标位移是否同时从蓝牙热备用发一份（测量对比用；默认开，不存盘）
+    pub fn set_bt_race(&self, on: bool) {
+        self.cmd(Cmd::BtRace(on))
+    }
+    /// 测试用：在本机和 other 之间接一条假的蓝牙链路（每个包晚 delay_ms 到），本机是去连的一方
+    #[doc(hidden)]
+    pub fn test_bluetooth_link(&self, other: &Handle, delay_ms: u64) {
+        let (a, b) = bluetooth::fake_link(delay_ms);
+        let _ = other.tx.send(Ev::Bt(BtEvent::Incoming(b)));
+        self.cmd(Cmd::TestBtDial(a, other.status().id));
     }
     pub fn set_game_edge(&self, on: bool) {
         self.cmd(Cmd::GameEdge(on))
@@ -414,9 +430,10 @@ impl Handle {
         self.cmd(Cmd::View(dev.into(), input))
     }
     /// 测到某台电脑每条路的往返时间、抖动、丢包（ms 毫秒，每 5ms 一个）
-    pub fn probe(&self, peer: &str, ms: u64) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+    /// watch：测的同时看那台的第一块屏（制造实时画面的流量，和总览里看一样）
+    pub fn probe(&self, peer: &str, ms: u64, watch: bool) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.cmd(Cmd::Probe { peer: peer.into(), ms, reply: tx });
+        self.cmd(Cmd::Probe { peer: peer.into(), ms, watch, reply: tx });
         rx
     }
     /// AI 助手的请求（授权、截屏、键鼠、剪贴板）。回复是 JSON：{"ok":true,...} 或 {"ok":false,"error","hint"}
@@ -510,6 +527,7 @@ struct Up {
     conn: u64,
     cipher: net::Cipher,
     udp: UdpSlot,
+    mirror: MirrorSlot,
     public: Vec<u8>,
     hh: Vec<u8>,
     hello: Msg,
@@ -544,9 +562,14 @@ struct Conn {
     rx_ord: u32,
     /// 已经用过的位移：序号、累计 x、累计 y
     mv: (u32, f64, f64),
+    /// 这条连接发出的每个 Mv 另抄一份（MvAlt）到这里：对方的蓝牙热备用连接
+    mirror: MirrorSlot,
+    /// mirror 现在抄到哪条连接（没变就不去碰锁）
+    mirror_to: Option<u64>,
 }
 
 type UdpSlot = Arc<Mutex<Option<Arc<UdpOut>>>>;
+type MirrorSlot = Arc<Mutex<Option<UnboundedSender<Msg>>>>;
 
 /// 往对方的 UDP 快速通道发包
 struct UdpOut {
@@ -727,6 +750,8 @@ struct Engine {
     wifi_tried: bool,
     /// 引擎主循环有没有被慢操作卡住（键鼠事件都要排在它后面）
     loop_stats: LoopStats,
+    /// 局域网为主、蓝牙热备用连着时，鼠标位移两条路同时发、用先到的（`ultralinking bt-race on|off`，默认开）
+    bt_race: bool,
     /// 拖放传文件
     files: files_impl::FilesState,
 }
@@ -737,8 +762,23 @@ struct ProbeRun {
     paths: HashMap<u64, (String, u32, Vec<f32>)>,
     /// 主连接上同一个 Ping（TCP、UDP 各一份）最先回来的那份：鼠标位移实际感受到的
     best: HashMap<u64, f32>,
+    /// 蓝牙那条路（热备用或主连接）上每个 Ping 的往返：和 best 对照，算「两条路同时发、用先到的」
+    bt: HashMap<u64, f32>,
+    /// 往蓝牙发过 Ping 的那些 t
+    bt_ticks: Vec<u64>,
+    /// 测的时候在看的那块屏（结束时取消；帧直接回执，不给界面）
+    watch: Option<String>,
+    frames: u32,
+    frame_bytes: u64,
     ticks: u32,
     reply: tokio::sync::oneshot::Sender<serde_json::Value>,
+}
+
+#[derive(Clone, Copy)]
+enum MvPath {
+    Tcp,
+    Udp,
+    Bt,
 }
 
 /// 测量用的 Ping：最高位做记号，回来的 Pong 归到 probe 里（老版本照样原样回 Pong）
@@ -759,8 +799,14 @@ pub struct LoopStats {
     /// 鼠标位移先从哪条路到的（另一份到了就丢掉）
     pub udp_first: u64,
     pub tcp_first: u64,
+    /// 蓝牙热备用上的副本（MvAlt）先到
+    pub bt_first: u64,
     /// UDP 先到、但前面的点击按键还没到，只好等 TCP 那份
     pub udp_held: u64,
+    /// 蓝牙副本先到、但前面的点击按键还没到
+    pub bt_held: u64,
+    /// 蓝牙副本晚到（局域网那份已经用过了）
+    pub bt_late: u64,
     #[serde(skip)]
     pub last_motion: Option<Instant>,
 }
@@ -952,6 +998,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         wifi: None,
         wifi_tried: false,
         loop_stats: LoopStats::default(),
+        bt_race: true,
         files: files_impl::FilesState::new(),
         screen_asked: false,
         my_perms: Vec::new(),
@@ -1163,7 +1210,7 @@ impl Engine {
     }
 
     /// Mv：TCP、UDP 各到一份，只用序号更新的那份；丢了几个由累计值补上
-    fn on_mv(&mut self, conn: u64, s: u32, x: f64, y: f64, udp: bool) {
+    fn on_mv(&mut self, conn: u64, s: u32, x: f64, y: f64, path: MvPath) {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         if s <= c.mv.0 {
             return;
@@ -1171,10 +1218,10 @@ impl Engine {
         let (dx, dy) = (x - c.mv.1, y - c.mv.2);
         c.mv = (s, x, y);
         let peer = c.peer.clone();
-        if udp {
-            self.loop_stats.udp_first += 1;
-        } else {
-            self.loop_stats.tcp_first += 1;
+        match path {
+            MvPath::Udp => self.loop_stats.udp_first += 1,
+            MvPath::Tcp => self.loop_stats.tcp_first += 1,
+            MvPath::Bt => self.loop_stats.bt_first += 1,
         }
         self.motion_in(&peer, dx as f32, dy as f32);
     }
@@ -1193,7 +1240,7 @@ impl Engine {
                     }
                     return;
                 }
-                self.on_mv(conn, s, x, y, true);
+                self.on_mv(conn, s, x, y, MvPath::Udp);
             }
             Msg::Ping { t } => {
                 if let Some(u) = c.udp.lock().unwrap().clone() {
@@ -1216,7 +1263,7 @@ impl Engine {
     }
 
 
-    fn probe_start(&mut self, peer: String, ms: u64, reply: tokio::sync::oneshot::Sender<serde_json::Value>) {
+    fn probe_start(&mut self, peer: String, ms: u64, watch: bool, reply: tokio::sync::oneshot::Sender<serde_json::Value>) {
         let peer = self.agent_resolve(&peer).unwrap_or(peer);
         if !self.sessions.contains_key(&peer) {
             let _ = reply.send(serde_json::json!({ "ok": false, "error": "notConnected" }));
@@ -1227,7 +1274,13 @@ impl Engine {
             return;
         }
         self.loop_stats = LoopStats::default();
-        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), ticks: 0, reply });
+        let display = watch.then(|| self.sessions.get(&peer).and_then(|c| self.conns.get(c)).and_then(|c| c.displays.first()).map(|d| d.id.clone())).flatten();
+        if let Some(d) = &display {
+            if !self.watching.contains_key(&(peer.clone(), d.clone())) {
+                self.watch(peer.clone(), d.clone(), Want { max_w: 2560, max_h: 1600, fps: 30, region: None });
+            }
+        }
+        self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), bt: HashMap::new(), bt_ticks: Vec::new(), watch: display, frames: 0, frame_bytes: 0, ticks: 0, reply });
         let ev = self.ev_tx.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_millis(5));
@@ -1255,6 +1308,9 @@ impl Engine {
             if c.via.is_bluetooth() && p.ticks % 10 != 1 {
                 continue;
             }
+            if c.via.is_bluetooth() {
+                p.bt_ticks.push(t);
+            }
             let e = p.paths.entry(*cid).or_insert_with(|| (if c.via.is_bluetooth() { "bluetooth".into() } else { "lan".into() }, 0, Vec::new()));
             e.1 += 1;
             let _ = c.tx.send(Msg::Ping { t });
@@ -1281,9 +1337,35 @@ impl Engine {
             })
             .collect();
         let sent = main.and_then(|m| paths.iter().find(|j| j["conn"] == m && j["via"] != "udp")).and_then(|j| j["sent"].as_u64()).unwrap_or(0) as u32;
+        // 只在蓝牙也发了 Ping 的那些时刻对比：只走局域网（TCP+UDP 先到的） vs 再加上蓝牙、谁先到用谁
+        let lan_main = main.and_then(|m| self.conns.get(&m)).is_some_and(|c| !c.via.is_bluetooth());
+        let race = (lan_main && !p.bt_ticks.is_empty()).then(|| {
+            let n = p.bt_ticks.len() as u32;
+            let mut base: Vec<f32> = p.bt_ticks.iter().filter_map(|t| p.best.get(t).copied()).collect();
+            let mut both: Vec<f32> = p
+                .bt_ticks
+                .iter()
+                .filter_map(|t| match (p.best.get(t), p.bt.get(t)) {
+                    (Some(a), Some(b)) => Some(a.min(*b)),
+                    (a, b) => a.or(b).copied(),
+                })
+                .collect();
+            let bt_won = p.bt_ticks.iter().filter(|t| match (p.best.get(t), p.bt.get(t)) {
+                (Some(a), Some(b)) => b < a,
+                (None, Some(_)) => true,
+                _ => false,
+            });
+            serde_json::json!({ "lanOnly": summary(&mut base, n), "lanPlusBluetooth": summary(&mut both, n), "bluetoothWon": bt_won.count() })
+        });
+        if let Some(d) = &p.watch {
+            if self.watching.remove(&(p.peer.clone(), d.clone())).is_some() {
+                self.send(&p.peer, Msg::Unwatch { display: d.clone() });
+            }
+        }
+        let watch = p.watch.as_ref().map(|d| serde_json::json!({ "display": d, "frames": p.frames, "mb": (p.frame_bytes as f64 / 1e5).round() / 10.0 }));
         let mut best: Vec<f32> = p.best.into_values().collect();
         let best = summary(&mut best, sent);
-        let _ = p.reply.send(serde_json::json!({ "ok": true, "peer": p.peer, "paths": paths, "best": best, "loop": self.loop_stats, "inject": self.injector.stats }));
+        let _ = p.reply.send(serde_json::json!({ "ok": true, "peer": p.peer, "paths": paths, "best": best, "race": race, "watch": watch, "btRace": self.bt_race, "loop": self.loop_stats, "inject": self.injector.stats }));
     }
 
     /// 处理一个事件，顺便记下慢的（只在超过 4ms 时才格式化名字）
@@ -1468,6 +1550,7 @@ impl Engine {
             bluetooth: self.bt.as_ref().map(|b| b.state()),
             inject: self.injector.stats,
             loop_stats: self.loop_stats.clone(),
+            bt_race: self.bt_race,
             wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
             drag: self.files.trace.iter().cloned().collect(),
         };
@@ -1688,6 +1771,22 @@ impl Engine {
         match self.sessions.get(peer).and_then(|c| self.conns.get(c)) {
             Some(c) => c.tx.send(m).is_ok(),
             None => false,
+        }
+    }
+
+    /// 鼠标位移要不要从蓝牙热备用再抄一份：主连接走局域网、备用是蓝牙、对方认 MvAlt、开关开着
+    fn sync_mirror(&mut self, peer: &str) {
+        let Some(&main) = self.sessions.get(peer) else { return };
+        let want = self.standby.get(peer).copied().filter(|sb| {
+            self.bt_race
+                && self.conns.get(&main).is_some_and(|c| !c.via.is_bluetooth())
+                && self.conns.get(sb).is_some_and(|c| c.via.is_bluetooth() && c.version >= VERSION_RACE)
+        });
+        let tx = want.and_then(|sb| self.conns.get(&sb)).map(|c| c.tx.clone());
+        let Some(c) = self.conns.get_mut(&main) else { return };
+        if c.mirror_to != want {
+            c.mirror_to = want;
+            *c.mirror.lock().unwrap() = tx;
         }
     }
 
@@ -2233,7 +2332,7 @@ impl Engine {
     fn on_cmd(&mut self, c: Cmd) {
         match c {
             Cmd::SetCollab(on) => self.set_collab_everywhere(on),
-            Cmd::Probe { peer, ms, reply } => self.probe_start(peer, ms, reply),
+            Cmd::Probe { peer, ms, watch, reply } => self.probe_start(peer, ms, watch, reply),
             Cmd::ProbeTick => self.probe_tick(),
             Cmd::DropFiles { dev, display, nx, ny, paths, reply } => {
                 let dev = self.agent_resolve(&dev).unwrap_or(dev);
@@ -2246,6 +2345,15 @@ impl Engine {
             }
             Cmd::ProbeEnd => self.probe_end(),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
+            Cmd::TestBtDial(s, peer) => self.spawn_conn(Some(Wire::Bluetooth(s)), None, true, Some(peer), false),
+            Cmd::BtRace(on) => {
+                self.bt_race = on;
+                let peers: Vec<String> = self.sessions.keys().cloned().collect();
+                for p in peers {
+                    self.sync_mirror(&p);
+                }
+                self.publish();
+            }
             Cmd::GameEdge(on) => {
                 crate::input::GAME_EDGE.store(on, std::sync::atomic::Ordering::Relaxed);
                 let f = self.cfg.dir.join("game-edge-on");
@@ -2594,6 +2702,8 @@ impl Engine {
             udp_token: None,
             rx_ord: 0,
             mv: (0, 0.0, 0.0),
+            mirror: up.mirror,
+            mirror_to: None,
         };
         if up.pair {
             self.conns.insert(up.conn, conn);
@@ -2716,7 +2826,7 @@ impl Engine {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         c.last_rx = Instant::now();
         let peer = c.peer.clone();
-        if !matches!(msg, Msg::Mv { .. }) {
+        if !matches!(msg, Msg::Mv { .. } | Msg::MvAlt { .. }) {
             c.rx_ord = c.rx_ord.wrapping_add(1);
         }
         if c.pair {
@@ -2741,6 +2851,24 @@ impl Engine {
                 let _ = c.tx.send(Msg::Pong { t });
                 return;
             }
+            Msg::MvAlt { s, b, x, y } => {
+                // 只认热备用连接上来的副本；它已经升成主连接时（局域网断了），副本里的序号属于旧连接，不能用
+                if self.standby.get(&peer) != Some(&conn) {
+                    return;
+                }
+                let Some(&main) = self.sessions.get(&peer) else { return };
+                let Some(m) = self.conns.get(&main) else { return };
+                if s <= m.mv.0 {
+                    self.loop_stats.bt_late += 1;
+                    return;
+                }
+                if b > m.rx_ord {
+                    self.loop_stats.bt_held += 1;
+                    return;
+                }
+                self.on_mv(main, s, x, y, MvPath::Bt);
+                return;
+            }
             Msg::Pong { t } => {
                 let now = self.epoch.elapsed().as_micros() as u64;
                 let ms = now.saturating_sub(t & !PROBE_BIT) as f32 / 1000.0;
@@ -2749,6 +2877,9 @@ impl Engine {
                 } else if let Some(p) = self.probe.as_mut() {
                     if let Some(e) = p.paths.get_mut(&conn) {
                         e.2.push(ms);
+                    }
+                    if c.via.is_bluetooth() {
+                        p.bt.insert(t, ms);
                     }
                     if self.sessions.get(&p.peer) == Some(&conn) {
                         let b = p.best.entry(t).or_insert(ms);
@@ -2763,7 +2894,7 @@ impl Engine {
             return;
         }
         match msg {
-            Msg::Ping { .. } | Msg::Pong { .. } | Msg::UdpHello { .. } => {}
+            Msg::Ping { .. } | Msg::Pong { .. } | Msg::UdpHello { .. } | Msg::MvAlt { .. } => {}
             Msg::Prefs { rev, json } => {
                 let mine = self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
                 if rev > mine {
@@ -2830,7 +2961,7 @@ impl Engine {
             // —— 被控方 ——
             Msg::Enter { display: _, x, y } => self.accept_control(&peer, x, y),
             Msg::Motion { dx, dy } => self.motion_in(&peer, dx, dy),
-            Msg::Mv { s, x, y, .. } => self.on_mv(conn, s, x, y, false),
+            Msg::Mv { s, x, y, .. } => self.on_mv(conn, s, x, y, MvPath::Tcp),
             Msg::Button { b, down } => {
                 if self.controlled_by.as_deref() == Some(&peer) && !(b == 0 && !down && self.drag_button_up()) {
                     self.injector.button(b, down);
@@ -2935,6 +3066,12 @@ impl Engine {
             Msg::Frame { display, seq, w, h, region, cursor, jpeg } => {
                 if !self.watching.contains_key(&(peer.clone(), display.clone())) {
                     return; // 已经不看了，迟到的帧
+                }
+                if let Some(p) = self.probe.as_mut().filter(|p| p.peer == peer && p.watch.as_ref() == Some(&display)) {
+                    p.frames += 1;
+                    p.frame_bytes += jpeg.len() as u64;
+                    self.send(&peer, Msg::FrameAck { display });
+                    return;
                 }
                 let frame = Frame { seq, w, h, region, cursor, jpeg };
                 if self.agent_frame(&peer, &display, &frame) {
@@ -3218,6 +3355,9 @@ impl Engine {
                     _ => unreachable!(),
                 };
                 let p = peer.clone();
+                if matches!(m, Msg::Motion { .. }) {
+                    self.sync_mirror(&p);
+                }
                 if !self.send(&p, m) {
                     self.release_local(None);
                 }
@@ -3592,6 +3732,8 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
     let (tx, mut rx) = unbounded_channel::<Msg>();
     let udp: UdpSlot = Arc::default();
     let slot = udp.clone();
+    let mirror: MirrorSlot = Arc::default();
+    let alt = mirror.clone();
     // 发送：把排着队的消息合成一次写入。
     // 对方认 Mv 时把鼠标位移改成累计位置，局域网上同时从 UDP 发一份（TCP 遇到丢包要等重传，UDP 不等）
     tokio::spawn(async move {
@@ -3605,8 +3747,13 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                     if let Some(u) = slot.lock().unwrap().as_ref() {
                         u.send(&m);
                     }
+                    if let Some(t) = alt.lock().unwrap().as_ref() {
+                        let _ = t.send(Msg::MvAlt { s: seq, b: ord, x: cum.0, y: cum.1 });
+                    }
                     m
                 }
+                // 别的连接抄过来的副本：原样转发，不算进这条连接的次序
+                m @ Msg::MvAlt { .. } => m,
                 m => {
                     ord = ord.wrapping_add(1);
                     m
@@ -3622,6 +3769,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                 let m = stamp(m);
                 match (batch.last_mut(), m) {
                     (Some(last @ Msg::Mv { .. }), m @ Msg::Mv { .. }) => *last = m,
+                    (Some(last @ Msg::MvAlt { .. }), m @ Msg::MvAlt { .. }) => *last = m,
                     (Some(Msg::Motion { dx, dy }), Msg::Motion { dx: x, dy: y }) => {
                         *dx += x;
                         *dy += y;
@@ -3640,7 +3788,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
         }
         w.shutdown().await;
     });
-    let up = Up { conn: id, cipher: link.cipher, udp, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
+    let up = Up { conn: id, cipher: link.cipher, udp, mirror, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
     if ev.send(Ev::Up(Box::new(up))).is_err() {
         return;
     }

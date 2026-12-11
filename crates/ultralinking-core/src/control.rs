@@ -67,7 +67,7 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                         if cmd == "probe" {
                             let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                             let ms = args.get("seconds").and_then(Value::as_f64).unwrap_or(10.0).clamp(1.0, 60.0) * 1000.0;
-                            match tokio::time::timeout(Duration::from_millis(ms as u64 + 5000), h.probe(&id, ms as u64)).await {
+                            match tokio::time::timeout(Duration::from_millis(ms as u64 + 5000), h.probe(&id, ms as u64, args.get("watch").and_then(Value::as_bool).unwrap_or(false))).await {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
@@ -158,6 +158,10 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             }
             _ => json!({ "ok": false, "error": "pref" }),
         },
+        "btRace" => {
+            h.set_bt_race(a.get("on").and_then(Value::as_bool).unwrap_or(true));
+            ok
+        }
         "collab" => {
             h.set_collab(a.get("on").and_then(Value::as_bool).unwrap_or(true));
             ok

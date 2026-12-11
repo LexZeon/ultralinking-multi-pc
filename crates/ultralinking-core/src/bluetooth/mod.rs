@@ -156,7 +156,6 @@ pub(crate) enum PeripheralState {
 
 /// 把一条按包收发的蓝牙链路接成字节流。返回给上层的一端；
 /// mtu = 一个包最多多少字节（含 1 字节序号）。链路断了（发不出去 / 收方关了）on_close 会被调用一次
-#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
 pub(crate) fn bridge(mtu: usize, mut send: SendFn, mut inbound: UnboundedReceiver<Vec<u8>>, on_close: Box<dyn FnOnce() + Send>) -> DuplexStream {
     let (app, radio) = tokio::io::duplex(PIPE);
     let (mut rd, mut wr) = tokio::io::split(radio);
@@ -209,6 +208,25 @@ pub(crate) fn bridge(mtu: usize, mut send: SendFn, mut inbound: UnboundedReceive
         close2();
     });
     app
+}
+
+/// 测试用：一对假的蓝牙链路（每个包晚 delay_ms 到），两端接到两台电脑的引擎上（Handle::test_bluetooth_link）
+#[doc(hidden)]
+pub fn fake_link(delay_ms: u64) -> (DuplexStream, DuplexStream) {
+    fn radio(to: UnboundedSender<Vec<u8>>, delay_ms: u64) -> SendFn {
+        Box::new(move |pkt| {
+            let to = to.clone();
+            Box::pin(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                to.send(pkt).is_ok()
+            })
+        })
+    }
+    let (a_to_b, b_in) = tokio::sync::mpsc::unbounded_channel();
+    let (b_to_a, a_in) = tokio::sync::mpsc::unbounded_channel();
+    (bridge(185, radio(a_to_b, delay_ms), a_in, Box::new(|| {})), bridge(185, radio(b_to_a, delay_ms), b_in, Box::new(|| {})))
 }
 
 /// 按 1 字节序号把包排回原来的顺序
