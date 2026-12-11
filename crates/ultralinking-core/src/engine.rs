@@ -1135,6 +1135,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     e.ensure_input(false);
     e.start_monitor_watch();
     e.start_display_events();
+    // 启动时就在后台完整读一遍（含接着但没启用的屏），不等第一次通知或兜底轮询
+    e.refresh_displays_from("start");
     e.files_sync_trusted();
     {
         let d = e.cfg.dir.clone();
