@@ -23,7 +23,7 @@ pub enum Link {
 }
 
 /// MCCS 标准输入源编码属于哪种接口。USB-C、雷电等各家自定的编码不认；
-/// 高字节不为 0 的也不认（Alienware AW2726DL 不管显示谁都回 0x1111，实测）
+/// 高字节不为 0 的也不认（两个字节分开用的显示器先经 active_code 拆开）
 pub fn link_of_code(code: u16) -> Option<Link> {
     match code {
         0x01 | 0x02 => Some(Link::Vga),
@@ -34,16 +34,30 @@ pub fn link_of_code(code: u16) -> Option<Link> {
     }
 }
 
+/// 有的显示器把两个字节分开用：高字节是「问它的那一路」，低字节才是现在显示的那一路。
+/// Alienware AW2726DL 实测：True_Dragon 经 HDMI 问，显示自己时回 0x1111；Mac 经 DP 问，显示 Mac 时回 0x0F0F、
+/// 切到 True_Dragon 后回 0x0F11。高字节正好是本机接它的接口时才这样拆，别的看不懂的编码原样留着（后面不认）
+pub fn active_code(link: Option<Link>, code: u16) -> u16 {
+    let (hi, lo) = ((code >> 8) as u8, (code & 0xFF) as u8);
+    if hi != 0 && link.is_some() && link_of_code(hi as u16) == link && link_of_code(lo as u16).is_some() {
+        lo as u16
+    } else {
+        code
+    }
+}
+
 /// 这块屏此刻在显示本机吗？None = 不知道。
 /// here / away：用户切换时记下的「本机这一路」「别的电脑那一路」编码
 pub fn verdict(link: Option<Link>, code: Option<u16>, here: Option<u16>, away: Option<u16>) -> Option<bool> {
-    let code = code?;
-    if here == Some(code) {
+    let raw = code?;
+    // 记下的编码是原样读到的值，先按原样比
+    if here == Some(raw) {
         return Some(true);
     }
-    if away == Some(code) && here.is_some_and(|h| h != code) {
+    if away == Some(raw) && here.is_some_and(|h| h != raw) {
         return Some(false);
     }
+    let code = active_code(link, raw);
     let (mine, now) = (link?, link_of_code(code)?);
     Some(mine == now)
 }
@@ -114,6 +128,14 @@ mod tests {
         // 记下的编码优先（两路都是 DP 时只能靠它）
         assert_eq!(verdict(Some(Link::Dp), Some(0x10), Some(0x0F), Some(0x10)), Some(false));
         assert_eq!(verdict(Some(Link::Dp), Some(0x0F), Some(0x0F), Some(0x10)), Some(true));
+        // 外星人：高字节是问它的那一路，低字节才是现在显示的
+        assert_eq!(verdict(Some(Link::Dp), Some(0x0F0F), None, None), Some(true));
+        assert_eq!(verdict(Some(Link::Dp), Some(0x0F11), None, None), Some(false));
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x1111), None, None), Some(true));
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x110F), None, None), Some(false));
+        // 高字节不是本机这一路：看不懂，不猜
+        assert_eq!(verdict(Some(Link::Dp), Some(0x1111), None, None), None);
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x0311), None, None), None);
     }
 
     #[test]
