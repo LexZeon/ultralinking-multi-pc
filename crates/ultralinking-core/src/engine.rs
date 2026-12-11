@@ -843,6 +843,8 @@ struct Engine {
     /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管），各自按着哪些键：
     /// 它走了只松开它自己按着的，正在这台上的鼠标那边按着的键不动
     kb_from: HashMap<String, HashSet<u16>>,
+    /// Mac 键盘操作 Windows：⌘ 按下后还没配别的键（单按 ⌘ 松开 = 按一下 Win，开始菜单）
+    cmd_tap: Option<u16>,
     /// 上次告诉别的电脑「这台刚点过」的时间：连点时不重复发
     click_said: Option<Instant>,
     /// 键鼠交出去以后本机光标该停在的位置（交出后第一次 tick 记下）。光标离开这里 = 冻结失效了
@@ -1141,6 +1143,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         rings: (0, String::new()),
         kb_to: None,
         kb_from: HashMap::new(),
+        cmd_tap: None,
         click_said: None,
         park: None,
         pairing: None,
@@ -2531,6 +2534,38 @@ impl Engine {
         }
     }
 
+    /// 别的电脑的键盘按了一个键：Mac 和 Windows 之间 ⌘/Ctrl 对调（复制粘贴同一个手势）。
+    /// Mac 键盘操作 Windows 时 Win 键：Mac 的 Control = Win（Control+P 投屏、Control+D 桌面……），
+    /// 单按一下 ⌘ = 按一下 Win（开始菜单）。Win+L 系统不让模拟，直接锁屏
+    fn peer_key(&mut self, peer: &str, other_os: &str, raw: u16, down: bool) {
+        let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
+        let hid = if swap { keymap::swap_cmd_ctrl(raw) } else { raw };
+        let mac_on_win = other_os == "macos" && self.me.os == "windows";
+        let is_cmd = raw == keymap::L_GUI || raw == keymap::R_GUI;
+        if mac_on_win {
+            if down {
+                self.cmd_tap = if is_cmd { Some(raw) } else { None };
+            }
+            if down && hid == keymap::L_KEY && (self.injector.holds(keymap::L_GUI) || self.injector.holds(keymap::R_GUI)) {
+                log::info!("Win+L：锁屏");
+                self.cfg.platform.lock_screen();
+                return;
+            }
+        }
+        if let Some(held) = self.kb_from.get_mut(peer) {
+            if down {
+                held.insert(hid);
+            } else {
+                held.remove(&hid);
+            }
+        }
+        self.injector.key(hid, down);
+        if mac_on_win && !down && is_cmd && self.cmd_tap.take() == Some(raw) {
+            self.injector.key(keymap::L_GUI, true);
+            self.injector.key(keymap::L_GUI, false);
+        }
+    }
+
     /// 那台不再只把键盘交给本机：松开它按着、还没抬起的键（只它的）
     fn drop_kb_from(&mut self, peer: &str) {
         if let Some(held) = self.kb_from.remove(peer) {
@@ -3604,6 +3639,9 @@ impl Engine {
             Msg::Motion { dx, dy } => self.motion_in(&peer, dx, dy),
             Msg::Mv { s, x, y, .. } => self.on_mv(conn, s, x, y, MvPath::Tcp),
             Msg::Button { b, down } => {
+                if down {
+                    self.cmd_tap = None; // ⌘+点击不是单按 ⌘
+                }
                 if self.controlled_by.as_deref() == Some(&peer) && !(b == 0 && !down && self.drag_button_up()) {
                     self.injector.button(b, down);
                     // 别的电脑的鼠标过来在本机点了一下（越边过来的，或总览里点的）：也算本机被点。AI 的点击不算
@@ -3620,17 +3658,8 @@ impl Engine {
             Msg::Key { hid, down } => {
                 let mine = self.controlled_by.as_deref() == Some(&peer);
                 if mine || self.kb_from.contains_key(&peer) {
-                    let other_os = self.trusted.get(&peer).map(|p| p.os.as_str()).unwrap_or("");
-                    let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
-                    let hid = if swap { keymap::swap_cmd_ctrl(hid) } else { hid };
-                    if let Some(held) = self.kb_from.get_mut(&peer) {
-                        if down {
-                            held.insert(hid);
-                        } else {
-                            held.remove(&hid);
-                        }
-                    }
-                    self.injector.key(hid, down);
+                    let other_os = self.trusted.get(&peer).map(|p| p.os.clone()).unwrap_or_default();
+                    self.peer_key(&peer, &other_os, hid, down);
                 }
             }
             Msg::PointerHere => self.on_pointer_here(&peer),

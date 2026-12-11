@@ -1614,3 +1614,58 @@ async fn idle_monitor_wakes_when_switched_here() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// Mac 键盘操作 Windows：⌘ 当 Ctrl（复制粘贴），Mac 的 Control 当 Win（Control+P 投屏），
+/// 单按一下 ⌘ = 按一下 Win（开始菜单），Win+L 直接锁屏（系统不让模拟）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mac_keyboard_reaches_the_windows_key() {
+    let a = node_os("A", tmpdir("mwa"), vec![disp("1", 1512, 982, 0, 0, 1.0)], "macos").await;
+    let b = node("B", tmpdir("mwb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let bid = b.h.status().id;
+    introduce(&a, &b);
+    until("A 发现 B", || a.h.found().iter().any(|f| f.id == bid)).await;
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+    let hub = a.v.hub().expect("A 的钩子");
+    until("A 的边生效", || {
+        hub.on_motion(1511, 500, 4.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被 A 控制", || b.h.status().controlled_by.is_some()).await;
+    let keys = |b: &Node| b.v.log().into_iter().filter(|e| matches!(e, Injected::Key { .. })).collect::<Vec<_>>();
+    let k = |hid: u16, down: bool| Injected::Key { hid, down };
+
+    // Control+P → Win+P
+    b.v.clear_log();
+    for (h, d) in [(0xE0, true), (0x13, true), (0x13, false), (0xE0, false)] {
+        hub.on_key(h, d);
+    }
+    until("B 收到 Win+P", || keys(&b).len() >= 4).await;
+    assert_eq!(keys(&b), vec![k(0xE3, true), k(0x13, true), k(0x13, false), k(0xE3, false)]);
+
+    // ⌘C → Ctrl+C，后面不多按 Win
+    b.v.clear_log();
+    for (h, d) in [(0xE3, true), (0x06, true), (0x06, false), (0xE3, false)] {
+        hub.on_key(h, d);
+    }
+    until("B 收到 Ctrl+C", || keys(&b).len() >= 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(keys(&b), vec![k(0xE0, true), k(0x06, true), k(0x06, false), k(0xE0, false)]);
+
+    // 单按 ⌘ → Ctrl 按下松开，再按一下 Win
+    b.v.clear_log();
+    hub.on_key(0xE3, true);
+    hub.on_key(0xE3, false);
+    until("B 收到 Win", || keys(&b).len() >= 4).await;
+    assert_eq!(keys(&b), vec![k(0xE0, true), k(0xE0, false), k(0xE3, true), k(0xE3, false)]);
+
+    // Control+L → 锁屏，L 不注入
+    b.v.clear_log();
+    for (h, d) in [(0xE0, true), (0x0F, true), (0x0F, false), (0xE0, false)] {
+        hub.on_key(h, d);
+    }
+    until("B 锁屏", || b.v.screen_locked()).await;
+    until("Win 松开", || keys(&b).contains(&k(0xE3, false))).await;
+    assert!(!keys(&b).iter().any(|e| matches!(e, Injected::Key { hid: 0x0F, .. })), "{:?}", keys(&b));
+}
