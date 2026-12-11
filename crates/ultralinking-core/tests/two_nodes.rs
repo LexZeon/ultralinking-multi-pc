@@ -1228,9 +1228,8 @@ async fn display_change_shows_up_at_once() {
     let screens = |n: &Node| n.h.devices().into_iter().find(|d| d.id == aid).map(|d| d.displays.len()).unwrap_or(0);
     until("B 看到 A 的一块屏", || screens(&b) == 1).await;
     // 插上第二块屏，系统发通知
-    a.v.set_displays(vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 1920, 1080, 1920, 0, 1.0)]);
     let t = Instant::now();
-    assert!(a.v.fire_displays_changed());
+    a.v.set_displays(vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 1920, 1080, 1920, 0, 1.0)]);
     until("A 自己马上更新", || screens(&a) == 2).await;
     until("B 也马上知道", || screens(&b) == 2).await;
     assert!(t.elapsed() < Duration::from_millis(600), "通知到了却慢了：{:?}", t.elapsed());
@@ -1238,7 +1237,7 @@ async fn display_change_shows_up_at_once() {
     assert_eq!(m["events"], 1);
     assert_eq!(m["lastChange"]["by"], "event");
     // 系统分几步改完（先出现、过一会儿才挪到位置）：不再发通知也要被复查到
-    a.v.set_displays(vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 1920, 1080, 0, 1080, 1.0)]);
+    a.v.set_displays_quietly(vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 1920, 1080, 0, 1080, 1.0)]);
     until("复查看到新位置", || a.h.devices().into_iter().find(|d| d.id == aid).is_some_and(|d| d.displays.iter().any(|s| s.id == "2" && s.y == 1080))).await;
     a.h.shutdown();
     b.h.shutdown();

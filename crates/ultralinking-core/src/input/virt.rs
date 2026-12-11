@@ -102,8 +102,21 @@ impl Virtual {
         self.log.lock().unwrap().clear();
     }
 
+    /// 换一套显示器，像真系统那样随后发「显示器变了」的通知
     pub fn set_displays(&self, d: Vec<Display>) {
+        self.set_displays_quietly(d);
+        self.notify_displays();
+    }
+
+    /// 换一套显示器，但系统不通知（只有轮询或复查能发现）
+    pub fn set_displays_quietly(&self, d: Vec<Display>) {
         *self.displays.lock().unwrap() = d;
+    }
+
+    fn notify_displays(&self) {
+        if self.display_events.load(std::sync::atomic::Ordering::Relaxed) {
+            self.fire_displays_changed();
+        }
     }
 
     /// 测试用：像系统那样通知「显示器变了」（要先 watch 开着）
@@ -188,6 +201,7 @@ impl Platform for Virtual {
         let (gone, keep): (Vec<Display>, Vec<Display>) = ds.drain(..).partition(|d| ids.contains(&d.id));
         *ds = keep;
         self.detached.lock().unwrap().extend(gone);
+        self.notify_displays();
         Ok(())
     }
     fn ddc_input(&self, id: &str) -> Option<u16> {
@@ -217,6 +231,7 @@ impl Platform for Virtual {
     fn restore_displays(&self) -> Result<(), String> {
         let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
         self.displays.lock().unwrap().extend(back);
+        self.notify_displays();
         Ok(())
     }
     fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
