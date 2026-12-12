@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- 蓝牙：不在同一个网络里时也能找到、连上你的其他电脑。没有这一项，碰蓝牙时系统会直接结束程序 -->
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>UltraLinking uses Bluetooth to find and connect your other computers when they are not on the same network.</string>
+</dict>
+</plist>

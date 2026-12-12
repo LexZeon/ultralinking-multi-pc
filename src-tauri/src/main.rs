@@ -6,9 +6,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         // 发布版是窗口程序，没有自己的控制台：挂到启动它的终端上，命令行输出才看得见
+        // mcp 例外：AI 助手用管道接它的输入输出，不能换成终端
         #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        if args != ["mcp"] {
+            unsafe {
+                windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+            }
         }
         std::process::exit(ultralinking_lib::cli::main(&args));
     }

@@ -12,7 +12,13 @@ pub enum Injected {
     Button { b: u8, down: bool },
     Wheel { dx: i32, dy: i32 },
     Key { hid: u16, down: bool },
+    /// 输入法临时切英文 / 切回
+    Ascii(bool),
+    /// 系统拖放：在 (x, y) 放下了这些文件
+    Dropped { paths: Vec<std::path::PathBuf>, x: i32, y: i32 },
 }
+
+type DragDone = Box<dyn FnOnce(bool) + Send>;
 
 pub struct Virtual {
     displays: Mutex<Vec<Display>>,
@@ -30,9 +36,33 @@ pub struct Virtual {
     detached: Mutex<Vec<Display>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
     pub inputs: Mutex<std::collections::HashMap<String, u16>>,
+    /// 模拟本机用什么接口接每块屏
+    pub links: Mutex<std::collections::HashMap<String, crate::monitor::Link>>,
     /// 模拟前台有全屏程序（游戏）
     pub fullscreen: std::sync::atomic::AtomicBool,
     os: &'static str,
+    /// 模拟系统光标比注入慢几拍：读到的是倒数第 N+1 次注入的位置
+    pub cursor_lag: std::sync::atomic::AtomicUsize,
+    moved: Mutex<std::collections::VecDeque<(i32, i32)>>,
+    /// 模拟本机系统里正拖着这些文件（drag_probe 读一次就清掉）
+    pub dragging: Mutex<Option<Vec<std::path::PathBuf>>>,
+    /// 本机发起的系统拖放：左键按下开始，松开放下，Esc 取消
+    source: Mutex<Option<(Vec<std::path::PathBuf>, DragDone, bool)>>,
+    /// 模拟系统的显示器变化通知；display_events=false 时模拟不会通知的系统
+    changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 模拟接着但没启用的显示器；启用后挪进 displays
+    pub idle: Mutex<Vec<Display>>,
+    /// 测试用：接下来这么多次摘屏失败（像 Windows 正忙着改显示设置时那样）
+    pub detach_fail: std::sync::atomic::AtomicU32,
+    pub display_events: std::sync::atomic::AtomicBool,
+    /// 模拟系统的睡眠通知
+    sleep_cb: Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
+    /// 模拟本机多久没碰键鼠（毫秒）
+    pub idle_time: std::sync::atomic::AtomicU64,
+    /// 模拟锁屏状态（lock_screen 会把它设成 true）
+    pub locked: std::sync::atomic::AtomicBool,
+    /// 保持唤醒现在有没有拿着
+    pub awake: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Virtual {
@@ -53,6 +83,10 @@ impl Virtual {
             os,
             displays: Mutex::new(displays),
             cursor: Mutex::new((0, 0)),
+            cursor_lag: std::sync::atomic::AtomicUsize::new(0),
+            moved: Mutex::new(std::collections::VecDeque::new()),
+            dragging: Mutex::new(None),
+            source: Mutex::new(None),
             log: Mutex::new(Vec::new()),
             hub: Mutex::new(None),
             trusted: std::sync::atomic::AtomicBool::new(true),
@@ -61,7 +95,16 @@ impl Virtual {
             cursor_locked: std::sync::atomic::AtomicBool::new(false),
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
+            links: Mutex::default(),
+            changed: Mutex::default(),
+            idle: Mutex::default(),
+            detach_fail: Default::default(),
+            display_events: std::sync::atomic::AtomicBool::new(true),
+            sleep_cb: Mutex::default(),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
+            idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
+            locked: std::sync::atomic::AtomicBool::new(false),
+            awake: Arc::default(),
         }
     }
 
@@ -77,8 +120,40 @@ impl Virtual {
         self.log.lock().unwrap().clear();
     }
 
+    /// 模拟系统发「马上要睡了」（true）/「醒了」（false）
+    pub fn system_sleep(&self, asleep: bool) {
+        let cb = self.sleep_cb.lock().unwrap().clone();
+        if let Some(f) = cb {
+            f(asleep);
+        }
+    }
+
+    /// 换一套显示器，像真系统那样随后发「显示器变了」的通知
     pub fn set_displays(&self, d: Vec<Display>) {
+        self.set_displays_quietly(d);
+        self.notify_displays();
+    }
+
+    /// 换一套显示器，但系统不通知（只有轮询或复查能发现）
+    pub fn set_displays_quietly(&self, d: Vec<Display>) {
         *self.displays.lock().unwrap() = d;
+    }
+
+    fn notify_displays(&self) {
+        if self.display_events.load(std::sync::atomic::Ordering::Relaxed) {
+            self.fire_displays_changed();
+        }
+    }
+
+    /// 测试用：像系统那样通知「显示器变了」（要先 watch 开着）
+    pub fn fire_displays_changed(&self) -> bool {
+        match self.changed.lock().unwrap().clone() {
+            Some(f) => {
+                f();
+                true
+            }
+            None => false,
+        }
     }
 
     /// 测试用：模拟本机用户动鼠标
@@ -126,6 +201,13 @@ impl Platform for Virtual {
         }
     }
     fn cursor(&self) -> (i32, i32) {
+        let lag = self.cursor_lag.load(std::sync::atomic::Ordering::Relaxed);
+        if lag > 0 {
+            let m = self.moved.lock().unwrap();
+            if m.len() > lag {
+                return m[m.len() - 1 - lag];
+            }
+        }
         *self.cursor.lock().unwrap()
     }
     fn warp(&self, x: i32, y: i32) {
@@ -138,6 +220,10 @@ impl Platform for Virtual {
         true
     }
     fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
+        if self.detach_fail.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.detach_fail.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return Err("SetDisplayConfig 87".into());
+        }
         let mut ds = self.displays.lock().unwrap();
         if ds.iter().all(|d| ids.contains(&d.id)) {
             return Err("lastDisplay".into());
@@ -145,6 +231,7 @@ impl Platform for Virtual {
         let (gone, keep): (Vec<Display>, Vec<Display>) = ds.drain(..).partition(|d| ids.contains(&d.id));
         *ds = keep;
         self.detached.lock().unwrap().extend(gone);
+        self.notify_displays();
         Ok(())
     }
     fn ddc_input(&self, id: &str) -> Option<u16> {
@@ -153,6 +240,48 @@ impl Platform for Virtual {
             return None;
         }
         self.inputs.lock().unwrap().get(id).copied()
+    }
+    fn can_read_input(&self) -> bool {
+        true
+    }
+    fn idle_monitors(&self) -> Vec<super::IdleMonitor> {
+        self.idle.lock().unwrap().iter().map(|d| super::IdleMonitor { name: d.name.clone(), link: None }).collect()
+    }
+    fn enable_idle_monitors(&self) -> Result<(), String> {
+        let back: Vec<Display> = self.idle.lock().unwrap().drain(..).collect();
+        self.displays.lock().unwrap().extend(back);
+        self.notify_displays();
+        Ok(())
+    }
+    fn watch_sleep(&self, changed: Arc<dyn Fn(bool) + Send + Sync>) {
+        *self.sleep_cb.lock().unwrap() = Some(changed);
+    }
+    fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
+        *self.changed.lock().unwrap() = Some(changed);
+        self.display_events.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn idle_ms(&self) -> Option<u64> {
+        Some(self.idle_time.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn screen_locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn lock_screen(&self) -> bool {
+        self.locked.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        struct Held(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.awake.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(Held(self.awake.clone())))
+    }
+    fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
+        self.links.lock().unwrap().get(id).copied()
     }
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
@@ -163,20 +292,72 @@ impl Platform for Virtual {
     }
     fn restore_displays(&self) -> Result<(), String> {
         let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
-        self.displays.lock().unwrap().extend(back);
+        // 和真的一样：已经启用着的屏（系统自己又启用了的）不会多出一份
+        let mut ds = self.displays.lock().unwrap();
+        for d in back {
+            if !ds.iter().any(|x| x.id == d.id) {
+                ds.push(d);
+            }
+        }
+        drop(ds);
+        self.notify_displays();
         Ok(())
     }
     fn inject_move(&self, x: i32, y: i32, _dx: i32, _dy: i32, _buttons: u8) {
         self.set_cursor(x, y);
+        {
+            let mut m = self.moved.lock().unwrap();
+            if m.len() == 64 {
+                m.pop_front();
+            }
+            m.push_back((x, y));
+        }
         self.push(Injected::Move { x, y });
     }
     fn inject_button(&self, b: u8, down: bool, _x: i32, _y: i32) {
         self.push(Injected::Button { b, down });
+        if b == 0 {
+            let mut src = self.source.lock().unwrap();
+            if down {
+                if let Some(s) = src.as_mut() {
+                    s.2 = true;
+                }
+            } else if src.as_ref().is_some_and(|s| s.2) {
+                let (paths, done, _) = src.take().unwrap();
+                drop(src);
+                let (x, y) = self.cursor();
+                self.push(Injected::Dropped { paths, x, y });
+                done(true);
+            }
+        }
+    }
+    fn drag_probe(&self) -> super::DragProbe {
+        match self.dragging.lock().unwrap().take() {
+            Some(p) => super::DragProbe::Drag(p),
+            None => super::DragProbe::None,
+        }
+    }
+    fn drag_source(&self, paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, done: DragDone) -> bool {
+        if let Some((_, old, _)) = self.source.lock().unwrap().replace((paths, done, false)) {
+            old(false);
+        }
+        true
     }
     fn inject_wheel(&self, dx: i32, dy: i32) {
         self.push(Injected::Wheel { dx, dy });
     }
+    fn ascii_input(&self, on: bool) {
+        self.push(Injected::Ascii(on));
+    }
     fn inject_key(&self, hid: u16, down: bool, _held: &HashSet<u16>) {
+        if hid == crate::keymap::ESC && down {
+            let mut src = self.source.lock().unwrap();
+            if src.as_ref().is_some_and(|s| s.2) {
+                let (_, done, _) = src.take().unwrap();
+                drop(src);
+                done(false);
+            }
+        }
         self.push(Injected::Key { hid, down });
     }
 }

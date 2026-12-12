@@ -1,16 +1,24 @@
 //! UltraLinking Multi PC 核心库：局域网发现、配对、加密连接、按排列交接键鼠、剪贴板。
 //! 界面（Tauri）和命令行都只通过 [`engine::Handle`] 使用它。
 
+pub mod agent;
+pub mod bluetooth;
+pub mod clipboard;
 pub mod control;
 pub mod discovery;
 pub mod engine;
+pub mod files;
 pub mod geometry;
 pub mod input;
 pub mod keymap;
+pub mod monitor;
 pub mod net;
 pub mod perms;
+pub mod power;
 pub mod proto;
 pub mod screen;
 pub mod store;
+pub mod switch;
+pub mod wifi;
 
 pub use engine::{start, Config, DeviceView, FoundView, Handle, Notice, Status};
