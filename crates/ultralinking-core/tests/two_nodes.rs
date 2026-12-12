@@ -1776,10 +1776,12 @@ async fn pinned_idle_monitor_wakes_when_switched_here() {
     until("Windows 启用外星人", || w.v.displays().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(3000)).await;
     assert_eq!(w.v.displays().len(), 2, "在显示本机的屏不能按指定摘掉");
-    // 用户切回 Mac：Windows 读出切走了，照指定摘掉
-    w.v.inputs.lock().unwrap().insert("X".into(), 0x110F);
+    // 用户切回 Mac：Windows 这边一时读不到（显示器不理不在显示的那一路），Mac 读出在显示 Mac，照指定摘掉
+    w.v.inputs.lock().unwrap().remove("X");
     m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    let t = Instant::now();
     until("切回 Mac 后摘掉", || w.v.displays().len() == 1).await;
+    assert!(t.elapsed() < Duration::from_millis(3000), "摘得太慢：{:?}", t.elapsed());
     w.h.shutdown();
     m.h.shutdown();
 }

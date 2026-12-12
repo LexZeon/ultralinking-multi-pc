@@ -1835,6 +1835,8 @@ impl Engine {
                 let mut last: Option<crate::monitor::Report> = None;
                 // 每块屏：连续读不出结论的次数、下次该读的时刻
                 let mut dull: HashMap<String, (u32, Instant)> = HashMap::new();
+                // 回过话的屏：以后读不到多半是正在切输入，不按「根本不回话」那样一分钟才问一次
+                let mut answered: HashSet<String> = HashSet::new();
                 loop {
                     let want = ids.lock().unwrap().clone();
                     if want.is_empty() {
@@ -1878,13 +1880,16 @@ impl Engine {
                             }
                             None => {}
                         }
+                        if code.is_some() {
+                            answered.insert(id.clone());
+                        }
                         if v.is_some() {
                             dull.remove(id);
                         } else {
                             let n = dull.get(id).map_or(0, |d| d.0) + 1;
                             // 根本不回话的屏（Mac 的 HDMI 口经转换芯片接的那种）：每次白等半秒多，
                             // 连续 3 次后改成一分钟问一次；屏幕一变（插拔、换输入、开协同）马上再问
-                            let next = if code.is_none() && n >= 3 {
+                            let next = if code.is_none() && n >= 3 && !answered.contains(id) {
                                 now + Duration::from_secs(60)
                             } else if n >= 5 {
                                 now + Duration::from_secs(15)
@@ -2074,7 +2079,9 @@ impl Engine {
                 st.seen.entry(id.clone()).or_insert(now);
             }
             let parked: Vec<String> = self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
-            st.keep.retain(|id| away_now.contains(id) && !mine.away.contains(id) && !fresh.contains(id));
+            // 别的电脑亲自读出这块显示器在显示它（本机这边常常要过一会儿才读得到）也算切走了
+            let theirs = self.elsewhere_by_others();
+            st.keep.retain(|id| away_now.contains(id) && !mine.away.contains(id) && !theirs.contains(id) && !fresh.contains(id));
             for id in away_now.iter().filter(|id| !fresh.contains(*id) && real_ids.contains(*id) && mine.here.contains(*id)) {
                 st.keep.insert(id.clone());
             }
@@ -2146,6 +2153,20 @@ impl Engine {
     /// 本机该自动摘掉的屏：另一台在线电脑自己读出「这块显示器在显示我」，本机同型号的那一份就是看不见的。
     /// 只信别的电脑亲自读到的（本机自己读到的只挡光标：摘掉以后本机就读不到了，会摘了又放）。
     /// 协同开着才做；用户在面板里指定过「给谁用」的显示器听用户的
+    /// 别的在线电脑亲自读出「在显示我」，推出来本机上不在显示的屏（本机屏 id）
+    fn elsewhere_by_others(&self) -> HashSet<String> {
+        let mut others = self.showing.clone();
+        others.remove(&self.me.id);
+        if others.values().all(|r| r.here.is_empty()) {
+            return HashSet::new();
+        }
+        let infos = self.device_infos();
+        let online: Vec<(&str, &[Display])> =
+            infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
+        let prefix = format!("{}/", self.me.id);
+        crate::monitor::elsewhere(&online, &others).into_iter().filter_map(|k| k.strip_prefix(&prefix).map(str::to_string)).collect()
+    }
+
     fn auto_away(&self, already: &HashSet<String>) -> HashSet<String> {
         let mut hold = self.auto_hold.lock().unwrap();
         if !self.collab || !self.cfg.platform.can_detach() {
