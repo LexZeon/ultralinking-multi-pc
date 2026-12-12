@@ -624,3 +624,15 @@ body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px
 .xfer-pill.failed .xfer-bar span, .xfer-pill.cancelled .xfer-bar span { background: var(--label-3); }
 .xfer-pill.retrying .xfer-bar span { background: var(--orange); }
 @container (max-width: 160px) { .xfer-pill { display: none; } }
+
+/* 暂时不在的电脑（锁屏、要睡、没授权）：侧栏圆点变橙 */
+.dot.away { background: var(--orange); }
+/* 跳过暂时不在的电脑、两边临时接上：一条横穿它的蓝色虚线，两头各一个点（悬停看说明） */
+.bridge { position: absolute; left: 0; top: 0; z-index: 3; pointer-events: auto; }
+.bridge.h { height: 22px; background: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 11px) center / 100% 2px no-repeat; }
+.bridge.v { width: 22px; background: repeating-linear-gradient(180deg, var(--accent) 0 6px, transparent 6px 11px) center / 2px 100% no-repeat; }
+.bridge::before, .bridge::after { content: ""; position: absolute; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--glass-fill); }
+.bridge.h::before { left: -3.5px; top: 7.5px; } .bridge.h::after { right: -3.5px; top: 7.5px; }
+.bridge.v::before { top: -3.5px; left: 7.5px; } .bridge.v::after { bottom: -3.5px; left: 7.5px; }
+.stage.dragging-any .bridge { opacity: 0; pointer-events: none; }
+body.view-overview .bridge { opacity: .7; }

@@ -37,7 +37,14 @@ export async function listDevices() {
   // 性能测试用：?stress=30 生成 30 台各带 1~3 块屏的电脑
   const n = Number(new URLSearchParams(location.search).get("stress"));
   if (n > 0) return stressDevices(n);
-  return structuredClone(MOCK_DEVICES);
+  const list = structuredClone(MOCK_DEVICES);
+  // 预览「暂时不在被跳过」：?absent=macbook:locked
+  for (const kv of (new URLSearchParams(location.search).get("absent") ?? "").split(",").filter(Boolean)) {
+    const [id, why] = kv.split(":");
+    const d = list.find((x) => x.id === id);
+    if (d) d.absent = why || "locked";
+  }
+  return list;
 }
 
 function stressDevices(n) {
