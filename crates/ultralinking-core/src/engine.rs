@@ -1822,7 +1822,7 @@ impl Engine {
     /// 显示器切了输入，系统一般什么都不说（线还插着），只能问显示器。协同开着每秒问一次；
     /// 刚有动静（屏幕变了、读到的变了）的几秒里每 300 毫秒问一次，切换在一秒内就能反映出来；
     /// 读不出所以然的屏（外星人那种固定回 0x1111 的）连续几次后改成 15 秒才问一次，不白占总线；
-    /// 根本不回话的屏连续 3 次后一分钟才问一次，屏幕有变化马上再问
+    /// 根本不回话的屏连续 10 次后一分钟才问一次，屏幕有变化马上再问
     fn start_monitor_watch(&mut self) {
         if !self.cfg.platform.can_read_input() {
             return;
@@ -1888,8 +1888,8 @@ impl Engine {
                         } else {
                             let n = dull.get(id).map_or(0, |d| d.0) + 1;
                             // 根本不回话的屏（Mac 的 HDMI 口经转换芯片接的那种）：每次白等半秒多，
-                            // 连续 3 次后改成一分钟问一次；屏幕一变（插拔、换输入、开协同）马上再问
-                            let next = if code.is_none() && n >= 3 && !answered.contains(id) {
+                            // 连续 10 次后改成一分钟问一次；屏幕一变（插拔、换输入、开协同）马上再问
+                            let next = if code.is_none() && n >= 10 && !answered.contains(id) {
                                 now + Duration::from_secs(60)
                             } else if n >= 5 {
                                 now + Duration::from_secs(15)
@@ -2082,7 +2082,9 @@ impl Engine {
             // 别的电脑亲自读出这块显示器在显示它（本机这边常常要过一会儿才读得到）也算切走了
             let theirs = self.elsewhere_by_others();
             st.keep.retain(|id| away_now.contains(id) && !mine.away.contains(id) && !theirs.contains(id) && !fresh.contains(id));
-            for id in away_now.iter().filter(|id| !fresh.contains(*id) && real_ids.contains(*id) && mine.here.contains(*id)) {
+            // 别的电脑读出它那一份「不在显示我」，而本机也接着这块显示器：多半就是在显示本机（本机这一路刚启用时常常一时读不到）
+            let shown_here = self.shown_here_by_others();
+            for id in away_now.iter().filter(|id| !fresh.contains(*id) && real_ids.contains(*id) && (mine.here.contains(*id) || shown_here.contains(*id))) {
                 st.keep.insert(id.clone());
             }
             let wait: Vec<String> = away_now
@@ -2153,6 +2155,21 @@ impl Engine {
     /// 本机该自动摘掉的屏：另一台在线电脑自己读出「这块显示器在显示我」，本机同型号的那一份就是看不见的。
     /// 只信别的电脑亲自读到的（本机自己读到的只挡光标：摘掉以后本机就读不到了，会摘了又放）。
     /// 协同开着才做；用户在面板里指定过「给谁用」的显示器听用户的
+    /// 别的在线电脑亲自读出它那一份「不在显示我」的显示器，本机同型号的屏（本机屏 id）
+    fn shown_here_by_others(&self) -> HashSet<String> {
+        self.me
+            .displays
+            .iter()
+            .filter(|m| {
+                self.trusted.values().filter(|p| self.sessions.contains_key(&p.id)).any(|p| {
+                    let away = self.showing.get(&p.id).map(|r| &r.away);
+                    p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &m.name) && away.is_some_and(|a| a.contains(&d.id)))
+                })
+            })
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
     /// 别的在线电脑亲自读出「在显示我」，推出来本机上不在显示的屏（本机屏 id）
     fn elsewhere_by_others(&self) -> HashSet<String> {
         let mut others = self.showing.clone();

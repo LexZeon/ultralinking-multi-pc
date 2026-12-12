@@ -1763,7 +1763,7 @@ async fn pinned_idle_monitor_wakes_when_switched_here() {
     m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
     m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
     w.v.links.lock().unwrap().insert("X".into(), Link::Hdmi);
-    w.v.inputs.lock().unwrap().insert("X".into(), 0x1111);
+    // 和真机一样：Windows 这一路刚启用时读不到显示器
     pair(&w, &m).await;
     w.h.set_collab(true);
     m.h.set_collab(true);
@@ -1775,6 +1775,9 @@ async fn pinned_idle_monitor_wakes_when_switched_here() {
     m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
     until("Windows 启用外星人", || w.v.displays().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(w.v.displays().len(), 2, "本机读不到时，Mac 读出切走了也算在显示本机，不能按指定摘掉");
+    w.v.inputs.lock().unwrap().insert("X".into(), 0x1111);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(w.v.displays().len(), 2, "在显示本机的屏不能按指定摘掉");
     // 用户切回 Mac：Windows 这边一时读不到（显示器不理不在显示的那一路），Mac 读出在显示 Mac，照指定摘掉
     w.v.inputs.lock().unwrap().remove("X");
