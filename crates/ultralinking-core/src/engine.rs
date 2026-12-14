@@ -311,7 +311,8 @@ enum Cmd {
     /// 后台线程读完了显示器：结果、谁要的、花了多少毫秒
     DisplaysRead(Vec<Display>, &'static str, f32, Vec<crate::input::IdleMonitor>),
     /// 把接着但没启用的显示器启用起来（Windows：扩展到这些显示器）
-    EnableIdle,
+    /// 启用接着没启用的屏：None = 全部（用户按的），Some(型号名) = 只要这些（别的电脑读出切过来了）
+    EnableIdle(Option<Vec<String>>),
     /// 启用做完了（成功与否）
     EnableIdleDone(Result<(), String>),
     /// 这些显示器已经为它们自动启用过（见 wake_idle）
@@ -394,7 +395,7 @@ impl Handle {
     }
     /// 把接着但没启用的显示器启用（Windows 扩展到它们）。做完发 Notice::IdleEnabled
     pub fn enable_idle_monitors(&self) {
-        self.cmd(Cmd::EnableIdle)
+        self.cmd(Cmd::EnableIdle(None))
     }
     /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
@@ -2132,7 +2133,7 @@ impl Engine {
         let fresh: Vec<&String> = want.iter().filter(|n| !self.idle_woken.contains(*n)).collect();
         if !fresh.is_empty() {
             log::info!("别的电脑读出显示器切走了，在本机启用：{fresh:?}");
-            let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle));
+            let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle(Some(want.iter().cloned().collect()))));
         }
         let _ = self.ev_tx.send(Ev::Cmd(Cmd::IdleWoken(want)));
     }
@@ -3230,10 +3231,16 @@ impl Engine {
             }
             Cmd::DisplaysChanged => self.on_displays_changed(),
             Cmd::DisplaysRead(real, by, ms, idle) => self.on_displays_read(real, by, ms, idle),
-            Cmd::EnableIdle => {
+            Cmd::EnableIdle(only) => {
                 let (p, tx) = (self.cfg.platform.clone(), self.ev_tx.clone());
                 std::thread::spawn(move || {
-                    let r = p.enable_idle_monitors();
+                    let before: Vec<String> = p.displays().into_iter().map(|d| d.id).collect();
+                    let mut r = p.enable_idle_monitors();
+                    // Windows 只能「全部扩展」：顺带启用了的别的屏（比如正在显示别的电脑的 ASUS）再放回去
+                    if let (Ok(()), Some(names)) = (&r, &only) {
+                        std::thread::sleep(Duration::from_millis(800));
+                        r = undo_extra(&*p, &before, names);
+                    }
                     let _ = tx.send(Ev::Cmd(Cmd::EnableIdleDone(r)));
                 });
             }
@@ -4779,6 +4786,7 @@ impl Parked {
         let parked = self.list.lock().unwrap().clone();
         let detach: Vec<Display> = if failed_before { vec![] } else { real.iter().filter(|d| away.contains(&d.id)).cloned().collect() };
         let restored: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id)).map(|d| d.id.clone()).collect();
+        let restored_names: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id)).map(|d| d.name.clone()).collect();
         if detach.is_empty() && restored.is_empty() && new_claims.is_empty() {
             return;
         }
@@ -4799,13 +4807,24 @@ impl Parked {
             let mut learn = Vec::new();
             let mut keep: Vec<Display> = parked.into_iter().filter(|d| want.contains(&d.id)).collect();
             let mut ok = true;
+            // Windows 恢复只能「全部扩展」：顺带启用了的、本来没启用的别的屏（比如正在显示别的电脑的 ASUS）再放回去
+            let mut extra: Vec<String> = Vec::new();
             if !restored.is_empty() {
+                let shown: Vec<String> = p.displays().into_iter().map(|d| d.id).collect();
                 // 恢复会把摘掉的屏一起放回来，还要摘的再摘一次
                 if let Err(e) = p.restore_displays() {
                     log::warn!("恢复显示器失败：{e}");
                     ok = false;
                 }
                 std::thread::sleep(Duration::from_millis(800));
+                let names: Vec<String> = restored_names.clone();
+                extra = p
+                    .displays()
+                    .into_iter()
+                    .filter(|d| !shown.contains(&d.id) && !restored.contains(&d.id) && !names.iter().any(|n| crate::geometry::same_monitor(n, &d.name)))
+                    .filter(|d| !keep.iter().any(|k| k.id == d.id || crate::geometry::same_monitor(&k.name, &d.name)))
+                    .map(|d| d.id)
+                    .collect();
             }
             // 给回本机的屏：切回本机那一路输入
             for id in restored.iter().chain(new_claims.iter()).filter(|id| !quiet.contains(*id)) {
@@ -4847,9 +4866,10 @@ impl Parked {
                     keep.push(d.clone());
                 }
             }
-            if !keep.is_empty() && !(restored.is_empty() && detach.is_empty()) {
+            if (!keep.is_empty() && !(restored.is_empty() && detach.is_empty())) || !extra.is_empty() {
                 let mut ids: Vec<String> = keep.iter().map(|d| d.id.clone()).collect();
                 ids.extend(detach.iter().filter(|d| alias.contains_key(&d.id)).map(|d| d.id.clone()));
+                ids.extend(extra.iter().cloned());
                 if let Err(e) = p.detach_displays(&ids) {
                     log::warn!("摘掉显示器失败：{e}");
                     keep.clear();
@@ -4891,6 +4911,16 @@ impl Parked {
             }
         });
     }
+}
+
+/// 「全部扩展」以后：本来没启用、也不是要启用的那几块（型号名）的屏，再摘回去（不记进 parked，照旧是「接着没启用」）
+fn undo_extra(p: &dyn Platform, before: &[String], names: &[String]) -> Result<(), String> {
+    let extra: Vec<String> =
+        p.displays().into_iter().filter(|d| !before.contains(&d.id) && !names.iter().any(|n| crate::geometry::same_monitor(n, &d.name))).map(|d| d.id).collect();
+    if extra.is_empty() {
+        return Ok(());
+    }
+    p.detach_displays(&extra)
 }
 
 /// 摘掉的屏（parked）不在系统列表里了，系统里却多出一块同型号的屏：多半是 Windows 给它换了编号。

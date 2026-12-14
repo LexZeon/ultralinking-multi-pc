@@ -1816,3 +1816,28 @@ async fn pinned_parked_monitor_comes_back_when_switched_here() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// Windows 只能「全部扩展」：外星人切过来时启用它，但同样接着没启用、正在显示 Mac 的 ASUS 不能跟着被启用
+#[tokio::test(flavor = "multi_thread")]
+async fn waking_one_monitor_leaves_the_others_idle() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node_idle("W", tmpdir("one-w"), vec![named("DISPLAY1", "Display 1", 0)], "AW2726DL").await;
+    w.v.idle.lock().unwrap().push(named("Y", "ASUS PA279", 0));
+    let m = node_os("M", tmpdir("one-m"), vec![named("4", "AW2726DL", 0), named("5", "ASUS PA279", 2560)], "macos").await;
+    m.v.links.lock().unwrap().insert("4".into(), ultralinking_core::monitor::Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    until("只启用外星人", || {
+        let names: Vec<String> = w.v.displays().iter().map(|d| d.name.clone()).collect();
+        names.contains(&"AW2726DL".to_string()) && !names.contains(&"ASUS PA279".to_string())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!w.v.displays().iter().any(|d| d.name == "ASUS PA279"), "ASUS 不能被顺带启用");
+    w.h.shutdown();
+    m.h.shutdown();
+}
