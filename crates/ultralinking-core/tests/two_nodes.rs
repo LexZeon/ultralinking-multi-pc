@@ -1788,3 +1788,31 @@ async fn pinned_idle_monitor_wakes_when_switched_here() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// 外星人指定「仅 Mac」、Windows 已经摘掉了它（摘掉的屏 Windows 不会因为来了信号就自己启用，本机也读不到）。
+/// 用户把显示器切到 Windows：Mac 读出切走了，Windows 就把它接回来；切回 Mac 再照指定摘掉
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_parked_monitor_comes_back_when_switched_here() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("ppark-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("ppark-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
+        "away":[format!("{wid}/DISPLAY6")], "pinned":{"aw2726dl": mid}}));
+    until("照指定摘掉", || w.v.displays().len() == 1).await;
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    let t = Instant::now();
+    until("Mac 读出切走了，Windows 接回来", || w.v.displays().len() == 2).await;
+    assert!(t.elapsed() < Duration::from_millis(3000), "太慢：{:?}", t.elapsed());
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    until("切回 Mac 后又摘掉", || w.v.displays().len() == 1).await;
+    w.h.shutdown();
+    m.h.shutdown();
+}

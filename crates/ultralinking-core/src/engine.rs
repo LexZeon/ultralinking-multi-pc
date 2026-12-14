@@ -2084,7 +2084,10 @@ impl Engine {
             st.keep.retain(|id| away_now.contains(id) && !mine.away.contains(id) && !theirs.contains(id) && !fresh.contains(id));
             // 别的电脑读出它那一份「不在显示我」，而本机也接着这块显示器：多半就是在显示本机（本机这一路刚启用时常常一时读不到）
             let shown_here = self.shown_here_by_others();
-            for id in away_now.iter().filter(|id| !fresh.contains(*id) && real_ids.contains(*id) && (mine.here.contains(*id) || shown_here.contains(*id))) {
+            // 摘掉了的屏本机读不到，只能听别的电脑的：它读出切走了，就把这块屏接回来给本机用
+            for id in away_now.iter().filter(|id| {
+                !fresh.contains(*id) && ((real_ids.contains(*id) && mine.here.contains(*id)) || ((real_ids.contains(*id) || parked.contains(*id)) && shown_here.contains(*id)))
+            }) {
                 st.keep.insert(id.clone());
             }
             let wait: Vec<String> = away_now
@@ -3253,6 +3256,8 @@ impl Engine {
                 };
                 *self.parked.failed.lock().unwrap() = failed;
                 self.refresh_displays();
+                // 摘 / 接的那一阵里来的变化（比如刚接回来别的电脑就读出又切走了）当时没处理（正忙），现在补上
+                self.refresh_zones();
                 if bad {
                     self.notify(Notice::ParkFailed);
                 }
