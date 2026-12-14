@@ -2602,6 +2602,7 @@ impl Engine {
         // 重新接管时锁的状态由控制方随后再说（Lock 跟在 Enter 后面）
         self.lock_from = None;
         self.in_gate.reset();
+        log::info!("{peer} 开始控制本机（进来在 {x},{y}）");
         if let Some(old) = self.controlled_by.replace(peer.to_string()) {
             if old != peer {
                 self.injector.release_all();
@@ -2916,6 +2917,9 @@ impl Engine {
     }
 
     fn release_local(&mut self, warp: Option<(i32, i32)>) {
+        if let Focus::Remote { peer, .. } = &self.focus {
+            log::info!("键鼠从 {peer} 收回本机（落在 {warp:?}，左键{}）", if self.hub.is_down(0) { "按着" } else { "没按" });
+        }
         self.kb_back();
         if let Focus::Remote { peer, .. } = std::mem::replace(&mut self.focus, Focus::Local) {
             self.send(&peer, Msg::Release);
@@ -3881,6 +3885,7 @@ impl Engine {
                     self.drag_abort_on_release();
                     self.injector.release_all();
                     self.controlled_by = None;
+                    log::info!("{peer} 不再控制本机");
                     self.notify(Notice::ControlledBy { dev: None, name: None });
                 }
             }
@@ -4174,6 +4179,7 @@ impl Engine {
             }
             return;
         }
+        log::info!("键鼠交给 {peer}（从 {exit:?} 出去，左键{}）", if self.hub.is_down(0) { "按着" } else { "没按" });
         self.focus = Focus::Remote { peer: peer.clone(), exit };
         self.remote_at = Some(Instant::now());
         if self.locked && self.peer_has(&peer, VERSION_SWITCH) {

@@ -667,6 +667,8 @@ pub fn run() {
         .setup(|app| {
             // 出错时把原因和调用栈写进 panic.log（崩溃后能查出是哪一行），保留最近 64 KB
             if let Ok(dir) = app.path().app_config_dir() {
+                // 平时的应用日志：ultralinking.log（交出 / 收回 / 屏变等，出问题后按时间查）
+                ultralinking_core::logfile::init(&dir);
                 let file = dir.join("panic.log");
                 let prev = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
