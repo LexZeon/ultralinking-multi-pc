@@ -225,6 +225,8 @@ struct Held {
     down: HashSet<u16>,
     /// 交出控制时就按着的：它们松开的事件要还给本机，不然本机会以为一直按着
     pass_up: HashSet<u16>,
+    /// 物理松开时吞掉的键（已经代为松开过）
+    swallow: HashSet<u16>,
 }
 
 /// 钩子诊断（`ultralinking status` 里的 hook）：钩子真的收到键了吗、急停有没有在拦
@@ -501,6 +503,14 @@ impl Hub {
     }
 
     /// 交出控制时就按着的这个鼠标键，松开时也交给对方（拖着文件过去了：在那边放下），不还给本机
+    /// 这个键在本机已经代为松开了：物理松开时吞掉，本机、别的电脑都不再给
+    pub fn swallow_up(&self, b: u8) {
+        let code = BUTTON_BASE + b as u16;
+        let mut h = self.held.lock().unwrap();
+        h.pass_up.remove(&code);
+        h.swallow.insert(code);
+    }
+
     pub fn adopt_button(&self, b: u8) {
         self.held.lock().unwrap().pass_up.remove(&(BUTTON_BASE + b as u16));
     }
@@ -733,8 +743,12 @@ impl Hub {
         let mut h = self.held.lock().unwrap();
         if down {
             h.down.insert(code);
+            h.swallow.remove(&code);
         } else {
             h.down.remove(&code);
+            if h.swallow.remove(&code) {
+                return true;
+            }
         }
         KEYS_SEEN.fetch_add(1, Ordering::Relaxed);
         if down && code == keymap::ESC {

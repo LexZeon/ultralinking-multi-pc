@@ -859,6 +859,10 @@ struct Engine {
     /// 键鼠交出去以后本机光标该停在的位置（交出后第一次 tick 记下）。光标离开这里 = 冻结失效了
     /// （别的程序重新关联了光标、系统卸了钩子……），本机鼠标其实在本机上动：立刻收回
     park: Option<(i32, i32)>,
+    /// 这次左键按着时已经查过「拖的不是文件」（拖窗口、选文字）：同一次按住不再查（每查一次卡主循环 250ms，还会挪动拖着的窗口）
+    drag_none: bool,
+    /// 这次键鼠交出去的时刻
+    remote_at: Option<Instant>,
 
     pairing: Option<PairState>,
     clip: Option<std::sync::mpsc::Sender<ClipReq>>,
@@ -1172,6 +1176,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         cmd_tap: None,
         click_said: None,
         park: None,
+        drag_none: false,
+        remote_at: None,
         pairing: None,
         clip: None,
         clip_known: HashMap::new(),
@@ -2608,6 +2614,7 @@ impl Engine {
 
     /// 本机物理鼠标在本机点了一下
     fn on_local_click(&mut self) {
+        self.drag_none = false;
         if matches!(self.focus, Focus::Local) {
             self.clicked_here();
         }
@@ -2721,6 +2728,19 @@ impl Engine {
             return;
         }
         let c = self.cfg.platform.cursor();
+        // 屏刚变过（插拔、摘 / 接屏、分辨率）：系统自己会挪光标，不是人在本机动鼠标。重新停好，不收回
+        // （交出去之前很久的变化不算，比如刚启动时第一次读到屏）
+        let since = self.remote_at.map(|t| t.checked_sub(Duration::from_millis(500)).unwrap_or(t));
+        let recent = |t: Instant| t.elapsed() < Duration::from_secs(3) && since.is_some_and(|s| t >= s);
+        let settling = self.display_change.is_some_and(|(_, t)| recent(t)) || self.display_event_at.is_some_and(recent) || self.parked.busy();
+        if settling {
+            if self.park.is_some_and(|p| p != c) {
+                log::info!("键鼠交出期间屏变了，光标被系统从 {:?} 挪到 {c:?}：重新停好", self.park);
+                self.cfg.platform.grab(c.0, c.1);
+                self.park = None;
+            }
+            return;
+        }
         match self.park {
             None => self.park = Some(c),
             Some(p) if (c.0 - p.0).abs() > 40 || (c.1 - p.1).abs() > 40 => {
@@ -3800,6 +3820,9 @@ impl Engine {
             Msg::Button { b, down } => {
                 if down {
                     self.cmd_tap = None; // ⌘+点击不是单按 ⌘
+                    if b == 0 {
+                        self.drag_none = false;
+                    }
                 }
                 if self.controlled_by.as_deref() == Some(&peer) && !(b == 0 && !down && self.drag_button_up()) {
                     self.injector.button(b, down);
@@ -4137,6 +4160,7 @@ impl Engine {
             return;
         }
         self.focus = Focus::Remote { peer: peer.clone(), exit };
+        self.remote_at = Some(Instant::now());
         if self.locked && self.peer_has(&peer, VERSION_SWITCH) {
             self.send(&peer, Msg::Switch(SwitchMsg::Lock(true)));
         }
@@ -4730,6 +4754,11 @@ struct Inputs {
 }
 
 impl Parked {
+    /// 正在后台摘 / 接屏（改系统的显示器排列）
+    fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn load(dir: &std::path::Path) -> Parked {
         let read = |f: &str| std::fs::read(dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();

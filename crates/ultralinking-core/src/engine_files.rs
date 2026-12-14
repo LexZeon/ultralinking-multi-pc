@@ -197,6 +197,9 @@ impl Engine {
     /// 本机屏边推出去的时候左键按着：认出拖着的文件，把本机这边的拖放安全结束，返回要交给下一台的清单
     fn take_drag_here(&mut self, local: bool) -> Option<DragOffer> {
         let carried = self.files.incoming.as_ref().filter(|i| i.session && i.local == local && i.overview.is_none()).map(|i| i.offer.clone());
+        if carried.is_none() && self.drag_none {
+            return None; // 这次按住已经查过，拖的不是文件
+        }
         let probe = self.cfg.platform.drag_probe();
         let what = match (&carried, &probe) {
             (Some(o), _) => format!("edge: carrying offer {}", o.id),
@@ -219,6 +222,9 @@ impl Engine {
             },
             _ => None,
         };
+        if offer.is_none() {
+            self.drag_none = true;
+        }
         offer
     }
 
@@ -228,7 +234,10 @@ impl Engine {
             return;
         }
         self.dtrace("crossed with left button down");
-        let Some(offer) = self.take_drag_here(true) else { return };
+        let Some(offer) = self.take_drag_here(true) else {
+            self.drop_held_left_local();
+            return;
+        };
         let Focus::Remote { peer, .. } = &self.focus else { return };
         let peer = peer.clone();
         if self.peer_version(&peer).is_none_or(|v| v < VERSION_FILES) {
@@ -241,6 +250,19 @@ impl Engine {
         self.send(&peer, Msg::DragIn { offer });
     }
 
+    /// 控制方：左键按着从本机屏边出去了，拖的不是文件（拖窗口、选文字）：在出去的那一点就地松开，
+    /// 窗口停在屏边，不会粘着停放的光标跳到屏中间；物理左键之后松开时吞掉，不给任何一台
+    fn drop_held_left_local(&mut self) {
+        let Focus::Remote { exit, .. } = &self.focus else { return };
+        let (x, y) = *exit;
+        self.dtrace("edge: no file drag, left button released at the edge");
+        self.cfg.platform.warp(x, y);
+        self.cfg.platform.inject_button(0, false, x, y);
+        self.cfg.platform.grab(x, y);
+        self.hub.swallow_up(0);
+        self.park = None;
+    }
+
     /// 被控方：光标要从本机屏边出去了，左键按着 → 返回拖着的文件（随 Leave 之后发给控制方）
     pub(super) fn drag_leaving_here(&mut self) -> Option<DragOffer> {
         if !self.injector.left_down() {
@@ -248,6 +270,12 @@ impl Engine {
         }
         let had_session = self.files.incoming.as_ref().is_some_and(|i| i.session && !i.local);
         let offer = self.take_drag_here(false);
+        if offer.is_none() && !had_session {
+            // 拖的是窗口、选的文字这类：在屏边就地松开（窗口停在屏边），不带着左键去别的电脑
+            self.dtrace("edge: no file drag, left button released here");
+            self.injector.button(0, false);
+            return None;
+        }
         if offer.is_some() || had_session {
             // 本机的拖放已经在小窗口上结束（放开了左键），控制方随后的 Release 不要再松一次
             self.injector.forget_button(0);

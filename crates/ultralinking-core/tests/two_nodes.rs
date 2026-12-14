@@ -1841,3 +1841,42 @@ async fn waking_one_monitor_leaves_the_others_idle() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// A 的鼠标在 B 上拖着窗口（左键按着，不是文件）推回 A：B 只查一次是不是拖文件（每查一次卡主循环），
+/// 在屏边就地松开左键（窗口停在屏边，不粘着光标），键鼠回 A；A 物理松开左键时 B 不会再收到一次松开
+#[tokio::test(flavor = "multi_thread")]
+async fn window_drag_across_edge_releases_once_at_edge() {
+    let a = node("A", tmpdir("wda"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("wdb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 被 A 控制", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    ha.on_motion(0, 0, 200.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(ha.on_button(0, true), "按下交给 B");
+    until("B 按下左键", || b.v.log().contains(&Injected::Button { b: 0, down: true })).await;
+    b.v.clear_log();
+    // 往左拖回 A，多推几下
+    until("键鼠回 A", || {
+        ha.on_motion(0, 0, -80.0, 0.0);
+        a.h.status().focus.is_none()
+    })
+    .await;
+    until("B 在屏边松开左键", || b.v.log().contains(&Injected::Button { b: 0, down: false })).await;
+    let probes = b.h.status().drag.iter().filter(|s| s.contains("probe found no file drag")).count();
+    assert_eq!(probes, 1, "同一次按住只查一次：{:?}", b.h.status().drag);
+    let ups = b.v.log().iter().filter(|e| **e == Injected::Button { b: 0, down: false }).count();
+    ha.on_button(0, false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ups2 = b.v.log().iter().filter(|e| **e == Injected::Button { b: 0, down: false }).count();
+    assert_eq!(ups, ups2, "物理松开不再给 B");
+}
