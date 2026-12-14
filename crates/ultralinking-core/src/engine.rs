@@ -2001,6 +2001,7 @@ impl Engine {
             "reading": readings,
             "ports": self.cfg.platform.monitor_diag(),
             "idle": self.idle.iter().map(|m| serde_json::json!({ "name": m.name, "link": m.link.map(|l| format!("{l:?}").to_lowercase()) })).collect::<Vec<_>>(),
+            "auto": self.parked.flap.lock().unwrap().json(),
         })
     }
 
@@ -2065,6 +2066,7 @@ impl Engine {
         // 指定了「仅别的电脑」的屏，用户又按显示器按钮切回本机（Windows 收到信号自己启用了它、或本机把它启用了，
         // 本机读出在显示本机）：听显示器的，先给本机用；读出又切走了，或者用户刚改了指定，再照指定摘。
         // 自己冒出来的这种屏先读一下再决定（最多等 2 秒），免得还没读就摘掉一块正在看的屏
+        let user;
         {
             let mine = self.showing.get(&self.me.id).cloned().unwrap_or_default();
             let now = Instant::now();
@@ -2074,6 +2076,8 @@ impl Engine {
                 Some(prev) => away_now.difference(prev).cloned().collect(),
                 None => HashSet::new(),
             };
+            // 用户刚改了「给谁用」（标走或取消）：照办，不受防来回摘接限制
+            user = st.prev.as_ref().is_some_and(|prev| *prev != away_now);
             st.prev = Some(away_now.clone());
             st.seen.retain(|id, _| real_ids.contains(id));
             for id in away_now.iter().filter(|id| real_ids.contains(*id)) {
@@ -2105,7 +2109,14 @@ impl Engine {
         // 别的电脑亲自读出这块显示器正在显示它：本机这一份自动从桌面上摘掉（Windows），切回来时自动恢复
         let auto = self.auto_away(&away_now);
         away_now.extend(auto.iter().cloned());
-        self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &auto, &claimed, &self.ev_tx);
+        self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &auto, &claimed, user, &self.ev_tx);
+        if self.parked.flap.lock().unwrap().paused() {
+            // 停的这阵过了再看一次
+            let mut r = self.zones_recheck.lock().unwrap();
+            if r.is_none() {
+                *r = Some(Instant::now() + Duration::from_secs(10));
+            }
+        }
         self.wake_idle();
         self.refresh_monitor_ids();
         // 本机自己读出「在显示别的电脑」的屏：光标也不进去（推出来的只影响连接，不挡本机光标，免得推错了挡住看得见的屏）
@@ -2131,8 +2142,12 @@ impl Engine {
     fn wake_idle(&self) {
         let want = self.idle_to_wake();
         let fresh: Vec<&String> = want.iter().filter(|n| !self.idle_woken.contains(*n)).collect();
+        if !fresh.is_empty() && self.parked.flap.lock().unwrap().paused() {
+            return; // 防来回摘接停着：先不启用，停完了下一次看到还是这样再启用
+        }
         if !fresh.is_empty() {
             log::info!("别的电脑读出显示器切走了，在本机启用：{fresh:?}");
+            self.parked.flap.lock().unwrap().record("enable", fresh.iter().map(|s| s.to_string()).collect());
             let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle(Some(want.iter().cloned().collect()))));
         }
         let _ = self.ev_tx.send(Ev::Cmd(Cmd::IdleWoken(want)));
@@ -4721,6 +4736,47 @@ struct Parked {
     alias: Mutex<HashMap<String, String>>,
     /// 自动摘掉的屏（别的电脑读出这块显示器正显示它，不是用户标的）：摘和恢复都不去切显示器的输入
     auto: Mutex<HashSet<String>>,
+    /// 最近自动改桌面（摘 / 接 / 启用）的记录，status.monitors.history 里看；也用来防来回摘接
+    flap: Arc<Mutex<Flap>>,
+}
+
+/// 防来回摘接：自动改桌面每次都让 Windows 重排屏幕、窗口跳、光标乱，短时间内反复就先停一阵
+#[derive(Default)]
+struct Flap {
+    /// (什么时候, 做了什么, 哪些屏)
+    log: std::collections::VecDeque<(std::time::SystemTime, Instant, &'static str, Vec<String>)>,
+    paused_until: Option<Instant>,
+}
+
+impl Flap {
+    const WINDOW: Duration = Duration::from_secs(120);
+    const LIMIT: usize = 4;
+    const PAUSE: Duration = Duration::from_secs(300);
+
+    fn record(&mut self, what: &'static str, ids: Vec<String>) {
+        self.log.push_back((std::time::SystemTime::now(), Instant::now(), what, ids));
+        while self.log.len() > 20 {
+            self.log.pop_front();
+        }
+        let now = Instant::now();
+        let recent = self.log.iter().filter(|e| now.duration_since(e.1) < Self::WINDOW).count();
+        if recent >= Self::LIMIT && self.paused_until.is_none_or(|t| now >= t) {
+            log::warn!("两分钟内自动改了 {recent} 次桌面，先停 5 分钟自动摘接，免得屏幕和光标来回跳");
+            self.paused_until = Some(now + Self::PAUSE);
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.paused_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let ms = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        serde_json::json!({
+            "pausedForMs": self.paused_until.and_then(|t| t.checked_duration_since(Instant::now())).map(|d| d.as_millis() as u64),
+            "history": self.log.iter().map(|e| serde_json::json!({ "at": ms(e.0), "what": e.2, "ids": e.3 })).collect::<Vec<_>>(),
+        })
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, Debug, PartialEq)]
@@ -4734,7 +4790,7 @@ impl Parked {
         let read = |f: &str| std::fs::read(dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let inputs = read("monitor-inputs.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default() }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), flap: Arc::default() }
     }
 
     fn save(dir: &std::path::Path, list: &[Display]) {
@@ -4767,7 +4823,9 @@ impl Parked {
 
     /// 让「摘掉的屏」和排列里标的一致：新标的摘掉，取消标记的恢复。
     /// claimed：本机没标、但别的电脑上同一块显示器被标成「给别的电脑用」的屏 —— 意思是它该给本机用了
-    fn sync(&self, platform: &Arc<dyn Platform>, real: &[Display], dir: &std::path::Path, away: &HashSet<String>, auto: &HashSet<String>, claimed: &HashSet<String>, ev: &UnboundedSender<Ev>) {
+    /// user：这次是用户刚改了「给谁用」（照办，不受防来回摘接限制）
+    #[allow(clippy::too_many_arguments)]
+    fn sync(&self, platform: &Arc<dyn Platform>, real: &[Display], dir: &std::path::Path, away: &HashSet<String>, auto: &HashSet<String>, claimed: &HashSet<String>, user: bool, ev: &UnboundedSender<Ev>) {
         use std::sync::atomic::Ordering;
         if !platform.can_detach() || self.busy.load(Ordering::Acquire) {
             return;
@@ -4789,6 +4847,19 @@ impl Parked {
         let restored_names: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id)).map(|d| d.name.clone()).collect();
         if detach.is_empty() && restored.is_empty() && new_claims.is_empty() {
             return;
+        }
+        // 短时间里已经自动摘接了好几次：先不动（用户亲手改的照办），停的这阵过了再按当时的情况来
+        if !user && new_claims.is_empty() && self.flap.lock().unwrap().paused() {
+            return;
+        }
+        {
+            let mut f = self.flap.lock().unwrap();
+            if !detach.is_empty() {
+                f.record("park", detach.iter().map(|d| d.id.clone()).collect());
+            }
+            if !restored.is_empty() {
+                f.record("restore", restored.clone());
+            }
         }
         *self.failed.lock().unwrap() = None;
         self.busy.store(true, Ordering::Release);
@@ -4960,5 +5031,22 @@ fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod flap_tests {
+    use super::*;
+
+    #[test]
+    fn pauses_after_repeated_auto_changes() {
+        let mut f = Flap::default();
+        for i in 0..3 {
+            f.record("park", vec![format!("D{i}")]);
+            assert!(!f.paused());
+        }
+        f.record("restore", vec!["D0".into()]);
+        assert!(f.paused());
+        assert_eq!(f.json()["history"].as_array().unwrap().len(), 4);
     }
 }
