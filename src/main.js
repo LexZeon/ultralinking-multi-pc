@@ -1152,11 +1152,12 @@ function sameMonitor(a, b) {
   return x === y || x.endsWith(y) || y.endsWith(x);
 }
 
-// 这块屏此刻在显示别的电脑吗（自动识别的）：返回在显示谁的名字，不知道是谁时 true，没有就 false
+// 这块屏此刻在显示别的电脑吗：返回在显示谁的名字，不知道是谁时 true，没有就 false。
+// 归属只由引擎判断（owners，见 core shared.rs），这里只照着显示
 function showsElsewhere(d, s) {
-  if (!d?.elsewhere?.includes(s.id) || pinOf(s.name)) return false;
-  const who = devices.filter((o) => o.id !== d.id && o.online && o.displays.some((x) => sameMonitor(x.name, s.name) && !o.elsewhere?.includes(x.id)));
-  return who.length === 1 ? who[0].name : true;
+  const o = d?.owners?.[s.id];
+  if (o) return o === d.id ? false : nameOf(o);
+  return d?.elsewhere?.includes(s.id) ? true : false;
 }
 
 // 同一块显示器在别的电脑上的那几份（每台各只有一块这个型号时才认；接几台都一样）。
@@ -1279,9 +1280,9 @@ function renderShared() {
     // 现在的状态：仅某台 / 自动认出了在显示谁 / 自动但读不出
     const note = document.createElement("p");
     note.className = "hint mon-note";
-    const seen = g.copies.find((c) => !c.dev.elsewhere?.includes(c.s.id) && g.copies.some((o) => o !== c && o.dev.elsewhere?.includes(o.s.id)));
+    const owner = g.copies.map((c) => c.dev.owners?.[c.s.id]).find(Boolean);
     if (pin) note.textContent = t("monitorPinned", { name: nameOf(pin) });
-    else if (seen) note.textContent = t("monitorSeen", { name: seen.dev.name });
+    else if (owner) note.textContent = t("monitorSeen", { name: nameOf(owner) });
     else {
       note.textContent = t("monitorUnknown");
       note.classList.add("ask");
@@ -1924,7 +1925,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

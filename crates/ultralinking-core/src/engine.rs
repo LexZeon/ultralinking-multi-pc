@@ -200,6 +200,9 @@ pub struct DeviceView {
     pub perms: Vec<PermState>,
     /// 这台电脑上此刻在显示别的电脑的屏（同一块显示器接在两台电脑上、切到了另一路输入），自动识别的
     pub elsewhere: Vec<String>,
+    /// 共享显示器的这一份此刻归哪台电脑（屏 id → 电脑 id），归属知道了才有。引擎唯一的判断（shared.rs），面板照着显示
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub owners: HashMap<String, String>,
     /// 热键编号：修饰键 + 这个数字直达这台（None = 没有编号）
     pub hotkey: Option<u8>,
     /// 线接着、系统却没启用的显示器（型号名）：比如 Windows 设成了「仅电脑屏幕」。只有本机知道
@@ -1729,6 +1732,7 @@ impl Engine {
             last_seen: None,
             perms: self.my_perms.clone(),
             elsewhere: Vec::new(),
+            owners: HashMap::new(),
             hotkey: None,
             idle: self.idle_views(),
             absent: None,
@@ -1754,6 +1758,7 @@ impl Engine {
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
                 elsewhere: Vec::new(),
+                owners: HashMap::new(),
                 hotkey: None,
                 idle: Vec::new(),
                 absent: None,
@@ -1766,6 +1771,8 @@ impl Engine {
             d.absent = self.absent(&d.id).filter(|&w| w != "offline");
             let prefix = format!("{}/", d.id);
             d.elsewhere = d.displays.iter().filter(|s| away.contains(&format!("{prefix}{}", s.id))).map(|s| s.id.clone()).collect();
+            let plan = self.plan.lock().unwrap();
+            d.owners = d.displays.iter().filter_map(|s| Some((s.id.clone(), plan.monitor_of(&d.id, &s.id)?.owner.dev()?.to_string()))).collect();
         }
         let mut found: Vec<FoundView> = self
             .found
