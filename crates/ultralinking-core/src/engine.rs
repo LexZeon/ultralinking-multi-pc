@@ -317,8 +317,6 @@ enum Cmd {
     EnableIdle(Option<Vec<String>>),
     /// 启用做完了（成功与否）
     EnableIdleDone(Result<(), String>),
-    /// 这些显示器已经为它们自动启用过（见 wake_idle）
-    IdleWoken(HashSet<String>),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -806,14 +804,12 @@ struct Engine {
     /// 摘屏失败后过一会儿再试（Windows 正在自己改显示设置时常会失败），连续失败的次数
     park_retry: Option<(Instant, u32)>,
     /// 自动摘掉的屏 → 读出「在显示我」的那台电脑（那台掉线时照样摘着）
-    auto_hold: Mutex<HashMap<String, String>>,
-    /// 别的电脑报「这块显示器在显示我」从什么时候起一直这么报（"电脑/屏"）。读数一闪而过的（读不准的屏）不拿来摘本机的屏
-    here_since: HashMap<String, Instant>,
     /// 本机 / 别的电脑每块屏的接口类型（读输入源的线程读到的；别的电脑发来的 Links）
     my_links: HashMap<String, crate::monitor::Link>,
     peer_links: HashMap<String, HashMap<String, crate::monitor::Link>>,
-    /// 指定给别的电脑、却被用户亲手切回本机的屏（照用，不摘）
-    pin_state: Mutex<PinState>,
+    /// 共享显示器：唯一判断「哪块屏在显示谁」的地方（shared.rs），和最近一次的结果
+    shared_mon: Mutex<crate::shared::Tracker>,
+    plan: Mutex<crate::shared::Plan>,
     /// 到时候再算一遍边和摘屏（等读显示器的结果）
     zones_recheck: Mutex<Option<Instant>>,
     /// 上次记进 display-log 的系统屏单
@@ -830,8 +826,6 @@ struct Engine {
     displays_again: Option<&'static str>,
     /// 接着但没启用的显示器（后台读显示器时一起读）
     idle: Vec<crate::input::IdleMonitor>,
-    /// 已经为它自动启用过的显示器（型号名）：条件不变时不再重复启用
-    idle_woken: HashSet<String>,
     collab: bool,
     /// 协同开关最后一次改动的时间（毫秒）：所有电脑同步，大的为准
     collab_rev: u64,
@@ -1054,8 +1048,6 @@ fn preset_code(dir: &std::path::Path) -> Option<String> {
     (until > now_ms() && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
 }
 
-/// 别的电脑说「这块显示器在显示我」要连着说这么久，才据此把本机那份自动摘掉
-const HERE_STEADY: Duration = Duration::from_secs(3);
 
 /// 屏幕变化记录（display-log.jsonl，在数据文件夹里，常开）：每次系统里的屏变了、本软件摘 / 接 / 启用屏、
 /// 哪台电脑读出哪块显示器在显示谁，各记一行，带 UTC 毫秒时间。超过 1MB 换成 .old 再重写，最多占 2MB
@@ -1178,11 +1170,10 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         display_events: false,
         display_recheck: Vec::new(),
         park_retry: None,
-        auto_hold: Mutex::default(),
-        here_since: HashMap::new(),
         my_links: HashMap::new(),
         peer_links: HashMap::new(),
-        pin_state: Mutex::default(),
+        shared_mon: Mutex::default(),
+        plan: Mutex::default(),
         zones_recheck: Mutex::default(),
         hub_real: real0.clone(),
         display_event_count: 0,
@@ -1192,7 +1183,6 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         displays_busy: false,
         displays_again: None,
         idle: Vec::new(),
-        idle_woken: HashSet::new(),
         collab,
         collab_rev,
         prefs,
@@ -1832,39 +1822,26 @@ impl Engine {
 
     fn world(&self) -> World {
         let mut w = World::new(&self.layout, &self.device_infos());
-        let away = self.elsewhere();
-        let pins: Vec<(String, String)> =
-            self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
-        let infos = self.device_infos();
-        let name = |dev: &str, id: &str| infos.iter().find(|d| d.id == dev).and_then(|d| d.displays.iter().find(|s| s.id == id)).map(|s| s.name.clone()).unwrap_or_default();
+        let plan = self.plan.lock().unwrap();
         for r in w.rects.iter_mut() {
-            if away.contains(&format!("{}/{}", r.dev, r.display)) {
-                r.away = true;
+            // 共享显示器归属确定了：照归属（用户的标记只在不知道时作数）
+            if let Some(m) = plan.monitor_of(&r.dev, &r.display) {
+                if let Some(o) = m.owner.dev() {
+                    r.away = o != r.dev;
+                    r.shows = o == r.dev;
+                }
             }
-            let n = name(&r.dev, &r.display);
-            let pinned_here = pins.iter().any(|(k, dev)| *dev == r.dev && crate::geometry::same_monitor(k, &n));
-            r.shows = pinned_here || self.showing.get(&r.dev).is_some_and(|s| s.here.contains(&r.display));
         }
         w
     }
 
-    /// 此刻在显示别的电脑的屏（"电脑/屏"），按各台电脑读到的显示器输入源算（只算在线的）
+    /// 此刻在显示别的电脑的屏（"电脑/屏"）：各台自己读出的，加上共享显示器归属算出来的
     fn elsewhere(&self) -> HashSet<String> {
-        if self.showing.is_empty() {
-            return HashSet::new();
-        }
-        let infos = self.device_infos();
-        let online: Vec<(&str, &[Display])> =
-            infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
-        let mut out = crate::monitor::elsewhere(&online, &self.showing);
-        // 用户在面板里设成「仅某台电脑」的显示器：听用户的，不按读到的输入源算
-        let pins: Vec<&str> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
-        if !pins.is_empty() {
-            out.retain(|k| {
-                let Some((dev, id)) = k.split_once('/') else { return true };
-                let name = infos.iter().find(|d| d.id == dev).and_then(|d| d.displays.iter().find(|s| s.id == id)).map(|s| s.name.as_str()).unwrap_or("");
-                !pins.iter().any(|p| crate::geometry::same_monitor(p, name))
-            });
+        let mut out: HashSet<String> = self.showing.iter().flat_map(|(dev, r)| r.away.iter().map(move |id| format!("{dev}/{id}"))).collect();
+        for m in &self.plan.lock().unwrap().monitors {
+            if let Some(o) = m.owner.dev() {
+                out.extend(m.copies.iter().filter(|(d, _)| d != o).map(|(d, i)| format!("{d}/{i}")));
+            }
         }
         out
     }
@@ -2049,6 +2026,13 @@ impl Engine {
                 )
             })
             .collect();
+        let shared_json = {
+            let p = self.plan.lock().unwrap();
+            serde_json::json!({
+                "monitors": p.monitors.iter().map(|m| serde_json::json!({ "name": m.name, "owner": format!("{:?}", m.owner), "why": m.why, "copies": m.copies })).collect::<Vec<_>>(),
+                "mine": p.mine.iter().map(|(id, w, why)| serde_json::json!({ "id": id, "want": format!("{w:?}"), "why": why })).collect::<Vec<_>>(),
+            })
+        };
         serde_json::json!({
             "watch": if self.display_events { "events" } else { "poll" },
             "events": self.display_event_count,
@@ -2059,6 +2043,8 @@ impl Engine {
             "reading": readings,
             "ports": self.cfg.platform.monitor_diag(),
             "idle": self.idle.iter().map(|m| serde_json::json!({ "name": m.name, "link": m.link.map(|l| format!("{l:?}").to_lowercase()) })).collect::<Vec<_>>(),
+            // 共享显示器：每块归谁、为什么；本机每块屏的决定和原因（shared.rs）
+            "shared": shared_json,
             "auto": self.parked.flap.lock().unwrap().json(),
         })
     }
@@ -2126,14 +2112,6 @@ impl Engine {
         if !changed {
             return;
         }
-        if dev != self.me.id {
-            let now = Instant::now();
-            let prefix = format!("{dev}/");
-            self.here_since.retain(|k, _| !k.starts_with(&prefix) || r.here.contains(&k[prefix.len()..]));
-            for id in &r.here {
-                self.here_since.entry(format!("{dev}/{id}")).or_insert(now);
-            }
-        }
         {
             let mut h: Vec<&String> = r.here.iter().collect();
             let mut a: Vec<&String> = r.away.iter().collect();
@@ -2153,70 +2131,75 @@ impl Engine {
         self.notify(Notice::Devices);
     }
 
-    /// 重新计算本机通往别的电脑的边，交给钩子
+    /// 重新计算共享显示器的归属、本机该摘 / 接 / 启用哪些屏、通往别的电脑的边，交给钩子。
+    /// 「哪块屏在显示谁」只在 shared::Tracker 里判断一次（见 shared.rs），这里只照结果执行
     fn refresh_zones(&self) {
         let away = crate::geometry::away_displays(&self.layout, &self.me.id);
         let claimed = self.claimed_displays(&away);
-        // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号也算「给别的电脑用」
-        let mut away_now = away.clone();
-        away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| away.contains(old)).map(|(new, _)| new));
-        // 指定了「仅别的电脑」的屏，用户又按显示器按钮切回本机（Windows 收到信号自己启用了它、或本机把它启用了，
-        // 本机读出在显示本机）：听显示器的，先给本机用；读出又切走了，或者用户刚改了指定，再照指定摘。
-        // 自己冒出来的这种屏先读一下再决定（最多等 2 秒），免得还没读就摘掉一块正在看的屏
-        let user;
-        {
-            let mine = self.showing.get(&self.me.id).cloned().unwrap_or_default();
-            let now = Instant::now();
-            let real_ids: HashSet<String> = self.real.iter().map(|d| d.id.clone()).collect();
-            let mut st = self.pin_state.lock().unwrap();
-            let fresh: HashSet<String> = match &st.prev {
-                Some(prev) => away_now.difference(prev).cloned().collect(),
-                None => HashSet::new(),
-            };
-            // 用户刚改了「给谁用」（标走或取消）：照办，不受防来回摘接限制
-            user = st.prev.as_ref().is_some_and(|prev| *prev != away_now);
-            st.prev = Some(away_now.clone());
-            st.seen.retain(|id, _| real_ids.contains(id));
-            for id in away_now.iter().filter(|id| real_ids.contains(*id)) {
-                st.seen.entry(id.clone()).or_insert(now);
+        let user_away: HashSet<String> = crate::geometry::away_list(&self.layout).into_iter().collect();
+        let infos = self.device_infos();
+        let devs: Vec<crate::shared::Dev> =
+            infos.iter().map(|d| crate::shared::Dev { id: &d.id, online: d.id == self.me.id || self.sessions.contains_key(&d.id), displays: &d.displays }).collect();
+        let active: HashSet<String> = self.real.iter().map(|d| d.id.clone()).collect();
+        let parked: HashSet<String> = self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
+        let can_act = self.collab && self.cfg.platform.can_detach();
+        let idle: Vec<String> = if can_act { self.idle.iter().map(|m| m.name.clone()).collect() } else { Vec::new() };
+        let plan = self.shared_mon.lock().unwrap().step(&crate::shared::Input {
+            me: &self.me.id,
+            devs,
+            reports: &self.showing,
+            user_away: &user_away,
+            active: &active,
+            parked: &parked,
+            idle: &idle,
+            can_act,
+            now: Instant::now(),
+        });
+        if let Some(t) = plan.recheck {
+            let mut r = self.zones_recheck.lock().unwrap();
+            if r.is_none_or(|x| t < x) {
+                *r = Some(t + Duration::from_millis(50));
             }
-            let parked: Vec<String> = self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
-            // 别的电脑亲自读出这块显示器在显示它（本机这边常常要过一会儿才读得到）也算切走了
-            let theirs = self.elsewhere_by_others();
-            st.keep.retain(|id| away_now.contains(id) && !mine.away.contains(id) && !theirs.contains(id) && !fresh.contains(id));
-            // 别的电脑读出它那一份「不在显示我」，而本机也接着这块显示器：多半就是在显示本机（本机这一路刚启用时常常一时读不到）
-            let shown_here = self.shown_here_by_others();
-            // 摘掉了的屏本机读不到，只能听别的电脑的：它读出切走了，就把这块屏接回来给本机用
-            for id in away_now.iter().filter(|id| {
-                !fresh.contains(*id) && ((real_ids.contains(*id) && mine.here.contains(*id)) || ((real_ids.contains(*id) || parked.contains(*id)) && shown_here.contains(*id)))
-            }) {
-                st.keep.insert(id.clone());
-            }
-            let wait: Vec<String> = away_now
-                .iter()
-                .filter(|id| !fresh.contains(*id) && !st.keep.contains(*id) && !parked.contains(*id) && !mine.away.contains(*id))
-                .filter(|id| st.seen.get(*id).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(2)))
-                .cloned()
-                .collect();
-            if !wait.is_empty() {
-                *self.zones_recheck.lock().unwrap() = Some(now + Duration::from_millis(2100));
-            }
-            away_now.retain(|id| !st.keep.contains(id) && !wait.contains(id));
         }
-        // 别的电脑亲自读出这块显示器正在显示它：本机这一份自动从桌面上摘掉（Windows），切回来时自动恢复
-        let auto = self.auto_away(&away_now);
-        away_now.extend(auto.iter().cloned());
-        self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &auto, &claimed, user, &self.ev_tx);
-        if self.parked.flap.lock().unwrap().paused() {
+        {
+            // 归属变了：记进 display-log（查屏幕问题先看它）
+            let mut last = self.plan.lock().unwrap();
+            let owners = |p: &crate::shared::Plan| p.monitors.iter().map(|m| (m.name.clone(), m.owner.clone())).collect::<Vec<_>>();
+            if owners(&last) != owners(&plan) {
+                let v: Vec<serde_json::Value> = plan.monitors.iter().map(|m| serde_json::json!({ "name": m.name, "owner": format!("{:?}", m.owner), "why": m.why, "copies": m.copies })).collect();
+                display_log(&self.cfg.dir, serde_json::json!({ "kind": "owner", "monitors": v }));
+            }
+            *last = plan.clone();
+        }
+        // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号照旧编号的决定
+        let mut away_now = plan.park.clone();
+        away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| plan.park.contains(old)).map(|(new, _)| new));
+        self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &plan.auto, &claimed, plan.user, &self.ev_tx);
+        let paused = self.parked.flap.lock().unwrap().paused();
+        if paused {
             // 停的这阵过了再看一次
             let mut r = self.zones_recheck.lock().unwrap();
             if r.is_none() {
                 *r = Some(Instant::now() + Duration::from_secs(10));
             }
         }
-        self.wake_idle();
+        if !plan.wake.is_empty() {
+            if paused {
+                // 防来回摘接停着：先不启用，停完了再看
+                self.shared_mon.lock().unwrap().unwake(&plan.wake);
+            } else {
+                log::info!("共享显示器在显示本机，启用：{:?}", plan.wake);
+                self.parked.flap.lock().unwrap().record_why("enable", plan.wake.clone(), serde_json::json!({ "owner": "me" }));
+                let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle(Some(plan.wake.clone()))));
+            }
+        }
         self.refresh_monitor_ids();
-        // 本机自己读出「在显示别的电脑」的屏：光标也不进去（推出来的只影响连接，不挡本机光标，免得推错了挡住看得见的屏）
+        // 本机光标不进的屏：摘着 / 要摘的、确知不在显示本机的、本机自己读出在显示别人的
+        for d in &self.me.displays {
+            if plan.away(&self.me.id, &d.id) {
+                away_now.insert(d.id.clone());
+            }
+        }
         if let Some(r) = self.showing.get(&self.me.id) {
             away_now.extend(r.away.iter().cloned());
         }
@@ -2232,138 +2215,6 @@ impl Engine {
             .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev, "via": z.via }))
             .collect();
         self.hub.set_zones(z);
-    }
-
-    /// 本机接着但没启用的显示器，别的在线电脑亲自读出「它切走了、不在显示我」：多半是切到了本机这一路，
-    /// 自动启用（Windows 扩展到它），用户不用再按 Win+P。协同开着才做；同一次切换只启用一次
-    fn wake_idle(&self) {
-        let want = self.idle_to_wake();
-        let fresh: Vec<&String> = want.iter().filter(|n| !self.idle_woken.contains(*n)).collect();
-        if !fresh.is_empty() && self.parked.flap.lock().unwrap().paused() {
-            return; // 防来回摘接停着：先不启用，停完了下一次看到还是这样再启用
-        }
-        if !fresh.is_empty() {
-            log::info!("别的电脑读出显示器切走了，在本机启用：{fresh:?}");
-            let why = serde_json::json!({ "awayByOthers": self.showing.iter().filter(|(d, _)| **d != self.me.id).map(|(d, r)| (d.clone(), r.away.iter().cloned().collect::<Vec<_>>())).collect::<HashMap<_, _>>() });
-            self.parked.flap.lock().unwrap().record_why("enable", fresh.iter().map(|s| s.to_string()).collect(), why);
-            let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle(Some(want.iter().cloned().collect()))));
-        }
-        let _ = self.ev_tx.send(Ev::Cmd(Cmd::IdleWoken(want)));
-    }
-
-    fn idle_to_wake(&self) -> HashSet<String> {
-        if !self.collab || self.idle.is_empty() || !self.cfg.platform.can_detach() {
-            return HashSet::new();
-        }
-        let parked = self.parked.list.lock().unwrap().clone();
-        self.idle
-            .iter()
-            .filter(|m| !parked.iter().any(|p| crate::geometry::same_monitor(&p.name, &m.name)))
-                        .filter(|m| {
-                self.trusted.values().filter(|p| self.sessions.contains_key(&p.id)).any(|p| {
-                    let away = self.showing.get(&p.id).map(|r| &r.away);
-                    p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &m.name) && away.is_some_and(|a| a.contains(&d.id)))
-                })
-            })
-            .map(|m| m.name.clone())
-            .collect()
-    }
-
-    /// 本机该自动摘掉的屏：另一台在线电脑自己读出「这块显示器在显示我」，本机同型号的那一份就是看不见的。
-    /// 只信别的电脑亲自读到的（本机自己读到的只挡光标：摘掉以后本机就读不到了，会摘了又放）。
-    /// 协同开着才做；用户在面板里指定过「给谁用」的显示器听用户的
-    /// 别的在线电脑亲自读出它那一份「不在显示我」的显示器，本机同型号的屏（本机屏 id）
-    fn shown_here_by_others(&self) -> HashSet<String> {
-        self.me
-            .displays
-            .iter()
-            .filter(|m| {
-                self.trusted.values().filter(|p| self.sessions.contains_key(&p.id)).any(|p| {
-                    let away = self.showing.get(&p.id).map(|r| &r.away);
-                    p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &m.name) && away.is_some_and(|a| a.contains(&d.id)))
-                })
-            })
-            .map(|m| m.id.clone())
-            .collect()
-    }
-
-    /// 别的在线电脑亲自读出「在显示我」，推出来本机上不在显示的屏（本机屏 id）
-    fn elsewhere_by_others(&self) -> HashSet<String> {
-        let mut others = self.showing.clone();
-        others.remove(&self.me.id);
-        if others.values().all(|r| r.here.is_empty()) {
-            return HashSet::new();
-        }
-        let infos = self.device_infos();
-        let online: Vec<(&str, &[Display])> =
-            infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
-        let prefix = format!("{}/", self.me.id);
-        crate::monitor::elsewhere(&online, &others).into_iter().filter_map(|k| k.strip_prefix(&prefix).map(str::to_string)).collect()
-    }
-
-    fn auto_away(&self, already: &HashSet<String>) -> HashSet<String> {
-        let mut hold = self.auto_hold.lock().unwrap();
-        if !self.collab || !self.cfg.platform.can_detach() {
-            hold.clear();
-            return HashSet::new();
-        }
-        // 本机自己读出在显示本机的：两边说法矛盾，不摘
-        let mine_here = self.showing.get(&self.me.id).map(|r| r.here.clone()).unwrap_or_default();
-        // 让本机摘掉它的那台电脑掉线了（退出软件、睡眠、断网、关机）：显示器多半还在显示它，先不接回来，
-        // 免得光标和窗口跑进看不见的屏。显示器真的切过来时 Windows 会自己启用它，本机读到「在显示本机」就放开
-        // 那台电脑还在线也一样：它的读数时有时无（读不出来≠切走了），只有它亲自读出切走了、或本机读出在显示本机才接回来，
-        // 不然读数一闪就摘一次接一次，桌面跟着来回重排
-        let name_of = |id: &str| self.me.displays.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
-        let peer_away = |peer: &str, id: &str| {
-            let name = name_of(id);
-            let away = self.showing.get(peer).map(|r| &r.away);
-            self.trusted.get(peer).is_some_and(|p| p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &name) && away.is_some_and(|a| a.contains(&d.id))))
-        };
-        hold.retain(|id, peer| !mine_here.contains(id) && !peer_away(peer, id));
-        let mut out: HashSet<String> = hold.keys().filter(|id| !already.contains(*id)).cloned().collect();
-        let mut others = self.showing.clone();
-        others.remove(&self.me.id);
-        // 「在显示我」要连着报够 3 秒才算：读不准的屏（比如 Mac 经转接芯片读 ASUS）偶尔冒一下的读数不拿来摘本机的屏
-        let now = Instant::now();
-        let mut young = false;
-        for (dev, r) in others.iter_mut() {
-            r.here.retain(|id| {
-                let ok = self.here_since.get(&format!("{dev}/{id}")).is_some_and(|t| now.duration_since(*t) >= HERE_STEADY);
-                young |= !ok;
-                ok
-            });
-        }
-        if young {
-            let mut r = self.zones_recheck.lock().unwrap();
-            if r.is_none_or(|t| t > now + HERE_STEADY) {
-                *r = Some(now + HERE_STEADY + Duration::from_millis(100));
-            }
-        }
-        if others.values().all(|r| r.here.is_empty()) {
-            return out;
-        }
-        let infos = self.device_infos();
-        let online: Vec<(&str, &[Display])> =
-            infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
-        let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
-        let prefix = format!("{}/", self.me.id);
-        let fresh: Vec<String> = crate::monitor::elsewhere(&online, &others)
-            .into_iter()
-            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
-            .filter(|id| !already.contains(id) && !mine_here.contains(id))
-            .filter(|id| !pins.iter().any(|p| crate::geometry::same_monitor(p, &name_of(id))))
-            .collect();
-        for id in fresh {
-            let name = name_of(&id);
-            let cause = online.iter().find(|(dev, ds)| {
-                *dev != self.me.id && others.get(*dev).is_some_and(|r| ds.iter().any(|d| r.here.contains(&d.id) && crate::geometry::same_monitor(&d.name, &name)))
-            });
-            if let Some((dev, _)) = cause {
-                hold.insert(id.clone(), dev.to_string());
-            }
-            out.insert(id);
-        }
-        out
     }
 
     /// 本机没标、但别的电脑上同一块显示器（型号名一样）被标成「给别的电脑用」的屏：它该给本机用了
@@ -2411,7 +2262,7 @@ impl Engine {
             log::info!("接着但没启用的显示器：{:?}", idle.iter().map(|m| m.name.as_str()).collect::<Vec<_>>());
             self.idle = idle;
             self.notify(Notice::Devices);
-            self.wake_idle();
+            self.refresh_zones();
         }
         if ms > 50.0 {
             log::info!("读显示器花了 {ms:.0}ms（{by}，在后台线程，没卡键鼠）");
@@ -3420,7 +3271,6 @@ impl Engine {
                     let _ = tx.send(Ev::Cmd(Cmd::EnableIdleDone(r)));
                 });
             }
-            Cmd::IdleWoken(w) => self.idle_woken = w,
             Cmd::EnableIdleDone(r) => {
                 if let Err(e) = &r {
                     log::warn!("启用显示器失败：{e}");
@@ -4891,14 +4741,6 @@ impl MonWatch {
 /// 显示器支持 DDC/CI 时还顺便切它的输入源：每块屏记住「给本机用」和「给别的电脑用」时的输入源编码
 /// （monitor-inputs.json），标成「给别的电脑用」就切到别的电脑那一路，给回本机就切回来。
 /// 编码是从用户自己切换时读到的，第一次要用户按一下显示器的输入按钮。
-/// 指定给别的电脑的屏：上次算的指定（看出哪些是刚指定的）、各屏出现在本机的时刻、用户亲手切回本机照用的
-#[derive(Default)]
-struct PinState {
-    prev: Option<HashSet<String>>,
-    seen: HashMap<String, Instant>,
-    keep: HashSet<String>,
-}
-
 struct Parked {
     list: Arc<Mutex<Vec<Display>>>,
     busy: Arc<std::sync::atomic::AtomicBool>,
@@ -4932,10 +4774,6 @@ impl Flap {
     const WINDOW: Duration = Duration::from_secs(120);
     const LIMIT: usize = 4;
     const PAUSE: Duration = Duration::from_secs(300);
-
-    fn record(&mut self, what: &'static str, ids: Vec<String>) {
-        self.record_why(what, ids, serde_json::Value::Null);
-    }
 
     fn record_why(&mut self, what: &'static str, ids: Vec<String>, why: serde_json::Value) {
         // 刚做完、系统屏单还没跟上又做了一遍同样的：算同一次
@@ -5245,10 +5083,10 @@ mod flap_tests {
     fn pauses_after_repeated_auto_changes() {
         let mut f = Flap::default();
         for i in 0..3 {
-            f.record("park", vec![format!("D{i}")]);
+            f.record_why("park", vec![format!("D{i}")], serde_json::Value::Null);
             assert!(!f.paused());
         }
-        f.record("restore", vec!["D0".into()]);
+        f.record_why("restore", vec!["D0".into()], serde_json::Value::Null);
         assert!(f.paused());
         assert_eq!(f.json()["history"].as_array().unwrap().len(), 4);
     }
@@ -5261,10 +5099,10 @@ mod flap_dedup_tests {
     #[test]
     fn same_change_twice_counts_once() {
         let mut f = Flap::default();
-        f.record("park", vec!["D5".into()]);
-        f.record("park", vec!["D5".into()]);
-        f.record("restore", vec!["D5".into()]);
-        f.record("park", vec!["D5".into()]);
+        f.record_why("park", vec!["D5".into()], serde_json::Value::Null);
+        f.record_why("park", vec!["D5".into()], serde_json::Value::Null);
+        f.record_why("restore", vec!["D5".into()], serde_json::Value::Null);
+        f.record_why("park", vec!["D5".into()], serde_json::Value::Null);
         assert!(!f.paused());
         assert_eq!(f.log.len(), 3);
     }

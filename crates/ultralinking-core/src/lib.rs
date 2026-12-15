@@ -13,6 +13,7 @@ pub mod input;
 pub mod keymap;
 pub mod logfile;
 pub mod monitor;
+pub mod shared;
 pub mod net;
 pub mod perms;
 pub mod power;
