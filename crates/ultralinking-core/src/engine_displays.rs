@@ -114,9 +114,7 @@ impl Engine {
                 let mut dull: HashMap<String, (u32, Instant)> = HashMap::new();
                 // 回过话的屏：以后读不到多半是正在切输入，不按「根本不回话」那样一分钟才问一次
                 let mut answered: HashSet<String> = HashSet::new();
-                // 回过话的屏从什么时候起一直不回（连着几次）：够久就当显示器关了
-                let mut silent: HashMap<String, (Instant, u32)> = HashMap::new();
-                let mut dark: HashSet<String> = HashSet::new();
+                let mut darkness = Darkness::default();
                 let mut last_dark: HashSet<String> = HashSet::new();
                 // 平时兜底的下一次读
                 let mut due = Instant::now();
@@ -127,11 +125,11 @@ impl Engine {
                         if last.take().is_some_and(|l| l != crate::monitor::Report::default()) {
                             let _ = ev.send(Ev::Cmd(Cmd::Showing(Default::default())));
                         }
-                        if !dark.is_empty() {
-                            dark.clear();
+                        darkness = Darkness::default();
+                        if !last_dark.is_empty() {
+                            last_dark.clear();
                             let _ = ev.send(Ev::Cmd(Cmd::Dark(HashSet::new())));
                         }
-                        silent.clear();
                         mon.readings.lock().unwrap().clear();
                         std::thread::park();
                         continue;
@@ -158,7 +156,7 @@ impl Engine {
                     // 平时兜底只在有人用着这台时读：人没碰键鼠的时候多半正在按显示器的按钮开菜单，一问菜单就关了
                     let calm = now >= due && idle < ACTIVE_IDLE_MS;
                     // 回过话又不回了的屏到点重试（看它是不是关了 / 又开了）
-                    let retry = dull.iter().any(|(id, (_, next))| silent.contains_key(id) && now >= *next);
+                    let retry = dull.iter().any(|(id, (_, next))| darkness.silent.contains_key(id) && now >= *next);
                     if !(kicked || back || looked || busy || calm || retry) {
                         std::thread::park_timeout(IDLE_CHECK.min(due.saturating_duration_since(now)).max(Duration::from_millis(50)));
                         continue;
@@ -199,25 +197,7 @@ impl Engine {
                         if code.is_some() {
                             answered.insert(id.clone());
                         }
-                        // 显示器的电源状态（VCP 0xD6：1 开，2 待机，3 挂起，4 软关，5 关）。只问回过话的屏
-                        let power = if answered.contains(id) { p.ddc_power(id) } else { None };
-                        let off = match power {
-                            Some(v) => (2..=5).contains(&v),
-                            None if code.is_none() && answered.contains(id) => {
-                                let s = silent.entry(id.clone()).or_insert((now, 0));
-                                s.1 += 1;
-                                s.1 >= DARK_MISSES && now.duration_since(s.0) >= DARK_SILENT
-                            }
-                            None => false,
-                        };
-                        if code.is_some() || power.is_some() {
-                            silent.remove(id);
-                        }
-                        if off {
-                            dark.insert(id.clone());
-                        } else if code.is_some() || power.is_some() {
-                            dark.remove(id);
-                        }
+                        darkness.see(id, code, || p.ddc_power(id), now);
                         if v.is_some() {
                             dull.remove(id);
                         } else {
@@ -242,12 +222,10 @@ impl Engine {
                         );
                     }
                     mon.readings.lock().unwrap().retain(|k, _| want.contains(k));
-                    silent.retain(|k, _| want.contains(k));
-                    let before = dark.len();
-                    dark.retain(|k| want.contains(k));
-                    if dark != last_dark || before != dark.len() {
-                        last_dark = dark.clone();
-                        let _ = ev.send(Ev::Cmd(Cmd::Dark(dark.clone())));
+                    darkness.keep(&want);
+                    if darkness.dark != last_dark {
+                        last_dark = darkness.dark.clone();
+                        let _ = ev.send(Ev::Cmd(Cmd::Dark(last_dark.clone())));
                     }
                     if last.as_ref() != Some(&r) {
                         if last.is_some() {
@@ -652,7 +630,65 @@ pub(super) const RETURN_IDLE_MS: u64 = 2000;
 pub(super) const IDLE_CHECK: Duration = Duration::from_millis(500);
 /// 回过话的屏连着这么多次、这么久不回，当显示器关了（关机、待机、没信号）
 pub(super) const DARK_MISSES: u32 = 3;
+/// 连着回过这么多次话，才算稳稳回话的屏
+pub(super) const RELIABLE: u32 = 3;
 pub(super) const DARK_SILENT: Duration = Duration::from_secs(12);
+
+/// 哪些屏的显示器关着 / 待机 / 没信号。只信一直稳稳回话的屏（连着回过 [`RELIABLE`] 次）：
+/// 它读出电源状态不是「开」（VCP 0xD6 = 2–5），或连着 [`DARK_MISSES`] 次、[`DARK_SILENT`] 以上不回话，就当关了；
+/// 一回话 / 读出开着就恢复。时灵时不灵的屏（Mac 经 HDMI 转接芯片接的那种，偶尔回一次）不回话是常态，永远不当关了
+#[derive(Default)]
+pub(super) struct Darkness {
+    streak: HashMap<String, u32>,
+    reliable: HashSet<String>,
+    /// 稳稳回话的屏从什么时候起不回、连着几次
+    pub(super) silent: HashMap<String, (Instant, u32)>,
+    pub(super) dark: HashSet<String>,
+}
+
+impl Darkness {
+    /// 读了一次输入源（code）。power 只在稳稳回话的屏上才去读（多一次 DDC）
+    pub(super) fn see(&mut self, id: &str, code: Option<u16>, power: impl FnOnce() -> Option<u16>, now: Instant) {
+        if code.is_some() {
+            let n = self.streak.entry(id.to_string()).or_insert(0);
+            *n += 1;
+            if *n >= RELIABLE {
+                self.reliable.insert(id.to_string());
+            }
+        } else if !self.reliable.contains(id) {
+            self.streak.remove(id);
+        }
+        if !self.reliable.contains(id) {
+            return;
+        }
+        let power = power();
+        let off = match power {
+            Some(v) => (2..=5).contains(&v),
+            None if code.is_none() => {
+                let s = self.silent.entry(id.to_string()).or_insert((now, 0));
+                s.1 += 1;
+                s.1 >= DARK_MISSES && now.duration_since(s.0) >= DARK_SILENT
+            }
+            None => false,
+        };
+        if code.is_some() || power.is_some() {
+            self.silent.remove(id);
+        }
+        if off {
+            self.dark.insert(id.to_string());
+        } else if code.is_some() || power.is_some() {
+            self.dark.remove(id);
+        }
+    }
+
+    pub(super) fn keep(&mut self, want: &[String]) {
+        let w = |k: &String| want.contains(k);
+        self.streak.retain(|k, _| w(k));
+        self.reliable.retain(|k| w(k));
+        self.silent.retain(|k, _| w(k));
+        self.dark.retain(|k| w(k));
+    }
+}
 
 #[derive(Default)]
 pub(super) struct MonWatch {
@@ -1068,5 +1104,55 @@ mod flap_dedup_tests {
         f.record_why("park", vec!["D5".into()], serde_json::Value::Null);
         assert!(!f.paused());
         assert_eq!(f.log.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod darkness_tests {
+    use super::*;
+
+    /// 真机（12-15 build.200）：Mac 经 HDMI 转接芯片接的 ASUS 偶尔回一次话、平时不回，被当成关了。
+    /// 时灵时不灵的屏不回话是常态，永远不当关了；也不去问它的电源状态
+    #[test]
+    fn flaky_monitor_is_never_dark() {
+        let mut d = Darkness::default();
+        let t0 = Instant::now();
+        let mut asked = 0;
+        for i in 0..40u64 {
+            let code = if i % 7 == 3 || i == 0 { Some(0x0F) } else { None };
+            d.see("5", code, || {
+                asked += 1;
+                None
+            }, t0 + Duration::from_secs(i * 5));
+        }
+        assert!(d.dark.is_empty());
+        assert_eq!(asked, 0, "不稳的屏不多问电源状态");
+    }
+
+    #[test]
+    fn steady_monitor_goes_dark_when_silent_or_off_and_comes_back() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut d = Darkness::default();
+        for i in 0..3 {
+            d.see("1", Some(0x0F), || Some(1), at(i));
+        }
+        // 电源状态读出软关：马上算关
+        d.see("1", Some(0x0F), || Some(4), at(4));
+        assert!(d.dark.contains("1"));
+        d.see("1", Some(0x0F), || Some(1), at(5));
+        assert!(d.dark.is_empty());
+        // 不回话：一两次不算，连着 3 次、12 秒以上才算
+        d.see("1", None, || None, at(10));
+        d.see("1", None, || None, at(15));
+        assert!(d.dark.is_empty(), "偶尔不回不能当关了");
+        d.see("1", None, || None, at(25));
+        assert!(d.dark.contains("1"));
+        // 又回话了：恢复
+        d.see("1", Some(0x0F), || None, at(30));
+        assert!(d.dark.is_empty());
+        // 屏拔掉了：忘掉
+        d.keep(&[]);
+        assert!(d.silent.is_empty() && d.dark.is_empty());
     }
 }
