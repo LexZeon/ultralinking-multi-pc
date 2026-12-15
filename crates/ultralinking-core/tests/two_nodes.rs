@@ -1272,6 +1272,39 @@ async fn display_change_shows_up_at_once() {
 }
 
 /// 共享屏切了输入：一秒左右就反映出来，但平时不勤问显示器（DDC 一问很多显示器就把自己的菜单关掉，用户没法用显示器按钮）。
+/// 真机 12-15：ASUS 接 Mac（HDMI，读不到显示器）和 LexZeon（HDMI）。LexZeon 的旧版本在拿不准时把 0x11（其实是 Mac 那一路）
+/// 记成了「本机这一路」。ASUS 显示 Mac 时 LexZeon 读到 0x11：两台都走 HDMI，没证据记下的编码不作数，不能判成在显示自己；
+/// 用户按按钮教过（有证据）的编码照用
+#[tokio::test(flavor = "multi_thread")]
+async fn unproven_learned_code_does_not_claim_shared_monitor() {
+    use ultralinking_core::monitor::Link;
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let dir = tmpdir("unproven-l");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("monitor-inputs.json"), r#"{"DISPLAY2":{"here":17,"away":null}}"#).unwrap();
+    let l = node("L", dir, vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 2560)]).await;
+    let m = node_os("M", tmpdir("unproven-m"), vec![named("5", "ASUS PA279", 0)], "macos").await;
+    l.v.links.lock().unwrap().insert("DISPLAY2".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("5".into(), Link::Hdmi);
+    l.v.inputs.lock().unwrap().insert("DISPLAY2".into(), 0x11);
+    pair(&l, &m).await;
+    l.h.set_collab(true);
+    let lid = l.h.status().id;
+    let reading = |n: &Node| n.h.status().monitors.unwrap()["reading"]["DISPLAY2"].clone();
+    until("L 读到 0x11", || reading(&l)["code"] == "0x11").await;
+    // 等 M 的接口类型传过来、L 重读一遍（人回到键鼠前看一眼）
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    user_back(&l).await;
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert!(reading(&l)["showingHere"].is_null(), "没证据记下的编码不能确证：{}", reading(&l));
+    let owner = l.h.status().monitors.unwrap()["shared"]["monitors"][0]["owner"].as_str().unwrap_or("").to_string();
+    assert!(!owner.contains(&lid), "不能判成在显示 L：{owner}");
+    // M 那边也不能把 L 当成正在显示它的那台
+    assert!(m.h.devices().into_iter().find(|d| d.id == lid).is_some_and(|d| d.owners.get("DISPLAY2").is_none_or(|o| o != &lid)));
+    l.h.shutdown();
+    m.h.shutdown();
+}
+
 /// 切输入时总有一台电脑看到屏变了（信号来了 / 断了）：那台的屏单变化让所有电脑马上读
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_monitor_switch_is_quick() {
@@ -1545,6 +1578,48 @@ async fn monitor_turned_off_is_skipped() {
     for n in [a, b, c] {
         n.h.shutdown();
     }
+}
+
+/// 共享显示器：一台读出它电源关了 = 整块显示器关了，别的电脑上的那份也跳过；
+/// 只是那一路不回话（可能切到了别的输入）只算它自己那份，不能连带把正在显示别人的那份也跳过
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_monitor_off_vs_one_side_silent() {
+    use ultralinking_core::monitor::Link;
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("offs-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("offs-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    m.v.powers.lock().unwrap().insert("4".into(), 1);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    let dark = |n: &Node, dev: &str| n.h.devices().into_iter().find(|d| d.id == dev).map(|d| d.dark).unwrap_or_default();
+    // 先让 M 稳稳读几次
+    for _ in 0..3 {
+        user_back(&m).await;
+    }
+    // 关机：M 读出电源软关 → 两边那份都暗
+    m.v.powers.lock().unwrap().insert("4".into(), 4);
+    user_back(&m).await;
+    until("M 那份暗", || dark(&w, &mid) == vec!["4".to_string()]).await;
+    until("W 那份也算暗", || dark(&w, &wid) == vec!["DISPLAY6".to_string()]).await;
+    // 开机
+    m.v.powers.lock().unwrap().insert("4".into(), 1);
+    user_back(&m).await;
+    until("恢复", || dark(&w, &mid).is_empty() && dark(&w, &wid).is_empty()).await;
+    // M 那一路一直不回话（读不出电源状态）：只算 M 那份
+    m.v.powers.lock().unwrap().clear();
+    m.v.inputs.lock().unwrap().clear();
+    user_back(&m).await;
+    let t = Instant::now();
+    while dark(&w, &mid).is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(30), "M 那份该算暗");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(dark(&w, &wid).is_empty(), "只是 M 那一路不回话，W 那份不能跟着暗");
+    w.h.shutdown();
+    m.h.shutdown();
 }
 
 /// 像拔掉一块显示器：A | B | C 一字排开，B 锁屏、要睡、断线时 A 和 C 临时接上，B 回来后恢复原样；

@@ -274,8 +274,9 @@ impl Tracker {
                 }
             } else {
                 match &prev {
-                    // 确知的归属一直算数，直到它自己读出切走了
-                    Owner::Sure(p) if !away_by_self(p) => (prev.clone(), "keep"),
+                    // 确知的归属跟着证据走：它那份还读得出「在显示我」才算数（偶尔不回话由读的那边先留着上次的结论）；
+                    // 证据没了（读出切走了，或者读数变得说不清）就重新判
+                    Owner::Sure(p) if online(p) && !away_by_self(p) && m.copies.iter().any(|(d, i)| d == p && reported(d, i, true)) => (prev.clone(), "keep"),
                     _ => {
                         // 推断：在线的其他各份都读出不在显示自己，只剩一份
                         let left: Vec<&(String, String)> = m.copies.iter().filter(|(d, i)| !(online(d) && reported(d, i, false))).collect();

@@ -20,18 +20,24 @@ impl Engine {
         w
     }
 
-    /// 这块屏的显示器关着 / 待机 / 没信号：它那台电脑自己读出来的；
-    /// 共享显示器正在显示的那台读出它关了，就是整块显示器关了，几台电脑上的那份都算关着
+    /// 这块屏暗着（光标像拔掉一样跳过）：它那台电脑自己读出来的（关着，或本机这一路一直不回话）；
+    /// 或者同一块显示器接在别的电脑上的那份读出电源关着 = 整块显示器关了。
+    /// 只是别的电脑那一路不回话不算：可能只是它切到了别的输入（12-15：不能因此把正在显示 Mac 的 ASUS 跳过）
     pub(super) fn is_dark(&self, plan: &crate::shared::Plan, dev: &str, id: &str) -> bool {
-        let says = |d: &str, i: &str| self.dark.get(d).is_some_and(|s| s.contains(i));
-        if says(dev, id) {
+        let says = |d: &str, i: &str| self.dark.get(d).and_then(|s| s.get(i)).copied();
+        if says(dev, id).is_some() {
             return true;
         }
-        plan.monitor_of(dev, id).is_some_and(|m| m.owner.dev().is_some_and(|o| m.copies.iter().any(|(d, i)| d == o && says(d, i))))
+        plan.monitor_of(dev, id).is_some_and(|m| m.copies.iter().any(|(d, i)| says(d, i) == Some(true)))
     }
 
     /// 某台电脑（本机或别的）说它哪些屏的显示器关着：本机的告诉别的电脑，重算光标的路
-    pub(super) fn on_dark(&mut self, dev: String, d: HashSet<String>) {
+    pub(super) fn on_dark(&mut self, dev: String, mut d: HashMap<String, bool>) {
+        if dev == self.me.id {
+            // 摘掉的屏本来就读不到，不是暗了
+            let parked: HashSet<String> = self.parked.list.lock().unwrap().iter().map(|p| p.id.clone()).collect();
+            d.retain(|id, _| !parked.contains(id));
+        }
         let before = self.dark.get(&dev).cloned().unwrap_or_default();
         if before == d {
             return;
@@ -39,11 +45,10 @@ impl Engine {
         log::info!("显示器关着 / 待机：{} {:?}（之前 {:?}）", self.name_of(&dev), d, before);
         display_log(&self.cfg.dir, serde_json::json!({ "kind": "dark", "dev": dev, "dark": d }));
         if dev == self.me.id {
-            let mut v: Vec<String> = d.iter().cloned().collect();
-            v.sort();
+            let m = dark_msg(&d);
             for &cid in self.sessions.values() {
-                if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_DARK) {
-                    let _ = c.tx.send(Msg::Dark(v.clone()));
+                if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_DARK_WHY) {
+                    let _ = c.tx.send(m.clone());
                 }
             }
         } else {
@@ -115,7 +120,9 @@ impl Engine {
                 // 回过话的屏：以后读不到多半是正在切输入，不按「根本不回话」那样一分钟才问一次
                 let mut answered: HashSet<String> = HashSet::new();
                 let mut darkness = Darkness::default();
-                let mut last_dark: HashSet<String> = HashSet::new();
+                // 每块屏连着几次没回话
+                let mut misses: HashMap<String, u32> = HashMap::new();
+                let mut last_dark: HashMap<String, bool> = HashMap::new();
                 // 平时兜底的下一次读
                 let mut due = Instant::now();
                 let mut idle_prev = p.idle_ms().unwrap_or(0);
@@ -128,7 +135,7 @@ impl Engine {
                         darkness = Darkness::default();
                         if !last_dark.is_empty() {
                             last_dark.clear();
-                            let _ = ev.send(Ev::Cmd(Cmd::Dark(HashSet::new())));
+                            let _ = ev.send(Ev::Cmd(Cmd::Dark(HashMap::new())));
                         }
                         mon.readings.lock().unwrap().clear();
                         std::thread::park();
@@ -182,9 +189,17 @@ impl Engine {
                                 let _ = ev.send(Ev::Cmd(Cmd::Links(links.clone())));
                             }
                         }
-                        let v = crate::monitor::verdict(link, code, e.here, e.away, shared.lock().unwrap().contains(id));
-                        r.here.remove(id);
-                        r.away.remove(id);
+                        let sh = shared.lock().unwrap().contains(id);
+                        let (h, a) = e.usable(link, sh);
+                        let v = crate::monitor::verdict(link, code, h, a, sh);
+                        // 这次没回话：一两次当没读（显示器偶尔不理），先留着上次的结论；
+                        // 连着不回才撤掉（结论没了证据就不再算数，见 shared.rs 规则 4）
+                        let n_miss = if code.is_none() { *misses.entry(id.clone()).and_modify(|n| *n += 1).or_insert(1) } else { misses.remove(id); 0 };
+                        let hold = code.is_none() && n_miss <= GRACE_MISSES;
+                        if !hold {
+                            r.here.remove(id);
+                            r.away.remove(id);
+                        }
                         match v {
                             Some(true) => {
                                 r.here.insert(id.clone());
@@ -223,6 +238,7 @@ impl Engine {
                     }
                     mon.readings.lock().unwrap().retain(|k, _| want.contains(k));
                     darkness.keep(&want);
+                    misses.retain(|k, _| want.contains(k));
                     if darkness.dark != last_dark {
                         last_dark = darkness.dark.clone();
                         let _ = ev.send(Ev::Cmd(Cmd::Dark(last_dark.clone())));
@@ -630,6 +646,8 @@ pub(super) const RETURN_IDLE_MS: u64 = 2000;
 pub(super) const IDLE_CHECK: Duration = Duration::from_millis(500);
 /// 回过话的屏连着这么多次、这么久不回，当显示器关了（关机、待机、没信号）
 pub(super) const DARK_MISSES: u32 = 3;
+/// 没回话的头这么几次，上次的结论先留着
+pub(super) const GRACE_MISSES: u32 = 2;
 /// 连着回过这么多次话，才算稳稳回话的屏
 pub(super) const RELIABLE: u32 = 3;
 pub(super) const DARK_SILENT: Duration = Duration::from_secs(12);
@@ -637,13 +655,20 @@ pub(super) const DARK_SILENT: Duration = Duration::from_secs(12);
 /// 哪些屏的显示器关着 / 待机 / 没信号。只信一直稳稳回话的屏（连着回过 [`RELIABLE`] 次）：
 /// 它读出电源状态不是「开」（VCP 0xD6 = 2–5），或连着 [`DARK_MISSES`] 次、[`DARK_SILENT`] 以上不回话，就当关了；
 /// 一回话 / 读出开着就恢复。时灵时不灵的屏（Mac 经 HDMI 转接芯片接的那种，偶尔回一次）不回话是常态，永远不当关了
+pub(super) fn dark_msg(d: &HashMap<String, bool>) -> Msg {
+    let mut v: Vec<(String, bool)> = d.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    v.sort();
+    Msg::DarkWhy(v)
+}
+
 #[derive(Default)]
 pub(super) struct Darkness {
     streak: HashMap<String, u32>,
     reliable: HashSet<String>,
     /// 稳稳回话的屏从什么时候起不回、连着几次
     pub(super) silent: HashMap<String, (Instant, u32)>,
-    pub(super) dark: HashSet<String>,
+    /// 暗着的屏 → 是不是读出电源关着（true：整块显示器关了；false：只是本机这一路一直不回话）
+    pub(super) dark: HashMap<String, bool>,
 }
 
 impl Darkness {
@@ -675,7 +700,7 @@ impl Darkness {
             self.silent.remove(id);
         }
         if off {
-            self.dark.insert(id.to_string());
+            self.dark.insert(id.to_string(), power.is_some());
         } else if code.is_some() || power.is_some() {
             self.dark.remove(id);
         }
@@ -686,7 +711,7 @@ impl Darkness {
         self.streak.retain(|k, _| w(k));
         self.reliable.retain(|k| w(k));
         self.silent.retain(|k, _| w(k));
-        self.dark.retain(|k| w(k));
+        self.dark.retain(|k, _| w(k));
     }
 }
 
@@ -814,6 +839,24 @@ impl Flap {
 pub(super) struct Inputs {
     pub(super) here: Option<u16>,
     pub(super) away: Option<u16>,
+    /// 这两个编码是有证据时记下的（用户按显示器按钮教的、或读数能确证的那一刻）。
+    /// 旧版本在拿不准时也顺手记过（12-15 LexZeon 把 Mac 的 HDMI 记成了本机这一路）：没有这个标记的，
+    /// 遇到别的电脑也用同类接口接着这块屏时不作数
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) sure: bool,
+}
+
+impl Inputs {
+    /// 判断时能用的「本机这一路」「别的电脑那一路」编码。
+    /// 和本机接口类型对不上的「本机这一路」一定是记错了（比如用户教的时候切到了第三台）；
+    /// 没证据记下的，同类接口有别的电脑也接着时（shared）不用
+    pub(super) fn usable(&self, link: Option<crate::monitor::Link>, shared: bool) -> (Option<u16>, Option<u16>) {
+        if shared && !self.sure {
+            return (None, None);
+        }
+        let fits = |c: u16| link.is_none() || crate::monitor::link_of_code(crate::monitor::active_code(link, c)).is_none_or(|l| Some(l) == link);
+        (self.here.filter(|&c| fits(c)), self.away)
+    }
 }
 
 impl Parked {
@@ -939,7 +982,7 @@ impl Parked {
             }
             // 给回本机的屏：切回本机那一路输入
             for id in restored.iter().chain(new_claims.iter()).filter(|id| !quiet.contains(*id)) {
-                if !switch_here(&*p, id, inp.entry(id.clone()).or_default()) {
+                if !switch_here(&*p, id, inp.entry(id.clone()).or_default(), shared.contains(id)) {
                     learn.push(id.clone());
                 }
             }
@@ -954,23 +997,41 @@ impl Parked {
                 // 换了编号的屏：输入源编码记在原来的编号下，列表里也只留原来那一项
                 let key = alias.get(&d.id).cloned().unwrap_or_else(|| d.id.clone());
                 let e = inp.entry(key).or_default();
+                let link = p.monitor_link(&d.id);
+                let sh = shared.contains(&d.id);
+                let (here, away) = e.usable(link, sh);
                 match p.ddc_input(&d.id) {
-                    Some(c) if Some(c) == e.here => {
-                        if let Some(a) = e.away {
+                    Some(c) if Some(c) == here => {
+                        if let Some(a) = away {
                             p.ddc_set_input(&d.id, a);
                         }
                     }
-                    // 读出来明明在显示本机（按接口能判断）：这是本机这一路，不能当成别的电脑那一路记下
-                    Some(c) if crate::monitor::verdict(p.monitor_link(&d.id), Some(c), None, None, shared.contains(&d.id)) == Some(true) => {
-                        e.here = Some(c);
-                        if e.away == Some(c) {
-                            e.away = None;
+                    // 只在读数能确证的时候记：明明在显示本机 → 本机这一路；明明不是本机 → 别的电脑那一路。拿不准不记
+                    Some(c) => match crate::monitor::verdict(link, Some(c), None, None, sh) {
+                        Some(true) => {
+                            e.here = Some(c);
+                            e.sure = true;
+                            if e.away == Some(c) {
+                                e.away = None;
+                            }
+                            if let Some(a) = e.away {
+                                p.ddc_set_input(&d.id, a);
+                            }
                         }
-                        if let Some(a) = e.away {
-                            p.ddc_set_input(&d.id, a);
+                        Some(false) => {
+                            e.away = Some(c);
+                            if e.here == Some(c) {
+                                e.here = None;
+                            }
                         }
-                    }
-                    Some(c) => e.away = Some(c),
+                        // 说不清：用户刚标「给别的电脑用」，多半已经按按钮切过去了，记成别的电脑那一路（不算有证据；
+                        // 同类接口有别的电脑也接着时不用，见 Inputs::usable）
+                        None => {
+                            if e.here != Some(c) {
+                                e.away = Some(c);
+                            }
+                        }
+                    },
                     None => {}
                 }
                 if !alias.contains_key(&d.id) && !keep.iter().any(|k| k.id == d.id) {
@@ -1008,9 +1069,15 @@ impl Parked {
                 while t.elapsed() < Duration::from_secs(60) {
                     std::thread::sleep(Duration::from_millis(700));
                     match p.ddc_input(&id) {
-                        Some(c) if Some(c) != other => {
+                        // 用户按按钮教的：和本机接口类型对得上才记（切到了第三台就不是本机这一路）
+                        Some(c) if Some(c) != other && crate::monitor::verdict(p.monitor_link(&id), Some(c), None, None, false) != Some(false) => {
                             let mut all = inputs.lock().unwrap();
-                            all.entry(id.clone()).or_default().here = Some(c);
+                            let e = all.entry(id.clone()).or_default();
+                            e.here = Some(c);
+                            e.sure = true;
+                            if e.away == Some(c) {
+                                e.away = None;
+                            }
                             save_inputs(&dir, &all);
                             drop(all);
                             let _ = ev.send(Ev::Cmd(Cmd::InputLearn { display: id.clone(), done: true }));
@@ -1057,17 +1124,20 @@ pub(super) fn save_inputs(dir: &std::path::Path, inp: &HashMap<String, Inputs>) 
 }
 
 /// 让显示器切到本机这一路。返回 false：还不知道本机这一路的编码（读到的就是别的电脑那一路，或者读不到）
-pub(super) fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs) -> bool {
+pub(super) fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs, shared: bool) -> bool {
     let cur = p.ddc_input(id);
-    match (e.here, cur) {
+    let link = p.monitor_link(id);
+    let (here, away) = e.usable(link, shared);
+    match (here, cur) {
         (Some(h), Some(c)) if c != h => {
             p.ddc_set_input(id, h);
             true
         }
         (Some(_), _) => true,
-        // 只有知道别的电脑那一路时，才能断定读到的不是它
-        (None, Some(c)) if e.away.is_some_and(|a| a != c) => {
+        // 读数能确证是本机这一路才记（只凭「和别的电脑那一路不同」不够：可能是第三台）
+        (None, Some(c)) if crate::monitor::verdict(link, Some(c), None, None, shared) == Some(true) && away.is_some_and(|a| a != c) => {
             e.here = Some(c);
+            e.sure = true;
             true
         }
         _ => false,
@@ -1139,7 +1209,7 @@ mod darkness_tests {
         }
         // 电源状态读出软关：马上算关
         d.see("1", Some(0x0F), || Some(4), at(4));
-        assert!(d.dark.contains("1"));
+        assert!(d.dark.contains_key("1"));
         d.see("1", Some(0x0F), || Some(1), at(5));
         assert!(d.dark.is_empty());
         // 不回话：一两次不算，连着 3 次、12 秒以上才算
@@ -1147,7 +1217,7 @@ mod darkness_tests {
         d.see("1", None, || None, at(15));
         assert!(d.dark.is_empty(), "偶尔不回不能当关了");
         d.see("1", None, || None, at(25));
-        assert!(d.dark.contains("1"));
+        assert!(d.dark.contains_key("1"));
         // 又回话了：恢复
         d.see("1", Some(0x0F), || None, at(30));
         assert!(d.dark.is_empty());

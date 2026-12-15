@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 18;
+pub const VERSION: u16 = 19;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -40,6 +40,9 @@ pub const VERSION_PRESENCE: u16 = 16;
 pub const VERSION_LINKS: u16 = 17;
 /// 从这一版起认 Dark（本机哪些屏的显示器关着 / 待机：光标像拔掉一样跳过）和 Look（人刚回到键鼠前：各台看一眼显示器）
 pub const VERSION_DARK: u16 = 18;
+/// 从这一版起发 DarkWhy（带原因：显示器读出电源关着 = 整块显示器关了；只是本机这一路不回话 = 只算本机这份）。
+/// 版本 18 的 Dark 不分原因，收到只当本机那份
+pub const VERSION_DARK_WHY: u16 = 19;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -200,6 +203,11 @@ pub enum Msg {
     /// 人刚回到键鼠前（停了一会儿又动了）：各台马上看一眼显示器（刚才可能按了显示器的按钮切输入、关机）。
     /// 平时不勤问显示器，因为一问很多显示器就把自己的菜单关掉
     Look,
+
+    // —— 版本 19 ——
+    /// 本机哪些屏暗着：(屏 id, off)。off = 显示器读出电源关着 / 待机（整块显示器关了，接在别的电脑上的那份也算）；
+    /// 否则只是本机这一路一直不回话（可能切到了别的输入、线松了），只算本机这份。变了才发
+    DarkWhy(Vec<(String, bool)>),
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

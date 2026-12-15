@@ -322,7 +322,7 @@ enum Cmd {
     /// 读输入源的线程看到本机屏的接口类型（变了才发）
     Links(HashMap<String, crate::monitor::Link>),
     /// 读输入源的线程看到本机哪些屏的显示器关着 / 待机 / 没信号（变了才发）
-    Dark(HashSet<String>),
+    Dark(HashMap<String, bool>),
     /// 人停了一会儿又回到本机键鼠前：读输入源的线程已经看了一眼，再请别的电脑也看一眼
     Looked,
     /// 系统说显示器变了（插拔、分辨率、缩放、排列、睡醒）：马上重新看，不等轮询
@@ -835,7 +835,7 @@ struct Engine {
     /// 本机 / 别的电脑每块屏的接口类型（读输入源的线程读到的；别的电脑发来的 Links）
     my_links: HashMap<String, crate::monitor::Link>,
     /// 各台电脑（本机也在里面）显示器关着 / 待机的屏 id：光标像拔掉一样跳过
-    dark: HashMap<String, HashSet<String>>,
+    dark: HashMap<String, HashMap<String, bool>>,
     /// 上次请别的电脑看一眼显示器（Msg::Look）的时刻
     look_at: Option<Instant>,
     peer_links: HashMap<String, HashMap<String, crate::monitor::Link>>,
@@ -2846,11 +2846,9 @@ impl Engine {
         if conn.version >= crate::proto::VERSION_LINKS && !self.my_links.is_empty() {
             let _ = conn.tx.send(self.links_msg());
         }
-        if conn.version >= crate::proto::VERSION_DARK {
+        if conn.version >= crate::proto::VERSION_DARK_WHY {
             if let Some(d) = self.dark.get(&self.me.id).filter(|d| !d.is_empty()) {
-                let mut v: Vec<String> = d.iter().cloned().collect();
-                v.sort();
-                let _ = conn.tx.send(Msg::Dark(v));
+                let _ = conn.tx.send(displays_impl::dark_msg(d));
             }
         }
         let mut conn = conn;
@@ -3004,9 +3002,17 @@ impl Engine {
                 self.refresh_shared_links();
                 self.refresh_zones();
             }
-            Msg::Dark(d) => self.on_dark(peer.clone(), d.into_iter().collect()),
+            // 版本 18 不分原因：只当它自己那份
+            Msg::Dark(d) => self.on_dark(peer.clone(), d.into_iter().map(|i| (i, false)).collect()),
+            Msg::DarkWhy(d) => self.on_dark(peer.clone(), d.into_iter().collect()),
             Msg::Look => self.on_look(),
-            Msg::Showing { here, away } => self.on_showing(peer.clone(), crate::monitor::Report { here: here.into_iter().collect(), away: away.into_iter().collect() }),
+            Msg::Showing { here, away } => {
+                // 版本 17 以前的电脑只按接口类型判断「在显示我」，不知道别的电脑也用同类接口接着同一块屏（12-15 LexZeon 把
+                // 正在显示 Mac 的 ASUS 判成在显示自己）：它的「在显示我」不作数，「不在显示我」照常（接口类型不同是确证）
+                let old = self.sessions.get(&peer).and_then(|cid| self.conns.get(cid)).is_some_and(|c| c.version < crate::proto::VERSION_LINKS);
+                let here = if old { Vec::new() } else { here };
+                self.on_showing(peer.clone(), crate::monitor::Report { here: here.into_iter().collect(), away: away.into_iter().collect() })
+            }
             Msg::Collab { on, rev } => {
                 if rev > self.collab_rev {
                     self.collab_rev = rev;
