@@ -310,5 +310,10 @@
   "prefKeepAwake": "使っていないパソコンも起こしておく",
   "prefKeepAwakeTip": "どれか 1 台を使っているあいだ、ほかのパソコンは放置で画面が消えたり、スリープやロックしたりしません",
   "prefLockTogether": "一緒にロック",
-  "prefLockTogetherTip": "使っているパソコンをロックすると、ほかのパソコンも一緒にロックされます"
+  "prefLockTogetherTip": "使っているパソコンをロックすると、ほかのパソコンも一緒にロックされます",
+  "skip_locked": "ロック中 · スキップ",
+  "skip_asleep": "スリープ · スキップ",
+  "skip_noControl": "権限なし · スキップ",
+  "linkAway": "{name} は今使えないため、この境界は戻るまで休止します。",
+  "bridgeTip": "{skipped} が不在のため、{a} と {b} を直接つないでいます（モニターを外したときと同じ）。戻れば元の配置に戻ります。"
 }

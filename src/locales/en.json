@@ -310,5 +310,10 @@
   "prefKeepAwake": "Keep the others awake",
   "prefKeepAwakeTip": "While you use one computer, the others don't dim, sleep or lock from being idle",
   "prefLockTogether": "Lock together",
-  "prefLockTogetherTip": "Lock the computer you're using and the others lock too"
+  "prefLockTogetherTip": "Lock the computer you're using and the others lock too",
+  "skip_locked": "Locked · skipped",
+  "skip_asleep": "Sleeping · skipped",
+  "skip_noControl": "No permission · skipped",
+  "linkAway": "{name} can't be used right now, so this edge is idle; it joins again when it's back.",
+  "bridgeTip": "{skipped} is away, so {a} and {b} connect directly, like unplugging a monitor. The arrangement comes back when it returns."
 }

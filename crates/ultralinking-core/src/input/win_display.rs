@@ -6,7 +6,7 @@
 
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
     SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 
@@ -132,11 +132,37 @@ pub fn detach(ids: &[String]) -> Result<(), String> {
     if keep.is_empty() {
         return Err("lastDisplay".into());
     }
+    let mut modes = modes;
+    keep_origin(&keep, &mut modes);
     let r = unsafe { SetDisplayConfig(keep.len() as u32, keep.as_ptr(), modes.len() as u32, modes.as_ptr(), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) };
     if r == 0 {
         Ok(())
     } else {
         Err(format!("SetDisplayConfig {r}"))
+    }
+}
+
+/// 摘掉的是主屏（桌面原点 0,0 那块）时，剩下的屏里得有一块在原点，否则 SetDisplayConfig 不接受：
+/// 把离原点最近的那块挪到原点，其余跟着平移（相对位置不变）
+fn keep_origin(keep: &[DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO]) {
+    let mut idx: Vec<usize> = keep
+        .iter()
+        .map(|p| unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize)
+        .filter(|&i| i < modes.len() && modes[i].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        .collect();
+    idx.sort_unstable();
+    idx.dedup();
+    let pos = |m: &DISPLAYCONFIG_MODE_INFO| unsafe { m.Anonymous.sourceMode.position };
+    if idx.is_empty() || idx.iter().any(|&i| pos(&modes[i]).x == 0 && pos(&modes[i]).y == 0) {
+        return;
+    }
+    let Some(&o) = idx.iter().min_by_key(|&&i| pos(&modes[i]).x.unsigned_abs() as u64 + pos(&modes[i]).y.unsigned_abs() as u64) else { return };
+    let (dx, dy) = (pos(&modes[o]).x, pos(&modes[o]).y);
+    for &i in &idx {
+        unsafe {
+            modes[i].Anonymous.sourceMode.position.x -= dx;
+            modes[i].Anonymous.sourceMode.position.y -= dy;
+        }
     }
 }
 
@@ -210,9 +236,27 @@ pub fn set_input(id: &str, code: u16) -> bool {
 // 「仅消息」窗口（收不到广播），所以建一个从不显示的普通顶层窗口。
 
 static DISPLAY_CHANGED: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+/// 系统要睡（true）/ 醒来（false）：同一个窗口收 WM_POWERBROADCAST（顶层窗口都会收到）
+static SLEEP_CHANGED: std::sync::OnceLock<std::sync::Arc<dyn Fn(bool) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// 登记睡眠通知（窗口由 [`watch`] 建；它没建起来时收不到，靠断线兜底）
+pub fn watch_sleep(changed: std::sync::Arc<dyn Fn(bool) + Send + Sync>) {
+    let _ = SLEEP_CHANGED.set(changed);
+}
 
 unsafe extern "system" fn watch_proc(h: windows_sys::Win32::Foundation::HWND, msg: u32, w: windows_sys::Win32::Foundation::WPARAM, l: LPARAM) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if msg == WM_POWERBROADCAST {
+        // PBT_APMSUSPEND = 4：几秒内就睡；PBT_APMRESUMESUSPEND = 7 / PBT_APMRESUMEAUTOMATIC = 0x12：醒了
+        let asleep = match w as u32 {
+            4 => Some(true),
+            7 | 0x12 => Some(false),
+            _ => None,
+        };
+        if let (Some(a), Some(f)) = (asleep, SLEEP_CHANGED.get()) {
+            f(a);
+        }
+    }
     let hit = match msg {
         WM_DISPLAYCHANGE | WM_DPICHANGED => true,
         // 改缩放、任务栏挪屏都会改工作区

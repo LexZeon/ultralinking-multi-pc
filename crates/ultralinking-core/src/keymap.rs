@@ -66,6 +66,8 @@ pub const L_CTRL: u16 = 0xE0;
 pub const L_SHIFT: u16 = 0xE1;
 pub const L_ALT: u16 = 0xE2;
 pub const L_GUI: u16 = 0xE3;
+/// 字母 L（Win+L 锁屏）
+pub const L_KEY: u16 = 0x0F;
 pub const R_CTRL: u16 = 0xE4;
 pub const R_SHIFT: u16 = 0xE5;
 pub const R_ALT: u16 = 0xE6;

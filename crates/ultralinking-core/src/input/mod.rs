@@ -170,6 +170,8 @@ pub trait Platform: Send + Sync + 'static {
     }
     /// 请系统在显示器变化时（插拔、分辨率、缩放、排列、睡醒）调 changed。可能在任意线程、一次变化调好几次。
     /// 返回 false：这个系统不会通知，只能轮询
+    /// 系统要睡眠（true）/ 醒来（false）时调用 changed。Windows 收 WM_POWERBROADCAST；不支持的系统什么也不做
+    fn watch_sleep(&self, _changed: Arc<dyn Fn(bool) + Send + Sync>) {}
     fn watch_displays(&self, _changed: Arc<dyn Fn() + Send + Sync>) -> bool {
         false
     }
@@ -223,12 +225,18 @@ struct Held {
     down: HashSet<u16>,
     /// 交出控制时就按着的：它们松开的事件要还给本机，不然本机会以为一直按着
     pass_up: HashSet<u16>,
+    /// 物理松开时吞掉的键（已经代为松开过）
+    swallow: HashSet<u16>,
 }
 
 /// 钩子诊断（`ultralinking status` 里的 hook）：钩子真的收到键了吗、急停有没有在拦
 /// 本机真鼠标（不是注入的）上次动的时刻（进程启动后的毫秒，0 = 没动过）：
 /// 被控时系统光标对不上注入位置，只有本机的人刚动过鼠标才以系统光标为准；否则只是系统处理落后，不拽回
 pub static LOCAL_MOVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 键鼠交出期间，本机光标被系统重新跟鼠标关联（Mac）、动了，钩子已经当场冻住的次数：
+/// 这时键鼠照常只给别的电脑，不是本机的人在本机用，引擎不要因此收回
+pub static GRAB_DRIFTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 pub fn mono_ms() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
@@ -499,6 +507,14 @@ impl Hub {
     }
 
     /// 交出控制时就按着的这个鼠标键，松开时也交给对方（拖着文件过去了：在那边放下），不还给本机
+    /// 这个键在本机已经代为松开了：物理松开时吞掉，本机、别的电脑都不再给
+    pub fn swallow_up(&self, b: u8) {
+        let code = BUTTON_BASE + b as u16;
+        let mut h = self.held.lock().unwrap();
+        h.pass_up.remove(&code);
+        h.swallow.insert(code);
+    }
+
     pub fn adopt_button(&self, b: u8) {
         self.held.lock().unwrap().pass_up.remove(&(BUTTON_BASE + b as u16));
     }
@@ -731,8 +747,12 @@ impl Hub {
         let mut h = self.held.lock().unwrap();
         if down {
             h.down.insert(code);
+            h.swallow.remove(&code);
         } else {
             h.down.remove(&code);
+            if h.swallow.remove(&code) {
+                return true;
+            }
         }
         KEYS_SEEN.fetch_add(1, Ordering::Relaxed);
         if down && code == keymap::ESC {
@@ -1042,6 +1062,11 @@ impl Injector {
         self.p.inject_wheel(dx, dy);
     }
 
+    /// 这个键现在被注入按着
+    pub fn holds(&self, hid: u16) -> bool {
+        self.keys.contains(&hid)
+    }
+
     pub fn key(&mut self, hid: u16, down: bool) {
         if down {
             self.keys.insert(hid);
@@ -1118,7 +1143,7 @@ mod tests {
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.5)]));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into(), via: vec![] }]);
         // 交出前按着 Shift
         assert!(!hub.on_key(keymap::L_SHIFT, true));
         assert!(!hub.on_motion(1900, 500, 5.0, 0.0));
@@ -1152,7 +1177,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
         *hub.displays_at.lock().unwrap() = None;
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "mac".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "mac".into(), via: vec![] }]);
         hub.set_switch(SwitchCfg { edge: crate::switch::EdgeMode::Double, ..Default::default() });
         for i in 0..10 {
             assert!(!hub.on_motion(-8 - i, 500, -8.0, 0.0), "一直推着不该过去（第 {i} 下）");
@@ -1173,8 +1198,8 @@ mod tests {
         hub.set_displays(vec![disp("a", 1920, 1080, 0, 0, 1.0), disp("b", 1920, 1080, 1920, 0, 1.0)]);
         *hub.displays_at.lock().unwrap() = None;
         hub.set_zones(vec![
-            Zone { display: "a".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "pc2".into() },
-            Zone { display: "b".into(), side: Side::Right, from: 0, to: 1080, at: 3839, target_dev: "pc3".into() },
+            Zone { display: "a".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "pc2".into(), via: vec![] },
+            Zone { display: "b".into(), side: Side::Right, from: 0, to: 1080, at: 3839, target_dev: "pc3".into(), via: vec![] },
         ]);
         v.fullscreen.store(true, Ordering::Relaxed);
         assert!(!hub.on_motion(0, 500, -8.0, 0.0));
@@ -1190,7 +1215,7 @@ mod tests {
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into(), via: vec![] }]);
         assert!(hub.on_motion(1919, 500, 8.0, 0.0));
         assert!(hub.grabbed());
         drop(rx);
@@ -1222,7 +1247,7 @@ mod tests {
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "pc2".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "pc2".into(), via: vec![] }]);
         v.fullscreen.store(true, Ordering::Relaxed);
         assert!(!hub.on_motion(1919, 500, 8.0, 0.0));
         assert!(!hub.grabbed());
@@ -1240,7 +1265,7 @@ mod tests {
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into(), via: vec![] }]);
         v.cursor_locked.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(!hub.on_motion(1919, 500, 8.0, 0.0), "游戏里不该交出去，事件照常给游戏");
         assert!(!hub.grabbed());
@@ -1257,7 +1282,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
         hub.set_displays(vec![disp("main", 1920, 1080, 0, 0, 1.0)]);
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into(), via: vec![] }]);
         hub.set_displays(vec![disp("main", 1920, 1080, 0, 0, 1.0), disp("pa279", 3840, 2160, 1920, 0, 1.5)]);
         assert!(!hub.on_motion(1919, 500, 8.0, 0.0));
         assert!(!hub.grabbed());
@@ -1287,7 +1312,7 @@ mod tests {
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0), disp("ext", 2560, 1440, 1920, 0, 1.0)]));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = Hub::new(v.clone(), tx);
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "mac".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Left, from: 0, to: 1080, at: 0, target_dev: "mac".into(), via: vec![] }]);
         // 没标记时照常进右边的屏
         assert!(!hub.on_motion(1925, 500, 10.0, 0.0));
         hub.set_away(HashSet::from(["ext".to_string()]));
@@ -1299,7 +1324,7 @@ mod tests {
         // 主屏内照常
         assert!(!hub.on_motion(1000, 500, 5.0, 0.0));
         // 主屏右边要是通往别的电脑，挡住的那一下就交出去
-        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "pc2".into() }]);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "pc2".into(), via: vec![] }]);
         assert!(hub.on_motion(1930, 300, 12.0, 0.0));
         assert!(hub.grabbed());
         assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "main".into(), side: Side::Right, x: 1919, y: 300 });

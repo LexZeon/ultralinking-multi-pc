@@ -1472,6 +1472,85 @@ async fn keep_awake_and_lock_together() {
     b.h.shutdown();
 }
 
+/// 像拔掉一块显示器：A | B | C 一字排开，B 锁屏、要睡、断线时 A 和 C 临时接上，B 回来后恢复原样；
+/// 光标正在 B 上时 B 锁了，键鼠回到 A
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_or_gone_computer_is_skipped() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = node("A", tmpdir("ska"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("skb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let c = node("C", tmpdir("skc"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    introduce(&b, &c);
+    for (n, ids) in [(&a, [&bid, &cid]), (&b, [&aid, &cid]), (&c, [&aid, &bid])] {
+        until("全部连上", || ids.iter().all(|id| online(n, id))).await;
+    }
+    a.h.set_collab(true);
+    a.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":1920,"y":0},{"id":cid,"x":3840,"y":0}],"links":{"disabled":[]}}));
+    for n in [&b, &c] {
+        until("排列同步、协同开", || n.h.layout().is_some_and(|l| l["devices"][2]["x"] == 3840) && n.h.status().collab).await;
+    }
+    let right_of_a = |n: &Node| n.h.edges().iter().find(|e| e["side"] == "right").map(|e| (e["to_dev"].as_str().unwrap_or("").to_string(), e["via"].as_array().map(|v| v.len()).unwrap_or(0)));
+    let left_of_c = |n: &Node| n.h.edges().iter().find(|e| e["side"] == "left").map(|e| e["to_dev"].as_str().unwrap_or("").to_string());
+    until("A 右边是 B", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 锁屏：A 右边直接接 C，C 左边直接接 A ——
+    b.v.locked.store(true, Relaxed);
+    until("A 跳过 B 接 C", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    until("C 跳过 B 接 A", || left_of_c(&c) == Some(aid.clone())).await;
+    assert_eq!(a.h.devices().iter().find(|d| d.id == bid).unwrap().absent, Some("locked"));
+    assert_eq!(a.h.status().skip["skipped"][0]["why"], "locked");
+    let hub = a.v.hub().unwrap();
+    a.v.set_cursor(1919, 500);
+    assert!(hub.on_motion(1919, 500, 5.0, 0.0), "推右边过去");
+    until("光标直接到了 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    assert!(b.h.status().controlled_by.is_none(), "锁着的 B 没被进入");
+    // 在 C 上往左推：回到 A（跳过 B）
+    hub.on_motion(0, 0, -5000.0, 0.0);
+    until("从 C 往左直接回 A", || !hub.grabbed() && c.h.status().controlled_by.is_none()).await;
+    assert!(b.h.status().controlled_by.is_none());
+
+    // —— B 解锁：恢复原样 ——
+    b.v.locked.store(false, Relaxed);
+    until("A 右边又是 B", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+    until("C 左边又是 B", || left_of_c(&c) == Some(bid.clone())).await;
+
+    // —— 光标在 B 上时 B 锁了：回到 A ——
+    a.v.set_cursor(1919, 500);
+    assert!(hub.on_motion(1919, 500, 5.0, 0.0));
+    until("到 B", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    b.v.locked.store(true, Relaxed);
+    until("B 锁了，键鼠回 A", || !hub.grabbed() && a.h.status().focus.is_none()).await;
+    until("B 不再被控", || b.h.status().controlled_by.is_none()).await;
+    b.v.locked.store(false, Relaxed);
+    until("B 解锁", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 系统说要睡了：马上跳过（不等连接断）；醒来恢复 ——
+    b.v.system_sleep(true);
+    let t = Instant::now();
+    until("要睡的 B 被跳过", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    assert!(t.elapsed() < Duration::from_millis(600), "睡眠通知要立刻生效：{:?}", t.elapsed());
+    assert_eq!(a.h.devices().iter().find(|d| d.id == bid).unwrap().absent, Some("asleep"));
+    b.v.system_sleep(false);
+    until("醒了恢复", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 上的辅助功能权限被关了（Mac）：没法被操控，跳过；给回来恢复 ——
+    b.v.trusted.store(false, Relaxed);
+    until("没权限的 B 被跳过", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    assert_eq!(a.h.devices().iter().find(|d| d.id == bid).unwrap().absent, Some("noControl"));
+    b.v.trusted.store(true, Relaxed);
+    until("权限回来恢复", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 退出（断线）：跳过 ——
+    b.h.shutdown();
+    until("B 退出后 A 接 C", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    until("C 也接 A", || left_of_c(&c) == Some(aid.clone())).await;
+    a.h.shutdown();
+    c.h.shutdown();
+}
+
 /// 一启动就知道有接着但没启用的屏（不用等系统通知或兜底轮询）
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_monitor_known_at_start() {
@@ -1534,4 +1613,374 @@ async fn idle_monitor_wakes_when_switched_here() {
     assert!(t.elapsed() < Duration::from_millis(2500), "太慢：{:?}", t.elapsed());
     w.h.shutdown();
     m.h.shutdown();
+}
+
+/// 摘屏失败（Windows 正忙着改显示设置、或摘的是主屏）不能就此放弃：过几秒自己再试
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_park_retries_after_failure() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("pr-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("pr-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    w.v.detach_fail.store(1, std::sync::atomic::Ordering::Relaxed);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    until("第一次失败了", || w.v.detach_fail.load(std::sync::atomic::Ordering::Relaxed) == 0).await;
+    assert_eq!(w.v.displays().len(), 2);
+    let t = Instant::now();
+    until("几秒后再试成功", || w.v.displays().len() == 1).await;
+    assert!(t.elapsed() < Duration::from_secs(8), "重试太慢：{:?}", t.elapsed());
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// 让 Windows 摘掉外星人的 Mac 掉线了（退出软件、睡眠）：显示器还在显示 Mac，Windows 不能把它接回来（光标会跑丢）。
+/// 显示器真的切到 Windows 时（Windows 收到信号自己启用、读出在显示本机）就照用，不再摘
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_parked_stays_parked_when_peer_goes_away() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("hold-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("hold-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    until("Windows 自动摘掉外星人", || w.v.displays().len() == 1).await;
+    m.h.shutdown();
+    let mid = m.h.status().id;
+    until("Mac 掉线", || w.h.devices().into_iter().find(|d| d.id == mid).is_some_and(|d| !d.online)).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(w.v.displays().len(), 1, "Mac 掉线后外星人不能自己接回来");
+    // 显示器切到 Windows：Windows 收到信号自己启用了它，读出在显示本机
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x1111);
+    w.v.set_displays(vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(w.v.displays().len(), 2, "显示器在显示本机时不能再摘");
+    w.h.shutdown();
+}
+
+/// 外星人指定「仅 Mac」：Windows 摘掉它。用户亲手按显示器按钮切回 Windows（Windows 自己启用、读出在显示本机）：
+/// 听显示器的，不再摘；用户又切回 Mac（读出切走了）：照指定再摘
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_monitor_follows_hand_switch() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("pin-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("pin-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
+        "away":[format!("{wid}/DISPLAY6")], "pinned":{"aw2726dl": mid}}));
+    until("照指定摘掉", || w.v.displays().len() == 1).await;
+    // 用户亲手切回 Windows
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x1111);
+    w.v.set_displays(vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(w.v.displays().len(), 2, "用户切回本机的屏不能再摘");
+    assert_eq!(w.v.inputs.lock().unwrap().get("DISPLAY6").copied(), Some(0x1111), "不能把输入切走");
+    // 用户又切回 Mac
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    until("又照指定摘掉", || w.v.displays().len() == 1).await;
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// Mac 键盘操作 Windows：⌘ 当 Ctrl（复制粘贴），Mac 的 Control 当 Win（Control+P 投屏），
+/// 单按一下 ⌘ = 按一下 Win（开始菜单），Win+L 直接锁屏（系统不让模拟）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mac_keyboard_reaches_the_windows_key() {
+    let a = node_os("A", tmpdir("mwa"), vec![disp("1", 1512, 982, 0, 0, 1.0)], "macos").await;
+    let b = node("B", tmpdir("mwb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let bid = b.h.status().id;
+    introduce(&a, &b);
+    until("A 发现 B", || a.h.found().iter().any(|f| f.id == bid)).await;
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+    let hub = a.v.hub().expect("A 的钩子");
+    until("A 的边生效", || {
+        hub.on_motion(1511, 500, 4.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被 A 控制", || b.h.status().controlled_by.is_some()).await;
+    let keys = |b: &Node| b.v.log().into_iter().filter(|e| matches!(e, Injected::Key { .. })).collect::<Vec<_>>();
+    let k = |hid: u16, down: bool| Injected::Key { hid, down };
+
+    // Control+P → Win+P
+    b.v.clear_log();
+    for (h, d) in [(0xE0, true), (0x13, true), (0x13, false), (0xE0, false)] {
+        hub.on_key(h, d);
+    }
+    until("B 收到 Win+P", || keys(&b).len() >= 4).await;
+    assert_eq!(keys(&b), vec![k(0xE3, true), k(0x13, true), k(0x13, false), k(0xE3, false)]);
+
+    // ⌘C → Ctrl+C，后面不多按 Win
+    b.v.clear_log();
+    for (h, d) in [(0xE3, true), (0x06, true), (0x06, false), (0xE3, false)] {
+        hub.on_key(h, d);
+    }
+    until("B 收到 Ctrl+C", || keys(&b).len() >= 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(keys(&b), vec![k(0xE0, true), k(0x06, true), k(0x06, false), k(0xE0, false)]);
+
+    // 单按 ⌘ → Ctrl 按下松开，再按一下 Win
+    b.v.clear_log();
+    hub.on_key(0xE3, true);
+    hub.on_key(0xE3, false);
+    until("B 收到 Win", || keys(&b).len() >= 4).await;
+    assert_eq!(keys(&b), vec![k(0xE0, true), k(0xE0, false), k(0xE3, true), k(0xE3, false)]);
+
+    // Control+L → 锁屏，L 不注入
+    b.v.clear_log();
+    for (h, d) in [(0xE0, true), (0x0F, true), (0x0F, false), (0xE0, false)] {
+        hub.on_key(h, d);
+    }
+    until("B 锁屏", || b.v.screen_locked()).await;
+    until("Win 松开", || keys(&b).contains(&k(0xE3, false))).await;
+    assert!(!keys(&b).iter().any(|e| matches!(e, Injected::Key { hid: 0x0F, .. })), "{:?}", keys(&b));
+}
+
+/// 外星人指定「仅 Mac」，Windows 上没启用（「仅电脑屏幕」）。用户把显示器切到 Windows：Mac 读出切走了，
+/// Windows 照样启用它（不然这块屏就黑着），读出在显示本机就照用，不按指定摘掉
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_idle_monitor_wakes_when_switched_here() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node_idle("W", tmpdir("pwake-w"), vec![named("DISPLAY1", "Display 1", 0)], "AW2726DL").await;
+    let m = node_os("M", tmpdir("pwake-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.links.lock().unwrap().insert("X".into(), Link::Hdmi);
+    // 和真机一样：Windows 这一路刚启用时读不到显示器
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
+        "away":[format!("{wid}/X")], "pinned":{"aw2726dl": mid}}));
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(w.v.displays().len(), 1);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    until("Windows 启用外星人", || w.v.displays().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(w.v.displays().len(), 2, "本机读不到时，Mac 读出切走了也算在显示本机，不能按指定摘掉");
+    w.v.inputs.lock().unwrap().insert("X".into(), 0x1111);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(w.v.displays().len(), 2, "在显示本机的屏不能按指定摘掉");
+    // 用户切回 Mac：Windows 这边一时读不到（显示器不理不在显示的那一路），Mac 读出在显示 Mac，照指定摘掉
+    w.v.inputs.lock().unwrap().remove("X");
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    let t = Instant::now();
+    until("切回 Mac 后摘掉", || w.v.displays().len() == 1).await;
+    assert!(t.elapsed() < Duration::from_millis(3000), "摘得太慢：{:?}", t.elapsed());
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// 外星人指定「仅 Mac」、Windows 已经摘掉了它（摘掉的屏 Windows 不会因为来了信号就自己启用，本机也读不到）。
+/// 用户把显示器切到 Windows：Mac 读出切走了，Windows 就把它接回来；切回 Mac 再照指定摘掉
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_parked_monitor_comes_back_when_switched_here() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("ppark-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("ppark-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
+        "away":[format!("{wid}/DISPLAY6")], "pinned":{"aw2726dl": mid}}));
+    until("照指定摘掉", || w.v.displays().len() == 1).await;
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    let t = Instant::now();
+    until("Mac 读出切走了，Windows 接回来", || w.v.displays().len() == 2).await;
+    assert!(t.elapsed() < Duration::from_millis(3000), "太慢：{:?}", t.elapsed());
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    until("切回 Mac 后又摘掉", || w.v.displays().len() == 1).await;
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// Windows 只能「全部扩展」：外星人切过来时启用它，但同样接着没启用、正在显示 Mac 的 ASUS 不能跟着被启用
+#[tokio::test(flavor = "multi_thread")]
+async fn waking_one_monitor_leaves_the_others_idle() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node_idle("W", tmpdir("one-w"), vec![named("DISPLAY1", "Display 1", 0)], "AW2726DL").await;
+    w.v.idle.lock().unwrap().push(named("Y", "ASUS PA279", 0));
+    let m = node_os("M", tmpdir("one-m"), vec![named("4", "AW2726DL", 0), named("5", "ASUS PA279", 2560)], "macos").await;
+    m.v.links.lock().unwrap().insert("4".into(), ultralinking_core::monitor::Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    until("只启用外星人", || {
+        let names: Vec<String> = w.v.displays().iter().map(|d| d.name.clone()).collect();
+        names.contains(&"AW2726DL".to_string()) && !names.contains(&"ASUS PA279".to_string())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!w.v.displays().iter().any(|d| d.name == "ASUS PA279"), "ASUS 不能被顺带启用");
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// A 的鼠标在 B 上拖着窗口（左键按着，不是文件）推回 A：B 只查一次是不是拖文件（每查一次卡主循环），
+/// 在屏边就地松开左键（窗口停在屏边，不粘着光标），键鼠回 A；A 物理松开左键时 B 不会再收到一次松开
+#[tokio::test(flavor = "multi_thread")]
+async fn window_drag_across_edge_releases_once_at_edge() {
+    let a = node("A", tmpdir("wda"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("wdb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 被 A 控制", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    ha.on_motion(0, 0, 200.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(ha.on_button(0, true), "按下交给 B");
+    until("B 按下左键", || b.v.log().contains(&Injected::Button { b: 0, down: true })).await;
+    b.v.clear_log();
+    // 往左拖回 A，多推几下
+    until("键鼠回 A", || {
+        ha.on_motion(0, 0, -80.0, 0.0);
+        a.h.status().focus.is_none()
+    })
+    .await;
+    until("B 在屏边松开左键", || b.v.log().contains(&Injected::Button { b: 0, down: false })).await;
+    let probes = b.h.status().drag.iter().filter(|s| s.contains("probe found no file drag")).count();
+    assert_eq!(probes, 1, "同一次按住只查一次：{:?}", b.h.status().drag);
+    let ups = b.v.log().iter().filter(|e| **e == Injected::Button { b: 0, down: false }).count();
+    ha.on_button(0, false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ups2 = b.v.log().iter().filter(|e| **e == Injected::Button { b: 0, down: false }).count();
+    assert_eq!(ups, ups2, "物理松开不再给 B");
+}
+
+/// 自动摘掉的屏：让它摘的那台电脑还在线，但读数一时读不出来（读不出≠切走了）——不能接回来，
+/// 不然读数一闪就摘一次接一次，桌面来回重排（TD 上 ASUS 每 5 分钟翻一轮）。那台亲自读出切走了才接回
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_parked_stays_parked_when_peer_reading_drops_out() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("blip-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("blip-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    until("Windows 自动摘掉外星人", || w.v.displays().len() == 1).await;
+    // Mac 一时读不出
+    m.v.inputs.lock().unwrap().remove("4");
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(w.v.displays().len(), 1, "Mac 读不出不等于切走了，不能接回来");
+    // Mac 亲自读出切走了（在显示 HDMI 那一路）
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    let t = Instant::now();
+    while w.v.displays().len() != 2 && t.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("接回用了 {:?}", t.elapsed());
+    assert_eq!(w.v.displays().len(), 2, "Mac 读出切走后接回来");
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// 别的电脑对共享显示器的「在显示我」读数一闪而过（Mac 经转接芯片读 ASUS 偶尔冒一下）：不能据此摘掉本机正在用的那份。
+/// 连着报够 3 秒才摘
+#[tokio::test(flavor = "multi_thread")]
+async fn brief_here_blip_from_peer_does_not_park() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("blip2-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]).await;
+    let m = node_os("M", tmpdir("blip2-m"), vec![named("5", "ASUS PA279", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    m.v.links.lock().unwrap().insert("5".into(), Link::Hdmi);
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x0F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Mac 读出一下「在显示我」（HDMI-1 = 0x11），2 秒后又读出在显示别的（DP）
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x11);
+    let watch = |ms: u64| {
+        let v = w.v.clone();
+        async move {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                assert_eq!(v.displays().len(), 2, "一闪而过的读数不能摘本机的屏");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    watch(2000).await;
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x0F);
+    watch(4000).await;
+    // 一直读得出在显示 Mac：照常摘
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x11);
+    let t = Instant::now();
+    while w.v.displays().len() != 1 && t.elapsed() < Duration::from_secs(25) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(w.v.displays().len(), 1, "连着报够了就摘");
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// 一块显示器接三台电脑：L（Windows，HDMI-2）、M（Mac，HDMI-1）、T（Windows，DP）。
+/// 显示器在显示 L（输入源 0x12）：M 读到的是「HDMI」，但 L 也走 HDMI，分不清是哪一路，不能说在显示 M；
+/// T 读到不是 DP，肯定不是 T。所以 L 那份照用，不能被摘；T 那份是「在显示别的电脑」
+#[tokio::test(flavor = "multi_thread")]
+async fn three_computers_share_one_monitor_same_interface_is_not_proof() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let l = node("L", tmpdir("tri-l"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]).await;
+    let m = node_os("M", tmpdir("tri-m"), vec![named("1", "Built-in Retina Display", 0), named("5", "ASUS PA279", 1512)], "macos").await;
+    let t = node("T", tmpdir("tri-t"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY5", "ASUS PA279", 1920)]).await;
+    use ultralinking_core::monitor::Link;
+    l.v.links.lock().unwrap().insert("DISPLAY2".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("5".into(), Link::Hdmi);
+    t.v.links.lock().unwrap().insert("DISPLAY5".into(), Link::Dp);
+    // 显示器在显示 L：能读的两台读到 0x12（L 自己读不出）
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x12);
+    t.v.inputs.lock().unwrap().insert("DISPLAY5".into(), 0x12);
+    pair(&l, &m).await;
+    pair(&l, &t).await;
+    let (mid, tid) = (m.h.status().id, t.h.status().id);
+    until("M 和 T 互相认识并连上", || m.h.devices().iter().any(|d| d.id == tid && d.online)).await;
+    l.h.set_collab(true);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(8) {
+        assert_eq!(l.v.displays().len(), 2, "M 只知道是 HDMI、分不清是不是自己：不能摘 L 那份");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = mid;
+    l.h.shutdown();
+    m.h.shutdown();
+    t.h.shutdown();
 }

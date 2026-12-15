@@ -125,6 +125,11 @@ impl Engine {
         }
     }
 
+    /// 本机锁着屏（上一次每秒检查的结果）
+    pub(super) fn power_locked(&self) -> bool {
+        self.power.locked
+    }
+
     /// 本机此刻算不算有人在用（上一次每秒检查的结果）
     pub(super) fn power_using(&self) -> bool {
         self.power.said.is_some()

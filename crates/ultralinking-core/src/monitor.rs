@@ -48,7 +48,11 @@ pub fn active_code(link: Option<Link>, code: u16) -> u16 {
 
 /// 这块屏此刻在显示本机吗？None = 不知道。
 /// here / away：用户切换时记下的「本机这一路」「别的电脑那一路」编码
-pub fn verdict(link: Option<Link>, code: Option<u16>, here: Option<u16>, away: Option<u16>) -> Option<bool> {
+///
+/// shared：还有别的电脑用同一种接口接着这块显示器（比如两台都走 HDMI，一台接 HDMI-1、一台接 HDMI-2）。
+/// 这时读到「HDMI」只说明是这两台之一，不能说是本机；读到别的接口才能肯定不是本机。
+/// 记住过的编码、和高字节标明「问它的那一路」的编码都精确到口，不受影响
+pub fn verdict(link: Option<Link>, code: Option<u16>, here: Option<u16>, away: Option<u16>, shared: bool) -> Option<bool> {
     let raw = code?;
     // 记下的编码是原样读到的值，先按原样比
     if here == Some(raw) {
@@ -58,8 +62,50 @@ pub fn verdict(link: Option<Link>, code: Option<u16>, here: Option<u16>, away: O
         return Some(false);
     }
     let code = active_code(link, raw);
+    if code != raw {
+        // 高字节 = 问它的那一路（精确到口），低字节 = 现在显示的那一路
+        return Some(code == raw >> 8);
+    }
     let (mine, now) = (link?, link_of_code(code)?);
-    Some(mine == now)
+    if mine != now {
+        return Some(false);
+    }
+    (!shared).then_some(true)
+}
+
+pub fn link_name(l: Link) -> &'static str {
+    match l {
+        Link::Vga => "vga",
+        Link::Dvi => "dvi",
+        Link::Dp => "dp",
+        Link::Hdmi => "hdmi",
+    }
+}
+
+pub fn link_from_name(s: &str) -> Option<Link> {
+    match s {
+        "vga" => Some(Link::Vga),
+        "dvi" => Some(Link::Dvi),
+        "dp" => Some(Link::Dp),
+        "hdmi" => Some(Link::Hdmi),
+        _ => None,
+    }
+}
+
+/// 本机哪些屏「接口类型不唯一」：在线的别的电脑上有同一块显示器（同型号、每台只一块），而且用同一种接口接着
+pub fn shared_links(mine: &[Display], my_links: &HashMap<String, Link>, peers: &[(&[Display], &HashMap<String, Link>)]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for d in mine {
+        let Some(l) = my_links.get(&d.id) else { continue };
+        let clash = peers.iter().any(|(ds, links)| {
+            let twins: Vec<&Display> = ds.iter().filter(|t| same_monitor(&t.name, &d.name)).collect();
+            matches!(twins.as_slice(), [t] if links.get(&t.id) == Some(l))
+        });
+        if clash {
+            out.insert(d.id.clone());
+        }
+    }
+    out
 }
 
 /// 每台电脑报告的结果：哪些屏在显示自己、哪些在显示别人
@@ -120,22 +166,29 @@ mod tests {
     #[test]
     fn verdicts() {
         // True_Dragon 用 DP 接 ASUS，ASUS 读到 HDMI-1：在显示别的电脑
-        assert_eq!(verdict(Some(Link::Dp), Some(0x11), None, None), Some(false));
-        assert_eq!(verdict(Some(Link::Hdmi), Some(0x11), None, None), Some(true));
-        assert_eq!(verdict(Some(Link::Dp), None, None, None), None);
-        assert_eq!(verdict(None, Some(0x11), None, None), None);
-        assert_eq!(verdict(Some(Link::Dp), Some(0x1B), None, None), None);
+        assert_eq!(verdict(Some(Link::Dp), Some(0x11), None, None, false), Some(false));
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x11), None, None, false), Some(true));
+        assert_eq!(verdict(Some(Link::Dp), None, None, None, false), None);
+        assert_eq!(verdict(None, Some(0x11), None, None, false), None);
+        assert_eq!(verdict(Some(Link::Dp), Some(0x1B), None, None, false), None);
         // 记下的编码优先（两路都是 DP 时只能靠它）
-        assert_eq!(verdict(Some(Link::Dp), Some(0x10), Some(0x0F), Some(0x10)), Some(false));
-        assert_eq!(verdict(Some(Link::Dp), Some(0x0F), Some(0x0F), Some(0x10)), Some(true));
+        assert_eq!(verdict(Some(Link::Dp), Some(0x10), Some(0x0F), Some(0x10), false), Some(false));
+        assert_eq!(verdict(Some(Link::Dp), Some(0x0F), Some(0x0F), Some(0x10), false), Some(true));
         // 外星人：高字节是问它的那一路，低字节才是现在显示的
-        assert_eq!(verdict(Some(Link::Dp), Some(0x0F0F), None, None), Some(true));
-        assert_eq!(verdict(Some(Link::Dp), Some(0x0F11), None, None), Some(false));
-        assert_eq!(verdict(Some(Link::Hdmi), Some(0x1111), None, None), Some(true));
-        assert_eq!(verdict(Some(Link::Hdmi), Some(0x110F), None, None), Some(false));
+        assert_eq!(verdict(Some(Link::Dp), Some(0x0F0F), None, None, false), Some(true));
+        assert_eq!(verdict(Some(Link::Dp), Some(0x0F11), None, None, false), Some(false));
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x1111), None, None, false), Some(true));
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x110F), None, None, false), Some(false));
         // 高字节不是本机这一路：看不懂，不猜
-        assert_eq!(verdict(Some(Link::Dp), Some(0x1111), None, None), None);
-        assert_eq!(verdict(Some(Link::Hdmi), Some(0x0311), None, None), None);
+        assert_eq!(verdict(Some(Link::Dp), Some(0x1111), None, None, false), None);
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x0311), None, None, false), None);
+        // 两台都用 HDMI 接（一台 HDMI-1、一台 HDMI-2）：读到 HDMI 不能说是本机；读到 DP 肯定不是本机
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x12), None, None, true), None);
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x0F), None, None, true), Some(false));
+        // 记住过的编码、高字节标明问它那一路的编码精确到口，照样算
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x12), Some(0x12), None, true), Some(true));
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x1111), None, None, true), Some(true));
+        assert_eq!(verdict(Some(Link::Hdmi), Some(0x1112), None, None, true), Some(false));
     }
 
     #[test]
@@ -152,5 +205,20 @@ mod tests {
         let e = elsewhere(&devs, &reports);
         assert_eq!(e, HashSet::from(["td/DISPLAY5".to_string()]));
         assert_eq!(shared_candidates(&td, &[mac.as_slice()]), vec!["DISPLAY6".to_string(), "DISPLAY5".to_string()]);
+    }
+
+    #[test]
+    fn shared_links_finds_same_interface_on_another_computer() {
+        let d = |id: &str, name: &str| Display { id: id.into(), name: name.into(), width: 1, height: 1, x: 0, y: 0, physical_mm: [0, 0], scale: 1.0 };
+        let mine = vec![d("DISPLAY2", "ASUS PA279"), d("DISPLAY1", "Display 1")];
+        let my_links = HashMap::from([("DISPLAY2".to_string(), Link::Hdmi), ("DISPLAY1".to_string(), Link::Hdmi)]);
+        let mac = vec![d("5", "ASUS PA279")];
+        let td = vec![d("DISPLAY5", "ASUS PA279")];
+        let mac_links = HashMap::from([("5".to_string(), Link::Hdmi)]);
+        let td_links = HashMap::from([("DISPLAY5".to_string(), Link::Dp)]);
+        assert_eq!(shared_links(&mine, &my_links, &[(&mac, &mac_links), (&td, &td_links)]), HashSet::from(["DISPLAY2".to_string()]));
+        assert!(shared_links(&mine, &my_links, &[(&td, &td_links)]).is_empty());
+        // 不知道对方用什么接口（老版本）：照旧
+        assert!(shared_links(&mine, &my_links, &[(&mac, &HashMap::new())]).is_empty());
     }
 }

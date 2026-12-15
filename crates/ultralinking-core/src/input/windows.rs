@@ -467,6 +467,10 @@ impl Platform for Win {
         super::win_display::link(id)
     }
 
+    fn watch_sleep(&self, changed: Arc<dyn Fn(bool) + Send + Sync>) {
+        super::win_display::watch_sleep(changed)
+    }
+
     fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
         super::win_display::watch(changed)
     }
