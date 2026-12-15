@@ -7,3 +7,4 @@ This project contains no code from the following projects; it only drew on their
 - Oink (https://github.com/oinkvm/oink): peer-to-peer cross-computer keyboard and mouse sharing.
 - apple-design-skill (https://github.com/dickwu/apple-design-skill): Apple HIG and Liquid Glass guidance.
 - glisse (https://github.com/0kzh/glisse): Liquid Glass on the web.
+- MonitorControl (https://github.com/MonitorControl/MonitorControl) and m1ddc (https://github.com/waydabber/m1ddc): how to talk DDC/CI to external monitors on Apple silicon Macs.

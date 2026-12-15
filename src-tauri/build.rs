@@ -1,6 +1,8 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    // 发布流程里的版本标签（v0.1.0-build.68），给 `ultralinking version` 用
+    println!("cargo:rerun-if-env-changed=REL_TAG");
     embed_locales();
     tauri_build::build()
 }

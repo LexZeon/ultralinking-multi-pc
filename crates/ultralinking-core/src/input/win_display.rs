@@ -6,20 +6,24 @@
 
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY,
     SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 
 fn active() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    query(QDC_ONLY_ACTIVE_PATHS)
+}
+
+fn query(flags: u32) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     unsafe {
         for _ in 0..3 {
             let (mut np, mut nm) = (0u32, 0u32);
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != 0 {
+            if GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) != 0 {
                 return None;
             }
             let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![std::mem::zeroed(); np as usize];
             let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![std::mem::zeroed(); nm as usize];
-            let r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut());
+            let r = QueryDisplayConfig(flags, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut());
             // 122 = ERROR_INSUFFICIENT_BUFFER：两次调用之间显示器变了，重来
             if r == 122 {
                 continue;
@@ -67,6 +71,51 @@ fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     }
 }
 
+/// 本机用什么接口接这块屏（CCD 的 outputTechnology）。USB-C 走 DP 时显示器那边常是各家自定的编码，
+/// 照样报 Dp，读到的编码不认就当不知道
+pub fn link(id: &str) -> Option<crate::monitor::Link> {
+    let (paths, _) = active()?;
+    let p = paths.iter().find(|p| source_id(p).as_deref() == Some(id))?;
+    link_of_tech(p.targetInfo.outputTechnology)
+}
+
+fn link_of_tech(t: i32) -> Option<crate::monitor::Link> {
+    use crate::monitor::Link;
+    match t {
+        0 => Some(Link::Vga),
+        4 => Some(Link::Dvi),
+        5 => Some(Link::Hdmi),
+        10 | 19 => Some(Link::Dp),
+        _ => None,
+    }
+}
+
+/// 线接着、却没启用的显示器（「仅电脑屏幕」、在显示设置里断开的）：系统列出了这个显示器
+/// （targetAvailable），但没有一条启用的路径通到它。按显卡 + 目标编号去重
+pub fn idle() -> Vec<super::IdleMonitor> {
+    let Some((all, _)) = query(QDC_ALL_PATHS) else { return vec![] };
+    let key = |p: &DISPLAYCONFIG_PATH_INFO| (p.targetInfo.adapterId.LowPart, p.targetInfo.adapterId.HighPart, p.targetInfo.id);
+    // 1 = DISPLAYCONFIG_PATH_ACTIVE
+    let on: Vec<_> = all.iter().filter(|p| p.flags & 1 != 0).map(key).collect();
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for p in all.iter().filter(|p| p.targetInfo.targetAvailable != 0) {
+        let k = key(p);
+        if on.contains(&k) || seen.contains(&k) {
+            continue;
+        }
+        seen.push(k);
+        // 0x80000000 = 内屏（笔记本合上盖子等）：不算可以启用的外接屏
+        if p.targetInfo.outputTechnology == i32::MIN {
+            continue;
+        }
+        if let Some(name) = target_name(p) {
+            out.push(super::IdleMonitor { name, link: link_of_tech(p.targetInfo.outputTechnology) });
+        }
+    }
+    out
+}
+
 /// GDI 名字 → 显示器型号名
 pub fn friendly_names() -> Vec<(String, String)> {
     let Some((paths, _)) = active() else { return vec![] };
@@ -83,11 +132,37 @@ pub fn detach(ids: &[String]) -> Result<(), String> {
     if keep.is_empty() {
         return Err("lastDisplay".into());
     }
+    let mut modes = modes;
+    keep_origin(&keep, &mut modes);
     let r = unsafe { SetDisplayConfig(keep.len() as u32, keep.as_ptr(), modes.len() as u32, modes.as_ptr(), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) };
     if r == 0 {
         Ok(())
     } else {
         Err(format!("SetDisplayConfig {r}"))
+    }
+}
+
+/// 摘掉的是主屏（桌面原点 0,0 那块）时，剩下的屏里得有一块在原点，否则 SetDisplayConfig 不接受：
+/// 把离原点最近的那块挪到原点，其余跟着平移（相对位置不变）
+fn keep_origin(keep: &[DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO]) {
+    let mut idx: Vec<usize> = keep
+        .iter()
+        .map(|p| unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize)
+        .filter(|&i| i < modes.len() && modes[i].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        .collect();
+    idx.sort_unstable();
+    idx.dedup();
+    let pos = |m: &DISPLAYCONFIG_MODE_INFO| unsafe { m.Anonymous.sourceMode.position };
+    if idx.is_empty() || idx.iter().any(|&i| pos(&modes[i]).x == 0 && pos(&modes[i]).y == 0) {
+        return;
+    }
+    let Some(&o) = idx.iter().min_by_key(|&&i| pos(&modes[i]).x.unsigned_abs() as u64 + pos(&modes[i]).y.unsigned_abs() as u64) else { return };
+    let (dx, dy) = (pos(&modes[o]).x, pos(&modes[o]).y);
+    for &i in &idx {
+        unsafe {
+            modes[i].Anonymous.sourceMode.position.x -= dx;
+            modes[i].Anonymous.sourceMode.position.y -= dy;
+        }
     }
 }
 
@@ -152,4 +227,84 @@ pub fn get_input(id: &str) -> Option<u16> {
 
 pub fn set_input(id: &str, code: u16) -> bool {
     with_physical(id, |h| unsafe { (SetVCPFeature(h, VCP_INPUT, code as u32) != 0).then_some(()) }).is_some()
+}
+
+// —— 显示器变化的系统通知 ——
+//
+// 插拔、改分辨率、改缩放、改排列、显示器睡醒时 Windows 会给顶层窗口广播 WM_DISPLAYCHANGE / WM_SETTINGCHANGE，
+// 显示器设备出现或消失还会发 WM_DEVICECHANGE（要先登记关心显示器这一类设备）。只收广播的窗口不能是
+// 「仅消息」窗口（收不到广播），所以建一个从不显示的普通顶层窗口。
+
+static DISPLAY_CHANGED: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+/// 系统要睡（true）/ 醒来（false）：同一个窗口收 WM_POWERBROADCAST（顶层窗口都会收到）
+static SLEEP_CHANGED: std::sync::OnceLock<std::sync::Arc<dyn Fn(bool) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// 登记睡眠通知（窗口由 [`watch`] 建；它没建起来时收不到，靠断线兜底）
+pub fn watch_sleep(changed: std::sync::Arc<dyn Fn(bool) + Send + Sync>) {
+    let _ = SLEEP_CHANGED.set(changed);
+}
+
+unsafe extern "system" fn watch_proc(h: windows_sys::Win32::Foundation::HWND, msg: u32, w: windows_sys::Win32::Foundation::WPARAM, l: LPARAM) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if msg == WM_POWERBROADCAST {
+        // PBT_APMSUSPEND = 4：几秒内就睡；PBT_APMRESUMESUSPEND = 7 / PBT_APMRESUMEAUTOMATIC = 0x12：醒了
+        let asleep = match w as u32 {
+            4 => Some(true),
+            7 | 0x12 => Some(false),
+            _ => None,
+        };
+        if let (Some(a), Some(f)) = (asleep, SLEEP_CHANGED.get()) {
+            f(a);
+        }
+    }
+    let hit = match msg {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => true,
+        // 改缩放、任务栏挪屏都会改工作区
+        WM_SETTINGCHANGE => w as u32 == SPI_SETWORKAREA || w == 0,
+        WM_DEVICECHANGE => matches!(w as u32, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE),
+        _ => false,
+    };
+    if hit {
+        if let Some(f) = DISPLAY_CHANGED.get() {
+            f();
+        }
+    }
+    DefWindowProcW(h, msg, w, l)
+}
+
+/// 开始收显示器变化的通知（只开一次）
+pub fn watch(changed: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if DISPLAY_CHANGED.set(changed).is_err() {
+        return true;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("ulpc-display-watch".into()).spawn(move || unsafe {
+        let class: Vec<u16> = "UltraLinkingDisplayWatch\0".encode_utf16().collect();
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(watch_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
+        if hwnd.is_null() {
+            let _ = tx.send(false);
+            return;
+        }
+        // 显示器这一类设备接口 {E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}
+        let mut filter: DEV_BROADCAST_DEVICEINTERFACE_W = std::mem::zeroed();
+        filter.dbcc_size = std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
+        filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        filter.dbcc_classguid = windows_sys::core::GUID::from_u128(0xE6F07B5F_EE97_4A90_B076_33F57BF4EAA7);
+        RegisterDeviceNotificationW(hwnd, &filter as *const _ as *const _, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let _ = tx.send(true);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    spawned.is_ok() && rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false)
 }

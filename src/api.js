@@ -10,11 +10,11 @@ const MOCK_DEVICES = [
     { id: "main", name: "DELL U2723QE", width: 2560, height: 1440, x: 0, y: 0, physicalMm: [597, 336] },
     { id: "side", name: "竖屏", width: 1080, height: 1920, x: -1080, y: -240, physicalMm: [336, 597] },
   ] },
-  { id: "macbook", name: "MacBook Pro", os: "macos", online: true, local: false, displays: [
+  { id: "macbook", name: "MacBook Pro", os: "macos", online: true, local: false, link: "bluetooth", displays: [
     { id: "builtin", name: "内建显示器", width: 1512, height: 982, x: 0, y: 0, physicalMm: [302, 196] },
     { id: "studio", name: "Studio Display", width: 2560, height: 1440, x: -524, y: -1440, physicalMm: [597, 336] },
   ] },
-  { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, displays: [
+  { id: "imac", name: "客厅 iMac", os: "macos", online: true, local: false, link: "lan", backup: true, displays: [
     { id: "builtin", name: "内建显示器", width: 2240, height: 1260, x: 0, y: 0, physicalMm: [522, 294] },
   ] },
   { id: "travel", name: "出差笔记本", os: "windows", online: false, local: false, lastSeen: Date.now() - 3 * 3600e3, displays: [
@@ -37,7 +37,14 @@ export async function listDevices() {
   // 性能测试用：?stress=30 生成 30 台各带 1~3 块屏的电脑
   const n = Number(new URLSearchParams(location.search).get("stress"));
   if (n > 0) return stressDevices(n);
-  return structuredClone(MOCK_DEVICES);
+  const list = structuredClone(MOCK_DEVICES);
+  // 预览「暂时不在被跳过」：?absent=macbook:locked
+  for (const kv of (new URLSearchParams(location.search).get("absent") ?? "").split(",").filter(Boolean)) {
+    const [id, why] = kv.split(":");
+    const d = list.find((x) => x.id === id);
+    if (d) d.absent = why || "locked";
+  }
+  return list;
 }
 
 function stressDevices(n) {
@@ -109,10 +116,12 @@ export async function setLanguage(lang) {
 // 所有电脑共用的偏好（语言、边框）：在一台上改，其他电脑跟着变
 export async function sharedPrefs() {
   if (inTauri) return (await tauri.core.invoke("shared_prefs")) ?? {};
-  return {};
+  try { return JSON.parse(store.get("ul.prefs") ?? "{}"); } catch { return {}; }
 }
 export async function setSharedPref(key, value) {
   if (inTauri) return tauri.core.invoke("set_shared_pref", { key, value });
+  const p = await sharedPrefs();
+  store.set("ul.prefs", JSON.stringify({ ...p, [key]: value }));
 }
 export function onPrefsChanged(cb) {
   if (inTauri) tauri.event.listen("prefs-changed", (e) => cb(e.payload ?? {}));
@@ -121,7 +130,7 @@ export function onPrefsChanged(cb) {
 // —— 真实连接（核心库）——
 // 浏览器预览里用一台假的「附近的电脑」演示配对流程
 
-const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }];
+const PREVIEW_FOUND = [{ id: "nearby", name: "Studio-PC", os: "windows" }, { id: "car", name: "车上的 Surface", os: "windows", bluetooth: true }];
 const engineListeners = [];
 const emitPreview = (n) => setTimeout(() => engineListeners.forEach((cb) => cb(n)), 500);
 
@@ -138,7 +147,7 @@ export async function foundDevices() {
 
 export async function engineStatus() {
   if (inTauri) return tauri.core.invoke("engine_status");
-  return { collab: store.get(KEY_MODE) === "1", permission: true, input: true, focus: null, controlledBy: null };
+  return { collab: store.get(KEY_MODE) === "1", permission: true, input: true, focus: null, controlledBy: null, locked: previewLocked };
 }
 
 export async function pairStart(id) {
@@ -160,11 +169,22 @@ export async function pairCancel() {
   if (inTauri) return tauri.core.invoke("pair_cancel");
 }
 
+export async function enableIdleMonitors() {
+  if (inTauri) return tauri.core.invoke("enable_idle_monitors");
+}
+
 export async function forgetDevice(id) {
   if (inTauri) return tauri.core.invoke("forget_device", { id });
   const i = MOCK_DEVICES.findIndex((d) => d.id === id);
   if (i >= 0) MOCK_DEVICES.splice(i, 1);
   emitPreview({ type: "devices" });
+}
+
+// 把光标锁在它此刻所在的电脑上（推到屏边不走）/ 放开
+let previewLocked = false;
+export async function setLock(on) {
+  if (inTauri) return tauri.core.invoke("set_lock", { on });
+  previewLocked = on;
 }
 
 // 地图总览：键鼠直接交给这台电脑（不要求挨着）
@@ -190,6 +210,66 @@ export async function requestPerm(dev, kind) {
 }
 export async function refreshPerms() {
   if (inTauri) return tauri.core.invoke("refresh_perms");
+}
+// AI 助手：本机装了哪些、接没接；接入 / 断开（写它们的 MCP 配置）
+const MOCK_AI = {
+  command: "C:\\Users\\you\\AppData\\Local\\UltraLinking Multi PC\\ultralinking.exe",
+  args: ["mcp"],
+  clients: [
+    { id: "claude-desktop", name: "Claude Desktop", installed: true, connected: false },
+    { id: "claude-code", name: "Claude Code", installed: true, connected: true },
+    { id: "cursor", name: "Cursor", installed: true, connected: false },
+    { id: "windsurf", name: "Windsurf", installed: false, connected: false },
+    { id: "codex", name: "Codex", installed: false, connected: false },
+    { id: "gemini", name: "Gemini CLI", installed: false, connected: false },
+    { id: "vscode", name: "VS Code (Copilot)", installed: false, connected: false },
+  ],
+};
+export async function aiClients() {
+  if (inTauri) return tauri.core.invoke("ai_clients");
+  return structuredClone(MOCK_AI);
+}
+export async function aiConnect(ids, on) {
+  if (inTauri) return tauri.core.invoke("ai_connect", { ids, on });
+  for (const c of MOCK_AI.clients) if (ids.includes(c.id)) c.connected = on;
+  return { ok: true, results: ids.map((id) => ({ id, ok: true, changed: true })) };
+}
+// AI 助手经由本机看、操作别的电脑：授权（off / view / control）和记录
+const MOCK_AGENT = {
+  ok: true,
+  all: "off",
+  untilMs: null,
+  devices: [
+    { id: "me", name: "This PC", local: true, online: true, level: "off" },
+    { id: "mac", name: "Mac Studio", local: false, online: true, level: "off" },
+  ],
+};
+export async function agentAccess() {
+  if (inTauri) return tauri.core.invoke("agent_access");
+  return structuredClone(MOCK_AGENT);
+}
+export async function agentAllow(id, level, hours = null) {
+  if (inTauri) return tauri.core.invoke("agent_allow", { id, level, hours });
+  if (id === "all") {
+    MOCK_AGENT.all = level;
+    for (const d of MOCK_AGENT.devices) d.level = level;
+  } else MOCK_AGENT.devices.find((d) => d.id === id).level = level;
+  if (hours !== null) MOCK_AGENT.untilMs = hours > 0 ? Date.now() + hours * 3600e3 : null;
+  return structuredClone(MOCK_AGENT);
+}
+export async function agentLog(n = 6) {
+  if (inTauri) return tauri.core.invoke("agent_log", { n });
+  return { ok: true, log: [{ t: Date.now() - 60e3, act: "click", name: "Mac Studio" }, { t: Date.now() - 64e3, act: "screenshot", name: "Mac Studio" }] };
+}
+// 开机自动运行：null = 不支持（浏览器预览、开发版）
+export async function getAutostart() {
+  if (inTauri) return tauri.core.invoke("get_autostart");
+  return store.get("ul.autostart") !== "0";
+}
+export async function setAutostart(on) {
+  if (inTauri) return tauri.core.invoke("set_autostart", { on });
+  store.set("ul.autostart", on ? "1" : "0");
+  return on;
 }
 export async function finishOnboarding() {
   if (inTauri) return tauri.core.invoke("finish_onboarding");
@@ -240,6 +320,15 @@ export async function getBorderPref() {
 export async function setBorderPref(on) {
   if (inTauri) return tauri.core.invoke("set_border_pref", { on });
   store.set("ul.border", on ? "1" : "0");
+}
+// 玩游戏时也能从屏边切走（只存本机，默认关）
+export async function getGameEdge() {
+  if (inTauri) return tauri.core.invoke("get_game_edge");
+  return store.get("ul.gameEdge") === "1";
+}
+export async function setGameEdge(on) {
+  if (inTauri) return tauri.core.invoke("set_game_edge", { on });
+  store.set("ul.gameEdge", on ? "1" : "0");
 }
 export async function relaunch() {
   if (inTauri) return tauri.core.invoke("relaunch");
@@ -303,4 +392,19 @@ async function fakeDesktop(d, s, want, cursor) {
   g.font = `200 ${6 * u}px -apple-system, Segoe UI, sans-serif`;
   g.fillText(now.toLocaleTimeString(), 6 * u, (s.height / u - 6) * u);
   return c.convertToBlob({ type: "image/jpeg", quality: 0.8 });
+}
+
+// 总览：把文件放到那台电脑某块屏的 (nx, ny) 处
+export async function dropFiles(dev, display, nx, ny, paths) {
+  if (inTauri) return tauri.core.invoke("drop_files", { dev, display, nx, ny, paths });
+  return { ok: false, error: "preview" };
+}
+// 总览：截那台电脑这块屏放进本机剪贴板
+export async function shotToClipboard(dev, display) {
+  if (inTauri) return tauri.core.invoke("shot_to_clipboard", { dev, display });
+  await new Promise((r) => setTimeout(r, 600));
+  return { ok: true, width: 3840, height: 2160 };
+}
+export async function cancelTransfer(id) {
+  if (inTauri) return tauri.core.invoke("cancel_transfer", { id });
 }

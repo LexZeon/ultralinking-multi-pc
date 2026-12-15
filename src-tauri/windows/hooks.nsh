@@ -4,3 +4,8 @@
   nsExec::Exec '"$INSTDIR\ultralinking.exe" firewall setup'
   Pop $0
 !macroend
+
+; 卸载时去掉开机自动运行（程序里默认打开的那一项）
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "UltraLinking Multi PC"
+!macroend
