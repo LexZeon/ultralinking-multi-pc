@@ -67,6 +67,8 @@ pub struct Rect {
     /// 用户标了「这块屏现在给别的电脑用」（比如显示器切到了另一台电脑的输入）：
     /// 它还占着排列里的位置，但不和任何屏相通，光标也不会进去
     pub away: bool,
+    /// 确知这块屏此刻在显示它这台电脑（读到的输入源、或用户指定给这台）。同一块显示器叠着几份时，光标交给这份
+    pub shows: bool,
 }
 
 /// 排列 v3 的单位：1 = 0.25 毫米。数值大小和像素差不多，面板的缩放手感不变。
@@ -303,6 +305,7 @@ impl World {
                     nw: s.width.max(1) as i64,
                     nh: s.height.max(1) as i64,
                     away: away.contains(&format!("{}/{}", d.id, s.id)),
+                    shows: false,
                 });
             }
         }
@@ -354,7 +357,16 @@ impl World {
         // 同一块显示器接在本机和别的电脑上（排列里两份叠在一起）：本机那份没给别人用时，光标走本机自己的那份，
         // 不交给别的电脑上的那份（那份多半没在显示那台，光标会被那台夹到别的屏上，看着像跳到了最左边）
         out.retain(|r| !self.mine_too(&a.dev, r.to));
+        // 一块显示器叠着几份都能去：确知它在显示哪台，就只交给那份
+        let known: Vec<&Rect> = out.iter().map(|r| r.to).filter(|t| t.shows).collect();
+        out.retain(|r| r.to.shows || !known.iter().any(|k| self.same_stack(k, r.to)));
         out
+    }
+
+    /// a、b 是同一块显示器在两台电脑上的两份（同型号、排列里叠在一起）
+    fn same_stack(&self, a: &Rect, b: &Rect) -> bool {
+        let overlap = (a.x + a.w).min(b.x + b.w) > a.x.max(b.x) && (a.y + a.h).min(b.y + b.h) > a.y.max(b.y);
+        a.dev != b.dev && overlap && matches!((self.names.get(&a.key()), self.names.get(&b.key())), (Some(x), Some(y)) if same_monitor(x, y))
     }
 
     /// b（别的电脑的屏）是不是本机 dev 也接着、而且本机这份没标给别人用的同一块显示器
@@ -606,6 +618,23 @@ mod tests {
         // Mac 这份 ASUS 标给了 TD（away）：外星人右边就交给 TD 那份
         let w = shared_world(json!(["td/DISPLAY6", "mac/5"]));
         assert_eq!(w.cross("mac", "3", Side::Right, 2559, 500, &all).map(|l| (l.dev, l.display)), Some(("td".into(), "DISPLAY5".into())));
+    }
+
+    #[test]
+    fn stacked_copies_route_to_the_one_showing() {
+        // LexZeon 左边贴着 ASUS（Mac、TD 两份叠着）：确知在显示 TD，就交给 TD；在显示 Mac，就交给 Mac
+        let all = |_: &str| true;
+        for who in ["td", "mac"] {
+            let mut w = shared_world(json!(["td/DISPLAY6"]));
+            for r in w.rects.iter_mut().filter(|r| r.dev == who && (r.display == "DISPLAY5" || r.display == "5")) {
+                r.shows = true;
+            }
+            let z: Vec<String> = w.zones("lex", &all).into_iter().filter(|z| z.side == Side::Left).map(|z| z.target_dev).collect();
+            assert_eq!(z, vec![who.to_string()], "在显示 {who}");
+        }
+        // 不知道在显示谁：两份都在（照旧）
+        let w = shared_world(json!(["td/DISPLAY6"]));
+        assert_eq!(w.zones("lex", &all).into_iter().filter(|z| z.side == Side::Left).count(), 2);
     }
 
     #[test]

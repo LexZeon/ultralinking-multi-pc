@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 17;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -35,6 +35,9 @@ pub const VERSION_CLIP: u16 = 13;
 pub const VERSION_POWER: u16 = 15;
 /// 从这一版起认 Presence：锁屏、睡眠、没法被操控的电脑告诉别人，光标像拔掉一块显示器那样跳过它
 pub const VERSION_PRESENCE: u16 = 16;
+/// 从这一版起发 Links：本机每块屏用什么接口接的（hdmi/dp/dvi/vga）。同一块显示器接在几台电脑上时，
+/// 几台用同一种接口就分不清输入源编码指的是谁，只按接口类型不能下结论
+pub const VERSION_LINKS: u16 = 17;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -185,6 +188,9 @@ pub enum Msg {
 
     // —— 版本 16：这台暂时不能用（锁屏、要睡了、没法被操控）：光标跳过它，左右两边临时接上 ——
     Presence(Presence),
+
+    // —— 版本 17：本机各块屏的接口类型（屏 id，接口名），变了才发 ——
+    Links(Vec<(String, String)>),
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

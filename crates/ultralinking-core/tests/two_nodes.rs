@@ -1952,3 +1952,35 @@ async fn brief_here_blip_from_peer_does_not_park() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// 一块显示器接三台电脑：L（Windows，HDMI-2）、M（Mac，HDMI-1）、T（Windows，DP）。
+/// 显示器在显示 L（输入源 0x12）：M 读到的是「HDMI」，但 L 也走 HDMI，分不清是哪一路，不能说在显示 M；
+/// T 读到不是 DP，肯定不是 T。所以 L 那份照用，不能被摘；T 那份是「在显示别的电脑」
+#[tokio::test(flavor = "multi_thread")]
+async fn three_computers_share_one_monitor_same_interface_is_not_proof() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let l = node("L", tmpdir("tri-l"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]).await;
+    let m = node_os("M", tmpdir("tri-m"), vec![named("1", "Built-in Retina Display", 0), named("5", "ASUS PA279", 1512)], "macos").await;
+    let t = node("T", tmpdir("tri-t"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY5", "ASUS PA279", 1920)]).await;
+    use ultralinking_core::monitor::Link;
+    l.v.links.lock().unwrap().insert("DISPLAY2".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("5".into(), Link::Hdmi);
+    t.v.links.lock().unwrap().insert("DISPLAY5".into(), Link::Dp);
+    // 显示器在显示 L：能读的两台读到 0x12（L 自己读不出）
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x12);
+    t.v.inputs.lock().unwrap().insert("DISPLAY5".into(), 0x12);
+    pair(&l, &m).await;
+    pair(&l, &t).await;
+    let (mid, tid) = (m.h.status().id, t.h.status().id);
+    until("M 和 T 互相认识并连上", || m.h.devices().iter().any(|d| d.id == tid && d.online)).await;
+    l.h.set_collab(true);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(8) {
+        assert_eq!(l.v.displays().len(), 2, "M 只知道是 HDMI、分不清是不是自己：不能摘 L 那份");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = mid;
+    l.h.shutdown();
+    m.h.shutdown();
+    t.h.shutdown();
+}

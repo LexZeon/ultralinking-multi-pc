@@ -442,11 +442,11 @@ function build() {
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
-    const twin = twinOf(r); // 同一块显示器在另一台电脑上的那份（叠在它下面）
+    const twins = copiesOf(r); // 同一块显示器在别的电脑上的那几份（叠在它下面）
     const inch = inches(s);
     const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) && !shows ? " · " + t("awayTag") : ""}${twin && !isOff(r) ? " · " + t("twinAlso", { name: devices[devIndex(twin.dev)].name }) : ""}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) && !shows ? " · " + t("awayTag") : ""}${twins.length && !isOff(r) ? " · " + t("twinAlso", { name: twins.map((x) => devices[devIndex(x.dev)].name).join("、") }) : ""}`;
     el.querySelector(".meta").title = el.querySelector(".meta").textContent; // 屏小被截断时，悬停看全
     // 左上角：「这块屏现在给别的电脑用」开关（显示器切到了另一台电脑的输入）
     const ab = document.createElement("button");
@@ -721,7 +721,7 @@ function startDrag(e, r) {
   const whole = e.altKey || u !== r.dev;
   const base = whole ? rects.filter((x) => unit(x) === u) : [r];
   // 同一块显示器接在两台电脑上（已经分清给谁用了）：两份叠在一起，一起挪
-  const group = [...base, ...base.map(twinOf).filter((t) => t && !base.includes(t))];
+  const group = [...new Set([...base, ...base.flatMap(copiesOf)])];
   const others = rects.filter((x) => !group.includes(x));
   const gEls = group.map((g) => els.get(g.id));
   els.forEach((m, id) => m.classList.toggle("selected", selected.has(rects.find((x) => x.id === id)?.dev)));
@@ -1159,34 +1159,30 @@ function showsElsewhere(d, s) {
   return who.length === 1 ? who[0].name : true;
 }
 
-// 另一台电脑上同一块显示器的那份（每台各只有一块这个型号时才认），而且已经分清了现在给谁用
-// （一边标了「给别的电脑用」或自动认出来了）。这样的两份在排列里叠在同一个位置
-function twinOf(r) {
-  const d = devices[devIndex(r.dev)];
-  const s = d?.displays[r.di];
-  if (!s) return null;
-  for (const [a, b] of sharedMonitors()) {
-    const [me, other] = a.id === r.id ? [a, b] : b.id === r.id ? [b, a] : [null, null];
-    if (!me) continue;
-    if (sharedMonitors().filter(([x, y]) => [x.id, y.id].includes(me.id) || [x.id, y.id].includes(other.id)).length !== 1) return null;
-    const t = rects.find((x) => x.id === other.id);
-    if (t && (isOff(r) !== isOff(t))) return t;
-  }
-  return null;
+// 同一块显示器在别的电脑上的那几份（每台各只有一块这个型号时才认；接几台都一样）。
+// 真实世界里就是同一块屏：排列里所有份叠在同一个位置、一起挪，正在用的那份画在最上面
+function copiesOf(r) {
+  const g = monitorGroups().find((g) => g.copies.some((c) => c.id === r.id));
+  if (!g) return [];
+  return g.copies.filter((c) => c.id !== r.id).map((c) => rects.find((x) => x.id === c.id)).filter(Boolean);
 }
 
-// 分清了给谁用的同一块显示器，两份放到同一个位置（真实世界里本来就是同一块）。
 // 放到哪份的位置：没和别的屏叠着、贴着别的电脑的屏多的那份（用户当初认真摆过的那份），一样就按电脑顺序
 function alignTwins() {
-  const score = (r, t) =>
-    -1000 * rects.filter((o) => o !== r && o !== t && !isOff(o) && overlaps(r, o)).length +
-    rects.filter((o) => o !== r && o !== t && o.dev !== r.dev && !isOff(o) && touches(r, o)).length;
+  const score = (r, group) =>
+    -1000 * rects.filter((o) => !group.includes(o) && !isOff(o) && overlaps(r, o)).length +
+    rects.filter((o) => !group.includes(o) && o.dev !== r.dev && !isOff(o) && touches(r, o)).length;
+  const done = new Set();
   for (const r of rects) {
-    const t = twinOf(r);
-    if (!t || rects.indexOf(t) < rects.indexOf(r)) continue;
-    if (r.x === t.x && r.y === t.y && r.w === t.w && r.h === t.h) continue;
-    const [from, to] = score(t, r) > score(r, t) ? [t, r] : [r, t];
-    Object.assign(to, { x: from.x, y: from.y, w: from.w, h: from.h });
+    if (done.has(r)) continue;
+    const others = copiesOf(r);
+    if (!others.length) continue;
+    const group = [r, ...others];
+    group.forEach((g) => done.add(g));
+    let from = group[0];
+    for (const g of group) if (score(g, group) > score(from, group)) from = g;
+    for (const to of group)
+      if (to !== from && !(to.x === from.x && to.y === from.y && to.w === from.w && to.h === from.h)) Object.assign(to, { x: from.x, y: from.y, w: from.w, h: from.h });
   }
 }
 
@@ -1195,18 +1191,6 @@ const touches = (a, b) => {
   const h = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
   return ((a.x + a.w === b.x || b.x + b.w === a.x) && v > 0) || ((a.y + a.h === b.y || b.y + b.h === a.y) && h > 0);
 };
-
-function sharedMonitors() {
-  const out = [];
-  const all = devices.flatMap((d) => d.displays.map((s) => ({ id: `${d.id}/${s.id}`, dev: d, s })));
-  for (let i = 0; i < all.length; i++)
-    for (let j = i + 1; j < all.length; j++) {
-      const a = all[i];
-      const b = all[j];
-      if (a.dev.id !== b.dev.id && sameMonitor(a.s.name, b.s.name)) out.push([a, b]);
-    }
-  return out;
-}
 
 // —— 显示器给谁用 ——
 // 同一块显示器接在几台电脑上（每台各一份）。每块可以设成「自动」或「仅某台电脑」：

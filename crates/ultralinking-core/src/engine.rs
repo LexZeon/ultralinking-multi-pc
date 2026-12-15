@@ -306,6 +306,8 @@ enum Cmd {
     InputLearn { display: String, done: bool },
     /// 本机读显示器输入源的结果变了（见 monitor.rs）
     Showing(crate::monitor::Report),
+    /// 读输入源的线程看到本机屏的接口类型（变了才发）
+    Links(HashMap<String, crate::monitor::Link>),
     /// 系统说显示器变了（插拔、分辨率、缩放、排列、睡醒）：马上重新看，不等轮询
     DisplaysChanged,
     /// 后台线程读完了显示器：结果、谁要的、花了多少毫秒
@@ -807,6 +809,9 @@ struct Engine {
     auto_hold: Mutex<HashMap<String, String>>,
     /// 别的电脑报「这块显示器在显示我」从什么时候起一直这么报（"电脑/屏"）。读数一闪而过的（读不准的屏）不拿来摘本机的屏
     here_since: HashMap<String, Instant>,
+    /// 本机 / 别的电脑每块屏的接口类型（读输入源的线程读到的；别的电脑发来的 Links）
+    my_links: HashMap<String, crate::monitor::Link>,
+    peer_links: HashMap<String, HashMap<String, crate::monitor::Link>>,
     /// 指定给别的电脑、却被用户亲手切回本机的屏（照用，不摘）
     pin_state: Mutex<PinState>,
     /// 到时候再算一遍边和摘屏（等读显示器的结果）
@@ -1175,6 +1180,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         park_retry: None,
         auto_hold: Mutex::default(),
         here_since: HashMap::new(),
+        my_links: HashMap::new(),
+        peer_links: HashMap::new(),
         pin_state: Mutex::default(),
         zones_recheck: Mutex::default(),
         hub_real: real0.clone(),
@@ -1826,10 +1833,17 @@ impl Engine {
     fn world(&self) -> World {
         let mut w = World::new(&self.layout, &self.device_infos());
         let away = self.elsewhere();
+        let pins: Vec<(String, String)> =
+            self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+        let infos = self.device_infos();
+        let name = |dev: &str, id: &str| infos.iter().find(|d| d.id == dev).and_then(|d| d.displays.iter().find(|s| s.id == id)).map(|s| s.name.clone()).unwrap_or_default();
         for r in w.rects.iter_mut() {
             if away.contains(&format!("{}/{}", r.dev, r.display)) {
                 r.away = true;
             }
+            let n = name(&r.dev, &r.display);
+            let pinned_here = pins.iter().any(|(k, dev)| *dev == r.dev && crate::geometry::same_monitor(k, &n));
+            r.shows = pinned_here || self.showing.get(&r.dev).is_some_and(|s| s.here.contains(&r.display));
         }
         w
     }
@@ -1866,11 +1880,13 @@ impl Engine {
             return;
         }
         let (ids, p, ev, inputs, mon) = (self.monitor_ids.clone(), self.cfg.platform.clone(), self.ev_tx.clone(), self.parked.inputs.clone(), self.mon.clone());
+        let shared = self.parked.shared_links.clone();
         mon.collab.store(self.collab, std::sync::atomic::Ordering::Relaxed);
         let h = std::thread::Builder::new()
             .name("monitor-input".into())
             .spawn(move || {
                 let mut last: Option<crate::monitor::Report> = None;
+                let mut links: HashMap<String, crate::monitor::Link> = HashMap::new();
                 // 每块屏：连续读不出结论的次数、下次该读的时刻
                 let mut dull: HashMap<String, (u32, Instant)> = HashMap::new();
                 // 回过话的屏：以后读不到多半是正在切输入，不按「根本不回话」那样一分钟才问一次
@@ -1906,7 +1922,12 @@ impl Engine {
                         let a = p.ddc_input(id);
                         let code = if a.is_some() { a } else { p.ddc_input(id) };
                         let link = p.monitor_link(id);
-                        let v = crate::monitor::verdict(link, code, e.here, e.away);
+                        if let Some(l) = link {
+                            if links.insert(id.clone(), l) != Some(l) {
+                                let _ = ev.send(Ev::Cmd(Cmd::Links(links.clone())));
+                            }
+                        }
+                        let v = crate::monitor::verdict(link, code, e.here, e.away, shared.lock().unwrap().contains(id));
                         r.here.remove(id);
                         r.away.remove(id);
                         match v {
@@ -2044,6 +2065,7 @@ impl Engine {
 
     /// 更新读输入源线程的屏单（显示器或配对的电脑变了时）
     fn refresh_monitor_ids(&self) {
+        self.refresh_shared_links();
         let Some(t) = &self.monitor_thread else { return };
         let others: Vec<&[Display]> = self.trusted.values().map(|p| p.displays.as_slice()).collect();
         // 同型号出现在别的电脑上的先读；另外本机所有屏也读：别的电脑可能把同一块屏「接着没启用」，
@@ -2063,6 +2085,29 @@ impl Engine {
             if wake {
                 t.unpark();
             }
+        }
+    }
+
+    fn links_msg(&self) -> Msg {
+        let mut v: Vec<(String, String)> = self.my_links.iter().map(|(id, l)| (id.clone(), crate::monitor::link_name(*l).to_string())).collect();
+        v.sort();
+        Msg::Links(v)
+    }
+
+    /// 重算本机哪些屏的接口类型和在线的别的电脑撞了
+    fn refresh_shared_links(&self) {
+        let empty = HashMap::new();
+        let peers: Vec<(&[Display], &HashMap<String, crate::monitor::Link>)> = self
+            .trusted
+            .values()
+            .filter(|p| self.sessions.contains_key(&p.id))
+            .map(|p| (p.displays.as_slice(), self.peer_links.get(&p.id).unwrap_or(&empty)))
+            .collect();
+        let s = crate::monitor::shared_links(&self.me.displays, &self.my_links, &peers);
+        let mut cur = self.parked.shared_links.lock().unwrap();
+        if *cur != s {
+            log::info!("接口类型和别的电脑撞了的屏：{s:?}");
+            *cur = s;
         }
     }
 
@@ -3348,6 +3393,18 @@ impl Engine {
                 let me = self.me.id.clone();
                 self.on_showing(me, r);
             }
+            Cmd::Links(l) => {
+                if l != self.my_links {
+                    self.my_links = l;
+                    let m = self.links_msg();
+                    for &cid in self.sessions.values() {
+                        if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_LINKS) {
+                            let _ = c.tx.send(m.clone());
+                        }
+                    }
+                    self.refresh_shared_links();
+                }
+            }
             Cmd::DisplaysChanged => self.on_displays_changed(),
             Cmd::DisplaysRead(real, by, ms, idle) => self.on_displays_read(real, by, ms, idle),
             Cmd::EnableIdle(only) => {
@@ -3717,6 +3774,9 @@ impl Engine {
                 let _ = conn.tx.send(m);
             }
         }
+        if conn.version >= crate::proto::VERSION_LINKS && !self.my_links.is_empty() {
+            let _ = conn.tx.send(self.links_msg());
+        }
         let mut conn = conn;
         if let (Some((_, port)), false, true) = (&self.udp, bt, conn.version >= VERSION_UDP) {
             let mut b = [0u8; 8];
@@ -3862,6 +3922,12 @@ impl Engine {
                 }
             }
             Msg::Peers { peers, forgotten } => self.on_peers(&peer, peers, forgotten),
+            Msg::Links(l) => {
+                let m: HashMap<String, crate::monitor::Link> = l.into_iter().filter_map(|(id, n)| Some((id, crate::monitor::link_from_name(&n)?))).collect();
+                self.peer_links.insert(peer.clone(), m);
+                self.refresh_shared_links();
+                self.refresh_zones();
+            }
             Msg::Showing { here, away } => self.on_showing(peer.clone(), crate::monitor::Report { here: here.into_iter().collect(), away: away.into_iter().collect() }),
             Msg::Collab { on, rev } => {
                 if rev > self.collab_rev {
@@ -4839,6 +4905,8 @@ struct Parked {
     /// 失败过（比如只剩这一块屏）：这一组「给别的电脑用」的屏没变之前不再重试
     failed: Mutex<Option<Vec<String>>>,
     inputs: Arc<Mutex<HashMap<String, Inputs>>>,
+    /// 本机哪些屏的接口类型和别的电脑撞了（见 monitor::shared_links）：只按接口类型读不出是不是本机
+    shared_links: Arc<Mutex<HashSet<String>>>,
     /// 上次处理过的「别的电脑上同一块显示器被标走了」的本机屏，变了才再处理
     claimed: Mutex<Vec<String>>,
     /// Windows 把摘掉的屏重新编了号又接回来（显示器唤醒、输入切回来）：新编号 → 摘掉时的编号。
@@ -4921,7 +4989,7 @@ impl Parked {
         let read = |f: &str| std::fs::read(dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let inputs = read("monitor-inputs.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
     }
 
     fn save(dir: &std::path::Path, list: &[Display]) {
@@ -5005,6 +5073,7 @@ impl Parked {
             q
         };
         let (list, busy, p, dir, ev, inputs) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone(), self.inputs.clone());
+        let shared = self.shared_links.lock().unwrap().clone();
         let alias = self.aliases();
         std::thread::spawn(move || {
             let mut inp = inputs.lock().unwrap().clone();
@@ -5055,7 +5124,7 @@ impl Parked {
                         }
                     }
                     // 读出来明明在显示本机（按接口能判断）：这是本机这一路，不能当成别的电脑那一路记下
-                    Some(c) if crate::monitor::verdict(p.monitor_link(&d.id), Some(c), None, None) == Some(true) => {
+                    Some(c) if crate::monitor::verdict(p.monitor_link(&d.id), Some(c), None, None, shared.contains(&d.id)) == Some(true) => {
                         e.here = Some(c);
                         if e.away == Some(c) {
                             e.away = None;
