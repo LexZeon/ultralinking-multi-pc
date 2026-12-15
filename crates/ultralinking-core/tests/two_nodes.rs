@@ -1912,3 +1912,43 @@ async fn auto_parked_stays_parked_when_peer_reading_drops_out() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// 别的电脑对共享显示器的「在显示我」读数一闪而过（Mac 经转接芯片读 ASUS 偶尔冒一下）：不能据此摘掉本机正在用的那份。
+/// 连着报够 3 秒才摘
+#[tokio::test(flavor = "multi_thread")]
+async fn brief_here_blip_from_peer_does_not_park() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("blip2-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]).await;
+    let m = node_os("M", tmpdir("blip2-m"), vec![named("5", "ASUS PA279", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    m.v.links.lock().unwrap().insert("5".into(), Link::Hdmi);
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x0F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Mac 读出一下「在显示我」（HDMI-1 = 0x11），2 秒后又读出在显示别的（DP）
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x11);
+    let watch = |ms: u64| {
+        let v = w.v.clone();
+        async move {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                assert_eq!(v.displays().len(), 2, "一闪而过的读数不能摘本机的屏");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    watch(2000).await;
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x0F);
+    watch(4000).await;
+    // 一直读得出在显示 Mac：照常摘
+    m.v.inputs.lock().unwrap().insert("5".into(), 0x11);
+    let t = Instant::now();
+    while w.v.displays().len() != 1 && t.elapsed() < Duration::from_secs(25) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(w.v.displays().len(), 1, "连着报够了就摘");
+    w.h.shutdown();
+    m.h.shutdown();
+}

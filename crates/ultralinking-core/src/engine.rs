@@ -805,6 +805,8 @@ struct Engine {
     park_retry: Option<(Instant, u32)>,
     /// 自动摘掉的屏 → 读出「在显示我」的那台电脑（那台掉线时照样摘着）
     auto_hold: Mutex<HashMap<String, String>>,
+    /// 别的电脑报「这块显示器在显示我」从什么时候起一直这么报（"电脑/屏"）。读数一闪而过的（读不准的屏）不拿来摘本机的屏
+    here_since: HashMap<String, Instant>,
     /// 指定给别的电脑、却被用户亲手切回本机的屏（照用，不摘）
     pin_state: Mutex<PinState>,
     /// 到时候再算一遍边和摘屏（等读显示器的结果）
@@ -1047,6 +1049,9 @@ fn preset_code(dir: &std::path::Path) -> Option<String> {
     (until > now_ms() && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
 }
 
+/// 别的电脑说「这块显示器在显示我」要连着说这么久，才据此把本机那份自动摘掉
+const HERE_STEADY: Duration = Duration::from_secs(3);
+
 /// 屏幕变化记录（display-log.jsonl，在数据文件夹里，常开）：每次系统里的屏变了、本软件摘 / 接 / 启用屏、
 /// 哪台电脑读出哪块显示器在显示谁，各记一行，带 UTC 毫秒时间。超过 1MB 换成 .old 再重写，最多占 2MB
 fn display_log(dir: &std::path::Path, mut v: serde_json::Value) {
@@ -1169,6 +1174,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         display_recheck: Vec::new(),
         park_retry: None,
         auto_hold: Mutex::default(),
+        here_since: HashMap::new(),
         pin_state: Mutex::default(),
         zones_recheck: Mutex::default(),
         hub_real: real0.clone(),
@@ -2075,6 +2081,14 @@ impl Engine {
         if !changed {
             return;
         }
+        if dev != self.me.id {
+            let now = Instant::now();
+            let prefix = format!("{dev}/");
+            self.here_since.retain(|k, _| !k.starts_with(&prefix) || r.here.contains(&k[prefix.len()..]));
+            for id in &r.here {
+                self.here_since.entry(format!("{dev}/{id}")).or_insert(now);
+            }
+        }
         {
             let mut h: Vec<&String> = r.here.iter().collect();
             let mut a: Vec<&String> = r.away.iter().collect();
@@ -2264,6 +2278,22 @@ impl Engine {
         let mut out: HashSet<String> = hold.keys().filter(|id| !already.contains(*id)).cloned().collect();
         let mut others = self.showing.clone();
         others.remove(&self.me.id);
+        // 「在显示我」要连着报够 3 秒才算：读不准的屏（比如 Mac 经转接芯片读 ASUS）偶尔冒一下的读数不拿来摘本机的屏
+        let now = Instant::now();
+        let mut young = false;
+        for (dev, r) in others.iter_mut() {
+            r.here.retain(|id| {
+                let ok = self.here_since.get(&format!("{dev}/{id}")).is_some_and(|t| now.duration_since(*t) >= HERE_STEADY);
+                young |= !ok;
+                ok
+            });
+        }
+        if young {
+            let mut r = self.zones_recheck.lock().unwrap();
+            if r.is_none_or(|t| t > now + HERE_STEADY) {
+                *r = Some(now + HERE_STEADY + Duration::from_millis(100));
+            }
+        }
         if others.values().all(|r| r.here.is_empty()) {
             return out;
         }
