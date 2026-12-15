@@ -277,6 +277,8 @@ pub struct Status {
     pub power: serde_json::Value,
     /// 暂时不在的电脑被跳过：本机自己的状态（me）、被跳过的电脑和原因（skipped）
     pub skip: serde_json::Value,
+    /// 最近的键鼠归属变化：鼠标 / 键盘交给哪台、为什么（edge、hotkey、localMouseMoved、peerLost……）
+    pub handoffs: serde_json::Value,
 }
 
 #[derive(Default)]
@@ -741,9 +743,20 @@ enum Dial {
     Bt(String),
 }
 
+/// 本机的鼠标（和跟着它的键盘）此刻在哪台：只有一个值，只经 [`Engine::set_focus`] 改，每次改都记下原因
 enum Focus {
     Local,
-    Remote { peer: String, exit: (i32, i32) },
+    /// 交给了 peer；exit = 从本机哪里出去的（回来时落在这里），since = 交出的时刻，
+    /// park = 交出后本机光标该停的位置（第一次自检时记下；离开这里 = 冻结失效、本机鼠标在本机动了）
+    Remote { peer: String, exit: (i32, i32), since: Instant, park: Option<(i32, i32)> },
+}
+
+/// 一次键鼠归属的变化（status.handoffs、ultralinking.log 里看）
+struct Hand {
+    at: std::time::SystemTime,
+    what: &'static str,
+    to: Option<String>,
+    why: &'static str,
 }
 
 struct PairState {
@@ -862,13 +875,10 @@ struct Engine {
     cmd_tap: Option<u16>,
     /// 上次告诉别的电脑「这台刚点过」的时间：连点时不重复发
     click_said: Option<Instant>,
-    /// 键鼠交出去以后本机光标该停在的位置（交出后第一次 tick 记下）。光标离开这里 = 冻结失效了
-    /// （别的程序重新关联了光标、系统卸了钩子……），本机鼠标其实在本机上动：立刻收回
-    park: Option<(i32, i32)>,
     /// 这次左键按着时已经查过「拖的不是文件」（拖窗口、选文字）：同一次按住不再查（每查一次卡主循环 250ms，还会挪动拖着的窗口）
     drag_none: bool,
-    /// 这次键鼠交出去的时刻
-    remote_at: Option<Instant>,
+    /// 最近的键鼠归属变化（鼠标交出 / 收回、键盘跟去 / 回来）
+    hands: std::collections::VecDeque<Hand>,
     /// 上次看到的 input::GRAB_DRIFTS
     drifts_seen: u64,
 
@@ -1205,9 +1215,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         kb_from: HashMap::new(),
         cmd_tap: None,
         click_said: None,
-        park: None,
         drag_none: false,
-        remote_at: None,
+        hands: Default::default(),
         drifts_seen: 0,
         pairing: None,
         clip: None,
@@ -1613,8 +1622,8 @@ impl Engine {
 
     fn shutdown(&mut self) {
         self.power_shutdown();
-        self.release_local(None);
-        if let Some(p) = self.controlled_by.take() {
+        self.release_local(None, "shutdown");
+        if let Some(p) = self.set_controlled(None, "shutdown") {
             self.injector.release_all();
             let _ = p;
         }
@@ -1813,6 +1822,7 @@ impl Engine {
             wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
             drag: self.files.trace.iter().cloned().collect(),
             monitors: Some(self.monitors_status()),
+            handoffs: self.hands_json(),
         };
         let mut s = self.shared.lock().unwrap();
         s.devices = devices;
@@ -2539,20 +2549,19 @@ impl Engine {
         self.skip_lost(peer);
         self.drop_kb_from(peer);
         if self.kb_to.as_deref() == Some(peer) {
-            self.kb_to = None;
+            self.set_kb(None, "peerLost");
             self.hub.set_kb_follow(false);
             self.notify(Notice::Keyboard { dev: None, name: None });
         }
-        if matches!(&self.focus, Focus::Remote { peer: p, .. } if p == peer) {
-            let exit = match &self.focus {
-                Focus::Remote { exit, .. } => *exit,
-                _ => unreachable!(),
-            };
-            self.release_local(Some(exit));
+        if let Focus::Remote { peer: p, exit, .. } = &self.focus {
+            if p == peer {
+                let exit = *exit;
+                self.release_local(Some(exit), "peerLost");
+            }
         }
         if self.controlled_by.as_deref() == Some(peer) {
             self.injector.release_all();
-            self.controlled_by = None;
+            self.set_controlled(None, "peerLost");
             self.notify(Notice::ControlledBy { dev: None, name: None });
         }
         self.streams.retain(|(v, _), _| v != peer);
@@ -2578,7 +2587,7 @@ impl Engine {
         self.lock_from = None;
         self.in_gate.reset();
         log::info!("{peer} 开始控制本机（进来在 {x},{y}）");
-        if let Some(old) = self.controlled_by.replace(peer.to_string()) {
+        if let Some(old) = self.set_controlled(Some(peer.to_string()), "enter") {
             if old != peer {
                 self.injector.release_all();
                 self.send(&old, Msg::Reject);
@@ -2586,7 +2595,7 @@ impl Engine {
         }
         // 自己正在控制别人时被接管：先把自己的键鼠收回来。只交出去的键盘也回来：指针到了这台，这台的键盘就该打在这台
         if !matches!(self.focus, Focus::Local) {
-            self.release_local(None);
+            self.release_local(None, "controlledByOther");
         }
         self.kb_back();
         self.injector.enter(x, y);
@@ -2647,7 +2656,7 @@ impl Engine {
         if !self.send(peer, if legacy { Msg::EnterHere } else { Msg::KeyboardHere }) {
             return;
         }
-        self.kb_to = Some(peer.to_string());
+        self.set_kb(Some(peer.to_string()), "clickedThere");
         self.hub.set_kb_follow(true);
         let name = self.name_of(peer);
         self.notify(Notice::Keyboard { dev: Some(peer.to_string()), name: Some(name) });
@@ -2708,27 +2717,24 @@ impl Engine {
     /// 状态自检（每 0.25 秒，只在键鼠交出去时做事）：显示「在别的电脑上」，但本机光标其实在本机动了，
     /// 或者钩子已经不拦了，就收回来，状态、键盘、对方的提示一起回到本机，不卡在错的那台上
     fn check_handoff(&mut self) {
-        if !matches!(self.focus, Focus::Remote { .. }) {
-            self.park = None;
-            return;
-        }
+        let Focus::Remote { since, park, .. } = &self.focus else { return };
+        let (since, park) = (*since, *park);
         if !self.hub.grabbed() {
             log::warn!("显示键鼠在别的电脑上，但本机已经不拦键鼠了：收回");
-            self.park = None;
-            self.release_local(None);
+            self.release_local(None, "hookLost");
             return;
         }
         let c = self.cfg.platform.cursor();
         // 屏刚变过（插拔、摘 / 接屏、分辨率）：系统自己会挪光标，不是人在本机动鼠标。重新停好，不收回
         // （交出去之前很久的变化不算，比如刚启动时第一次读到屏）
-        let since = self.remote_at.map(|t| t.checked_sub(Duration::from_millis(500)).unwrap_or(t));
-        let recent = |t: Instant| t.elapsed() < Duration::from_secs(3) && since.is_some_and(|s| t >= s);
+        let from = since.checked_sub(Duration::from_millis(500)).unwrap_or(since);
+        let recent = |t: Instant| t.elapsed() < Duration::from_secs(3) && t >= from;
         let settling = self.display_change.is_some_and(|(_, t)| recent(t)) || self.display_event_at.is_some_and(recent) || self.parked.busy();
         if settling {
-            if self.park.is_some_and(|p| p != c) {
-                log::info!("键鼠交出期间屏变了，光标被系统从 {:?} 挪到 {c:?}：重新停好", self.park);
+            if park.is_some_and(|p| p != c) {
+                log::info!("键鼠交出期间屏变了，光标被系统从 {park:?} 挪到 {c:?}：重新停好");
                 self.cfg.platform.grab(c.0, c.1);
-                self.park = None;
+                self.set_park(None);
             }
             return;
         }
@@ -2737,24 +2743,74 @@ impl Engine {
         if drifts != self.drifts_seen {
             self.drifts_seen = drifts;
             log::warn!("交出期间本机光标被系统放开、已当场冻住（第 {drifts} 次）");
-            self.park = Some(c);
+            self.set_park(Some(c));
             return;
         }
-        match self.park {
-            None => self.park = Some(c),
+        match park {
+            None => self.set_park(Some(c)),
             Some(p) if (c.0 - p.0).abs() > 40 || (c.1 - p.1).abs() > 40 => {
                 log::warn!("键鼠交出去了，本机光标却从 {p:?} 动到了 {c:?}：本机鼠标在本机用，收回");
                 crate::input::note_edge(5);
-                self.park = None;
-                self.release_local(None);
+                self.release_local(None, "localMouseMoved");
             }
             _ => {}
         }
     }
 
+    pub(super) fn set_park(&mut self, to: Option<(i32, i32)>) {
+        if let Focus::Remote { park, .. } = &mut self.focus {
+            *park = to;
+        }
+    }
+
+    /// 键鼠归属唯一的改法：鼠标交给哪台 / 收回本机。记下原因（status.handoffs、日志）。副作用（钩子、通知、发消息）由调用方做
+    fn set_focus(&mut self, to: Focus, why: &'static str) -> Focus {
+        let peer = match &to {
+            Focus::Remote { peer, .. } => Some(peer.clone()),
+            Focus::Local => None,
+        };
+        log::info!("键鼠归属：鼠标 → {}（{why}）", peer.as_deref().unwrap_or("本机"));
+        self.note_hand("mouse", peer, why);
+        std::mem::replace(&mut self.focus, to)
+    }
+
+    /// 只交键盘：跟去哪台 / 回本机。和 set_focus 一样记原因
+    fn set_kb(&mut self, to: Option<String>, why: &'static str) -> Option<String> {
+        if to == self.kb_to {
+            return to;
+        }
+        log::info!("键鼠归属：键盘 → {}（{why}）", to.as_deref().unwrap_or("本机"));
+        self.note_hand("keyboard", to.clone(), why);
+        std::mem::replace(&mut self.kb_to, to)
+    }
+
+    /// 别的电脑来控制本机 / 不控制了。和 set_focus 一样记原因；返回之前是谁
+    pub(super) fn set_controlled(&mut self, by: Option<String>, why: &'static str) -> Option<String> {
+        if by != self.controlled_by {
+            log::info!("键鼠归属：本机被 {} 控制（{why}）", by.as_deref().unwrap_or("没有电脑"));
+            self.note_hand("controlledBy", by.clone(), why);
+        }
+        std::mem::replace(&mut self.controlled_by, by)
+    }
+
+    fn note_hand(&mut self, what: &'static str, to: Option<String>, why: &'static str) {
+        self.hands.push_back(Hand { at: std::time::SystemTime::now(), what, to, why });
+        while self.hands.len() > 30 {
+            self.hands.pop_front();
+        }
+    }
+
+    fn hands_json(&self) -> serde_json::Value {
+        let ms = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        self.hands.iter().map(|h| serde_json::json!({ "at": ms(h.at), "what": h.what, "to": h.to, "why": h.why })).collect()
+    }
+
     /// 只交出去的键盘收回本机
     fn kb_back(&mut self) {
-        let Some(p) = self.kb_to.take() else { return };
+        if self.kb_to.is_none() {
+            return;
+        }
+        let Some(p) = self.set_kb(None, "back") else { return };
         self.hub.set_kb_follow(false);
         let legacy = self.peer_version(&p).is_none_or(|v| v < VERSION_KB_ONLY);
         self.send(&p, if legacy { Msg::Release } else { Msg::KeyboardGone });
@@ -2775,7 +2831,7 @@ impl Engine {
         }
         let exit = self.cfg.platform.cursor();
         let (x, y) = (d.x + d.width as i32 / 2, d.y + d.height as i32 / 2);
-        self.enter_remote(id, d.id, x, y, exit);
+        self.enter_remote(id, d.id, x, y, exit, "take");
     }
 
     // —— 热键切电脑、防误切、找光标 ——
@@ -2810,7 +2866,7 @@ impl Engine {
     fn switch_to(&mut self, n: u8) {
         let Some((_, id)) = self.numbers().into_iter().find(|(k, _)| *k == n) else { return };
         if id == self.me.id {
-            self.release_local(None);
+            self.release_local(None, "hotkeyHere");
             self.end_view("released");
             let (x, y) = self.cfg.platform.cursor();
             self.ring(x, y, "here".into());
@@ -2899,12 +2955,16 @@ impl Engine {
         self.push_out(&peer, push, &displays);
     }
 
-    fn release_local(&mut self, warp: Option<(i32, i32)>) {
+    fn release_local(&mut self, warp: Option<(i32, i32)>, why: &'static str) {
         if let Focus::Remote { peer, .. } = &self.focus {
             log::info!("键鼠从 {peer} 收回本机（落在 {warp:?}，左键{}）", if self.hub.is_down(0) { "按着" } else { "没按" });
         }
         self.kb_back();
-        if let Focus::Remote { peer, .. } = std::mem::replace(&mut self.focus, Focus::Local) {
+        if matches!(self.focus, Focus::Local) {
+            self.hub.release(warp);
+            return;
+        }
+        if let Focus::Remote { peer, .. } = self.set_focus(Focus::Local, why) {
             self.send(&peer, Msg::Release);
             self.notify(Notice::Focus { dev: None, name: None });
         }
@@ -3072,7 +3132,7 @@ impl Engine {
             let check = n % 16 == 0;
             if check && self.collab && self.input_ok && self.permission && !self.cfg.platform.trusted(false) {
                 self.permission = false;
-                self.release_local(None);
+                self.release_local(None, "permissionLost");
                 self.refresh_zones();
                 self.notify(Notice::Permission { ok: false });
             } else if check && self.collab && self.input_ok && !self.permission && self.cfg.platform.trusted(false) {
@@ -3310,7 +3370,7 @@ impl Engine {
                 }
             }
             Cmd::Release => {
-                self.release_local(None);
+                self.release_local(None, "releaseCmd");
                 self.end_view("released");
                 // 急停=全部还原：锁着也一起解开（钩子坏了时的兜底）
                 if self.locked {
@@ -3473,7 +3533,7 @@ impl Engine {
             }
             self.notify(Notice::Permission { ok: self.permission });
         } else {
-            self.release_local(None);
+            self.release_local(None, "collabOff");
             // 只交过来键盘的电脑也断开：就算对方的 KeyboardGone 丢了，它的键也不再打进来
             let from: Vec<String> = self.kb_from.keys().cloned().collect();
             for p in from {
@@ -3486,7 +3546,7 @@ impl Engine {
             self.end_view("collabOff");
             self.streams.retain(|(v, _), _| v.is_empty());
             self.refresh_watched();
-            if let Some(p) = self.controlled_by.take() {
+            if let Some(p) = self.set_controlled(None, "collabOff") {
                 self.injector.release_all();
                 self.send(&p, Msg::Reject);
                 self.notify(Notice::ControlledBy { dev: None, name: None });
@@ -3887,23 +3947,23 @@ impl Engine {
                 if self.controlled_by.as_deref() == Some(&peer) {
                     self.drag_abort_on_release();
                     self.injector.release_all();
-                    self.controlled_by = None;
+                    self.set_controlled(None, "release");
                     log::info!("{peer} 不再控制本机");
                     self.notify(Notice::ControlledBy { dev: None, name: None });
                 }
             }
             // —— 控制方 ——
             Msg::Leave { dev, display, x, y } => {
-                let Focus::Remote { peer: cur, exit } = &self.focus else { return };
+                let Focus::Remote { peer: cur, exit, .. } = &self.focus else { return };
                 if *cur != peer || self.locked {
                     return; // 锁着：老版本的对方不认 Lock，光标照样推出来，这里不接
                 }
                 let exit = *exit;
                 if dev == self.me.id {
-                    self.release_local(Some((x, y)));
+                    self.release_local(Some((x, y)), "cameBack");
                 } else if self.sessions.contains_key(&dev) {
                     self.send(&peer, Msg::Release);
-                    self.enter_remote(dev, display, x, y, exit);
+                    self.enter_remote(dev, display, x, y, exit, "passedOn");
                 }
             }
             Msg::Reject => {
@@ -3913,10 +3973,10 @@ impl Engine {
                     self.hub.set_esc_watch(false);
                     self.notify(Notice::ViewEnded { dev: peer.clone(), reason: "collabOff".into() });
                 }
-                if let Focus::Remote { peer: cur, exit } = &self.focus {
+                if let Focus::Remote { peer: cur, exit, .. } = &self.focus {
                     if *cur == peer {
                         let exit = *exit;
-                        self.focus = Focus::Local;
+                        self.set_focus(Focus::Local, "rejected");
                         self.hub.bumped();
                         self.hub.release(Some(exit));
                         self.notify(Notice::Focus { dev: None, name: None });
@@ -4111,7 +4171,7 @@ impl Engine {
                     self.hub.set_esc_watch(false);
                     self.send(&old, Msg::Release);
                 }
-                self.release_local(None);
+                self.release_local(None, "viewStarted");
                 if self.send(&dev, Msg::Enter { display, x, y }) {
                     self.view_ctl = Some(dev);
                     self.hub.set_esc_watch(true);
@@ -4169,13 +4229,15 @@ impl Engine {
         }
     }
 
-    fn enter_remote(&mut self, peer: String, display: String, x: i32, y: i32, exit: (i32, i32)) {
+    fn enter_remote(&mut self, peer: String, display: String, x: i32, y: i32, exit: (i32, i32), why: &'static str) {
         // 整套键鼠过去了：只交键盘的那种先收回来（同一台也要先 Release，再 Enter 重新接管并挪光标）
         self.kb_back();
         if !self.send(&peer, Msg::Enter { display, x, y }) {
             // 交接到第三台失败：之前若在别的电脑上，界面和屏顶提示也要跟着回来
             let was_remote = matches!(self.focus, Focus::Remote { .. });
-            self.focus = Focus::Local;
+            if was_remote {
+                self.set_focus(Focus::Local, "sendFailed");
+            }
             self.hub.release(Some(exit));
             if was_remote {
                 self.notify(Notice::Focus { dev: None, name: None });
@@ -4183,8 +4245,7 @@ impl Engine {
             return;
         }
         log::info!("键鼠交给 {peer}（从 {exit:?} 出去，左键{}）", if self.hub.is_down(0) { "按着" } else { "没按" });
-        self.focus = Focus::Remote { peer: peer.clone(), exit };
-        self.remote_at = Some(Instant::now());
+        self.set_focus(Focus::Remote { peer: peer.clone(), exit, since: Instant::now(), park: None }, why);
         if self.locked && self.peer_has(&peer, VERSION_SWITCH) {
             self.send(&peer, Msg::Switch(SwitchMsg::Lock(true)));
         }
@@ -4206,7 +4267,7 @@ impl Engine {
                 }
                 match self.world().cross(&self.me.id, &display, side, x, y, &|d| self.available(d)) {
                     Some(l) => {
-                        self.enter_remote(l.dev, l.display, l.x, l.y, (x, y));
+                        self.enter_remote(l.dev, l.display, l.x, l.y, (x, y), "edge");
                         self.drag_crossed_local();
                     }
                     None => self.hub.release(None),
@@ -4224,7 +4285,7 @@ impl Engine {
                 }
             }
             Captured::Escape => {
-                self.release_local(None);
+                self.release_local(None, "escape");
                 self.end_view("released");
                 if self.locked {
                     self.set_lock(false);
@@ -4249,7 +4310,7 @@ impl Engine {
                     self.sync_mirror(&p);
                 }
                 if !self.send(&p, m) {
-                    self.release_local(None);
+                    self.release_local(None, "sendFailed");
                 }
             }
         }

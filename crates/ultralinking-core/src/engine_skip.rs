@@ -121,10 +121,10 @@ impl Engine {
             if self.kb_to.as_deref() == Some(peer) {
                 self.kb_back();
             }
-            if let Focus::Remote { peer: p, exit } = &self.focus {
+            if let Focus::Remote { peer: p, exit, .. } = &self.focus {
                 if p == peer {
                     let exit = *exit;
-                    self.release_local(Some(exit));
+                    self.release_local(Some(exit), "peerAway");
                 }
             }
         }

@@ -1089,6 +1089,10 @@ async fn handoff_heals_when_the_local_cursor_moves() {
     assert!(!ha.on_key(0x04, true), "A 的键盘回到 A");
     ha.on_key(0x04, false);
     assert_eq!(a.h.status().edge.unwrap()["last"], "localMouseTookBack");
+    // 每次键鼠归属变化都记下了原因：推边交出 → 本机鼠标动了收回；B 那边：被控制 → 放开
+    let why = |n: &Node| n.h.status().handoffs.as_array().unwrap().iter().map(|h| format!("{}:{}", h["what"].as_str().unwrap(), h["why"].as_str().unwrap())).collect::<Vec<_>>();
+    assert_eq!(why(&a), vec!["mouse:edge", "mouse:localMouseMoved"]);
+    assert_eq!(why(&b), vec!["controlledBy:enter", "controlledBy:release"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
