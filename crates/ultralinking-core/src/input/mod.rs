@@ -137,6 +137,10 @@ pub trait Platform: Send + Sync + 'static {
         false
     }
     /// DDC/CI：显示器现在的输入源（VCP 0x60）。慢（几十毫秒），不要在钩子或引擎线程里调
+    /// 显示器的电源状态（DDC/CI VCP 0xD6：1 开着，2 待机，3 挂起，4 关（软），5 关（电源键））。读不到 None
+    fn ddc_power(&self, _id: &str) -> Option<u16> {
+        None
+    }
     fn ddc_input(&self, _id: &str) -> Option<u16> {
         None
     }

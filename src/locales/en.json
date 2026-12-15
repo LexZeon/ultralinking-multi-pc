@@ -139,6 +139,8 @@
   "elsewhereTag": "Showing {name}",
   "elsewhereAny": "Showing another computer",
   "elsewhereTip": "{screen} is switched to another computer's input (read from the monitor), so the pointer stays out of it. Switch it back and it returns within seconds.",
+  "darkTag": "Monitor off · pointer skips it",
+  "darkTip": "{screen} is off, asleep or has no signal (read from the monitor). The pointer skips it as if unplugged and comes back a few seconds after it turns on.",
   "awayOnTip": "{screen} is showing another computer: mark it so {name}'s pointer and windows stay out of it",
   "awayOffTip": "{screen} is back on {name}: restore it",
   "awayLast": "Each computer needs at least one screen.",

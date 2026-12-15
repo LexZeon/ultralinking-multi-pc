@@ -71,6 +71,15 @@ async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
     }
 }
 
+/// 用户按完显示器的按钮（这期间没碰键鼠），手回到这台的键鼠上。平时不勤问显示器（一问它的菜单就关），
+/// 人回来时各台才看一眼显示器
+async fn user_back(n: &Node) {
+    use std::sync::atomic::Ordering::Relaxed;
+    n.v.idle_time.store(5_000, Relaxed);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    n.v.idle_time.store(0, Relaxed);
+}
+
 fn addr(n: &Node) -> SocketAddr {
     format!("127.0.0.1:{}", n.h.status().port).parse().unwrap()
 }
@@ -1262,12 +1271,13 @@ async fn display_change_shows_up_at_once() {
     b.h.shutdown();
 }
 
-/// 共享屏切了输入：协同开着时一秒左右就反映出来（以前固定 3 秒读一次）
+/// 共享屏切了输入：一秒左右就反映出来，但平时不勤问显示器（DDC 一问很多显示器就把自己的菜单关掉，用户没法用显示器按钮）。
+/// 切输入时总有一台电脑看到屏变了（信号来了 / 断了）：那台的屏单变化让所有电脑马上读
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_monitor_switch_is_quick() {
     let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
     let a = node("A", tmpdir("swq-a"), vec![named("1", "Display 1", 0), named("2", "ASUS PA279", 2560)]).await;
-    let b = node("B", tmpdir("swq-b"), vec![named("5", "ASUS PA279", 0)]).await;
+    let b = node("B", tmpdir("swq-b"), vec![named("1", "Display 1", 0), named("5", "ASUS PA279", 2560)]).await;
     a.v.links.lock().unwrap().insert("2".into(), ultralinking_core::monitor::Link::Dp);
     a.v.inputs.lock().unwrap().insert("2".into(), 0x0F);
     pair(&a, &b).await;
@@ -1275,10 +1285,17 @@ async fn shared_monitor_switch_is_quick() {
     let (aid, bid) = (a.h.status().id, b.h.status().id);
     let elsewhere = |n: &Node, dev: &str| n.h.devices().into_iter().find(|d| d.id == dev).map(|d| d.elsewhere).unwrap_or_default();
     until("B 的 ASUS 在显示别人", || elsewhere(&b, &bid) == vec!["5".to_string()]).await;
-    until("A 读得勤", || a.h.status().monitors.unwrap()["ddcEveryMs"].as_u64().is_some_and(|ms| ms <= 1000)).await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // 平时（几秒没动静）：协同开着也只是十秒兜底读一次，不打断显示器菜单
+    let calm = |n: &Node| n.h.status().monitors.unwrap()["ddcEveryMs"].as_u64();
+    until("A 平时读得慢", || calm(&a).is_some_and(|ms| ms >= 10_000)).await;
+    let reads = |n: &Node| n.v.ddc_reads();
+    let r0 = reads(&a);
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert!(reads(&a) - r0 <= 1, "平时三秒里不该反复读显示器：{} 次", reads(&a) - r0);
+    // 用户把 ASUS 切到 B：B 那边信号来了、系统重排屏幕（这里让 B 的屏挪一下位置）
     a.v.inputs.lock().unwrap().insert("2".into(), 0x11);
     let t = Instant::now();
+    b.v.set_displays(vec![named("1", "Display 1", 0), named("5", "ASUS PA279", -2560)]);
     until("B 马上知道 ASUS 切给了自己", || elsewhere(&b, &aid) == vec!["2".to_string()] && elsewhere(&b, &bid).is_empty()).await;
     assert!(t.elapsed() < Duration::from_millis(1500), "切输入反映得太慢：{:?}", t.elapsed());
     let m = a.h.status().monitors.unwrap();
@@ -1474,6 +1491,60 @@ async fn keep_awake_and_lock_together() {
 
     a.h.shutdown();
     b.h.shutdown();
+}
+
+/// 显示器关了（关机按钮、待机、没信号），系统还当它接着：像拔掉一样，光标跳过它接到下一台；开回来自动恢复。
+/// 能读电源状态（VCP 0xD6）的马上知道；读不到的，回过话的显示器很久不回也算关了
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn monitor_turned_off_is_skipped() {
+    let a = node("A", tmpdir("dka"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("dkb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let c = node("C", tmpdir("dkc"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    b.v.inputs.lock().unwrap().insert("1".into(), 0x0F);
+    b.v.powers.lock().unwrap().insert("1".into(), 1);
+    let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    introduce(&b, &c);
+    for (n, ids) in [(&a, [&bid, &cid]), (&b, [&aid, &cid]), (&c, [&aid, &bid])] {
+        until("全部连上", || ids.iter().all(|id| online(n, id))).await;
+    }
+    a.h.set_collab(true);
+    a.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":1920,"y":0},{"id":cid,"x":3840,"y":0}],"links":{"disabled":[]}}));
+    for n in [&b, &c] {
+        until("排列同步、协同开", || n.h.layout().is_some_and(|l| l["devices"][2]["x"] == 3840) && n.h.status().collab).await;
+    }
+    let right_of_a = |n: &Node| n.h.edges().iter().find(|e| e["side"] == "right").map(|e| (e["to_dev"].as_str().unwrap_or("").to_string(), e["via"].as_array().map(|v| v.len()).unwrap_or(0)));
+    until("A 右边是 B", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— B 的显示器按了关机（读得出电源状态：软关）。人按完按钮回到 A 的键鼠前，各台看一眼 ——
+    b.v.powers.lock().unwrap().insert("1".into(), 4);
+    user_back(&a).await;
+    until("A 跳过关着的 B 接 C", || right_of_a(&a) == Some((cid.clone(), 1))).await;
+    until("C 左边跳过 B 接 A", || c.h.edges().iter().find(|e| e["side"] == "left").and_then(|e| e["to_dev"].as_str().map(String::from)) == Some(aid.clone())).await;
+
+    // —— 开回来：恢复 ——
+    b.v.powers.lock().unwrap().insert("1".into(), 1);
+    user_back(&a).await;
+    until("A 右边又是 B", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+
+    // —— 读不出电源状态的显示器：回过话的显示器一直不回，十几秒后当关了 ——
+    b.v.powers.lock().unwrap().clear();
+    b.v.inputs.lock().unwrap().clear();
+    user_back(&a).await;
+    let t = Instant::now();
+    while right_of_a(&a) != Some((cid.clone(), 1)) {
+        assert!(t.elapsed() < Duration::from_secs(30), "一直不回话的显示器该当关了：{:?}", right_of_a(&a));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(t.elapsed() >= Duration::from_secs(10), "偶尔不回一次不能当关了：{:?}", t.elapsed());
+    // 显示器又回话了（人开了它、回到键鼠前）：恢复
+    b.v.inputs.lock().unwrap().insert("1".into(), 0x0F);
+    user_back(&a).await;
+    until("A 右边又是 B", || right_of_a(&a) == Some((bid.clone(), 0))).await;
+    for n in [a, b, c] {
+        n.h.shutdown();
+    }
 }
 
 /// 像拔掉一块显示器：A | B | C 一字排开，B 锁屏、要睡、断线时 A 和 C 临时接上，B 回来后恢复原样；
@@ -1696,6 +1767,7 @@ async fn pinned_monitor_follows_hand_switch() {
     assert_eq!(w.v.inputs.lock().unwrap().get("DISPLAY6").copied(), Some(0x1111), "不能把输入切走");
     // 用户又切回 Mac
     w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    user_back(&m).await;
     until("又照指定摘掉", || w.v.displays().len() == 1).await;
     w.h.shutdown();
     m.h.shutdown();
@@ -1786,6 +1858,7 @@ async fn pinned_idle_monitor_wakes_when_switched_here() {
     // 用户切回 Mac：Windows 这边一时读不到（显示器不理不在显示的那一路），Mac 读出在显示 Mac，照指定摘掉
     w.v.inputs.lock().unwrap().remove("X");
     m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    user_back(&m).await;
     let t = Instant::now();
     until("切回 Mac 后摘掉", || w.v.displays().len() == 1).await;
     assert!(t.elapsed() < Duration::from_millis(3000), "摘得太慢：{:?}", t.elapsed());
@@ -1933,6 +2006,7 @@ async fn brief_here_blip_from_peer_does_not_park() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     // Mac 读出一下「在显示我」（HDMI-1 = 0x11），2 秒后又读出在显示别的（DP）
     m.v.inputs.lock().unwrap().insert("5".into(), 0x11);
+    user_back(&m).await;
     let watch = |ms: u64| {
         let v = w.v.clone();
         async move {
@@ -1943,11 +2017,13 @@ async fn brief_here_blip_from_peer_does_not_park() {
             }
         }
     };
-    watch(2000).await;
+    watch(1300).await;
     m.v.inputs.lock().unwrap().insert("5".into(), 0x0F);
+    user_back(&m).await;
     watch(4000).await;
     // 一直读得出在显示 Mac：照常摘
     m.v.inputs.lock().unwrap().insert("5".into(), 0x11);
+    user_back(&m).await;
     let t = Instant::now();
     while w.v.displays().len() != 1 && t.elapsed() < Duration::from_secs(25) {
         tokio::time::sleep(Duration::from_millis(50)).await;

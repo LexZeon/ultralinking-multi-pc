@@ -419,7 +419,9 @@ function build() {
     el.classList.toggle("offline", !usable(d));
     // 自动识别：同一块显示器接在两台电脑上，此刻切到了另一台（读显示器的输入源得知）
     const shows = showsElsewhere(d, s);
-    el.classList.toggle("away", away.has(r.id) || !!shows);
+    // 显示器关着 / 待机（读显示器得知）：像拔掉一样，光标跳过它
+    const dark = !!d.dark?.includes(s.id);
+    el.classList.toggle("away", away.has(r.id) || !!shows || dark);
     el.classList.toggle("elsewhere", !!shows);
     el.dataset.id = r.id;
     el.innerHTML = `<span class="art a${(n - 1) % 5}"></span><span class="num"></span>
@@ -438,6 +440,12 @@ function build() {
       pill.textContent = shows === true ? t("elsewhereAny") : t("elsewhereTag", { name: shows });
       el.append(pill);
       el.title = t("elsewhereTip", { screen: s.name });
+    } else if (dark && usable(d)) {
+      const pill = document.createElement("span");
+      pill.className = "off-pill";
+      pill.textContent = t("darkTag");
+      el.append(pill);
+      el.title = t("darkTip", { screen: s.name });
     }
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
@@ -1925,7 +1933,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.dark ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

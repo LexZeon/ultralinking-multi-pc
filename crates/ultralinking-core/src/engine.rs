@@ -208,6 +208,9 @@ pub struct DeviceView {
     /// 共享显示器的这一份此刻归哪台电脑（屏 id → 电脑 id），归属知道了才有。引擎唯一的判断（shared.rs），面板照着显示
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub owners: HashMap<String, String>,
+    /// 显示器关着 / 待机 / 没信号的屏 id（读显示器得知）：光标像拔掉一样跳过，开回来自动恢复
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dark: Vec<String>,
     /// 热键编号：修饰键 + 这个数字直达这台（None = 没有编号）
     pub hotkey: Option<u8>,
     /// 线接着、系统却没启用的显示器（型号名）：比如 Windows 设成了「仅电脑屏幕」。只有本机知道
@@ -318,6 +321,10 @@ enum Cmd {
     Showing(crate::monitor::Report),
     /// 读输入源的线程看到本机屏的接口类型（变了才发）
     Links(HashMap<String, crate::monitor::Link>),
+    /// 读输入源的线程看到本机哪些屏的显示器关着 / 待机 / 没信号（变了才发）
+    Dark(HashSet<String>),
+    /// 人停了一会儿又回到本机键鼠前：读输入源的线程已经看了一眼，再请别的电脑也看一眼
+    Looked,
     /// 系统说显示器变了（插拔、分辨率、缩放、排列、睡醒）：马上重新看，不等轮询
     DisplaysChanged,
     /// 后台线程读完了显示器：结果、谁要的、花了多少毫秒
@@ -827,6 +834,10 @@ struct Engine {
     /// 自动摘掉的屏 → 读出「在显示我」的那台电脑（那台掉线时照样摘着）
     /// 本机 / 别的电脑每块屏的接口类型（读输入源的线程读到的；别的电脑发来的 Links）
     my_links: HashMap<String, crate::monitor::Link>,
+    /// 各台电脑（本机也在里面）显示器关着 / 待机的屏 id：光标像拔掉一样跳过
+    dark: HashMap<String, HashSet<String>>,
+    /// 上次请别的电脑看一眼显示器（Msg::Look）的时刻
+    look_at: Option<Instant>,
     peer_links: HashMap<String, HashMap<String, crate::monitor::Link>>,
     /// 共享显示器：唯一判断「哪块屏在显示谁」的地方（shared.rs），和最近一次的结果
     shared_mon: Mutex<crate::shared::Tracker>,
@@ -836,6 +847,8 @@ struct Engine {
     /// 上次记进 display-log 的系统屏单
     hub_real: Vec<Display>,
     display_event_count: u64,
+    /// 上次因为系统显示器通知（屏单没变）去读显示器输入源的时刻
+    raw_kick_at: Option<Instant>,
     display_event_at: Option<Instant>,
     /// 最近一次发现屏幕列表真的变了，是谁发现的（event / poll）和时间
     display_change: Option<(&'static str, Instant)>,
@@ -1189,12 +1202,15 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         display_recheck: Vec::new(),
         park_retry: None,
         my_links: HashMap::new(),
+        dark: HashMap::new(),
+        look_at: None,
         peer_links: HashMap::new(),
         shared_mon: Mutex::default(),
         plan: Mutex::default(),
         zones_recheck: Mutex::default(),
         hub_real: real0.clone(),
         display_event_count: 0,
+        raw_kick_at: None,
         display_event_at: None,
         display_change: None,
         real: real0,
@@ -1747,6 +1763,7 @@ impl Engine {
             perms: self.my_perms.clone(),
             elsewhere: Vec::new(),
             owners: HashMap::new(),
+            dark: Vec::new(),
             hotkey: None,
             idle: self.idle_views(),
             absent: None,
@@ -1773,6 +1790,7 @@ impl Engine {
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
                 elsewhere: Vec::new(),
                 owners: HashMap::new(),
+            dark: Vec::new(),
                 hotkey: None,
                 idle: Vec::new(),
                 absent: None,
@@ -1787,6 +1805,7 @@ impl Engine {
             d.elsewhere = d.displays.iter().filter(|s| away.contains(&format!("{prefix}{}", s.id))).map(|s| s.id.clone()).collect();
             let plan = self.plan.lock().unwrap();
             d.owners = d.displays.iter().filter_map(|s| Some((s.id.clone(), plan.monitor_of(&d.id, &s.id)?.owner.dev()?.to_string()))).collect();
+            d.dark = d.displays.iter().filter(|s| self.is_dark(&plan, &d.id, &s.id)).map(|s| s.id.clone()).collect();
         }
         let mut found: Vec<FoundView> = self
             .found
@@ -2064,6 +2083,9 @@ impl Engine {
     }
 
     fn lost_peer(&mut self, peer: &str) {
+        if self.dark.remove(peer).is_some_and(|d| !d.is_empty()) {
+            self.refresh_zones();
+        }
         self.power_lost(peer);
         self.skip_lost(peer);
         self.drop_kb_from(peer);
@@ -2448,6 +2470,11 @@ impl Engine {
                     self.refresh_shared_links();
                 }
             }
+            Cmd::Dark(d) => {
+                let me = self.me.id.clone();
+                self.on_dark(me, d);
+            }
+            Cmd::Looked => self.on_looked(),
             Cmd::DisplaysChanged => self.on_displays_changed(),
             Cmd::DisplaysRead(real, by, ms, idle) => self.on_displays_read(real, by, ms, idle),
             Cmd::EnableIdle(only) => {
@@ -2819,6 +2846,13 @@ impl Engine {
         if conn.version >= crate::proto::VERSION_LINKS && !self.my_links.is_empty() {
             let _ = conn.tx.send(self.links_msg());
         }
+        if conn.version >= crate::proto::VERSION_DARK {
+            if let Some(d) = self.dark.get(&self.me.id).filter(|d| !d.is_empty()) {
+                let mut v: Vec<String> = d.iter().cloned().collect();
+                v.sort();
+                let _ = conn.tx.send(Msg::Dark(v));
+            }
+        }
         let mut conn = conn;
         if let (Some((_, port)), false, true) = (&self.udp, bt, conn.version >= VERSION_UDP) {
             let mut b = [0u8; 8];
@@ -2970,6 +3004,8 @@ impl Engine {
                 self.refresh_shared_links();
                 self.refresh_zones();
             }
+            Msg::Dark(d) => self.on_dark(peer.clone(), d.into_iter().collect()),
+            Msg::Look => self.on_look(),
             Msg::Showing { here, away } => self.on_showing(peer.clone(), crate::monitor::Report { here: here.into_iter().collect(), away: away.into_iter().collect() }),
             Msg::Collab { on, rev } => {
                 if rev > self.collab_rev {
@@ -2998,6 +3034,8 @@ impl Engine {
                 if let Some(p) = self.trusted.get_mut(&peer) {
                     p.displays = d;
                     self.save_peers();
+                    // 别的电脑的屏变了（常常是共享显示器切了输入、那边信号断了 / 来了）：本机也马上读一遍输入源
+                    self.kick_monitor_watch();
                     self.refresh_zones();
                     self.notify(Notice::Devices);
                 }

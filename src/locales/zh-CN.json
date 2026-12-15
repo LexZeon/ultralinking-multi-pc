@@ -139,6 +139,8 @@
   "elsewhereTag": "正在显示 {name}",
   "elsewhereAny": "正在显示别的电脑",
   "elsewhereTip": "{screen} 现在切到了另一台电脑的输入（从显示器读到的），键鼠不会进这块屏。切回来后几秒内自动恢复。",
+  "darkTag": "显示器关着 · 光标跳过",
+  "darkTip": "{screen} 关着、待机或没信号（从显示器读到的），光标像拔掉一样跳过它。开回来几秒内自动恢复。",
   "awayOnTip": "{screen} 现在显示的是别的电脑：标成「给别的电脑用」，{name} 的光标和窗口就不会跑进去",
   "awayOffTip": "{screen} 又给 {name} 用了：恢复",
   "awayLast": "每台电脑至少要留一块屏。",

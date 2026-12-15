@@ -69,6 +69,8 @@ pub struct Rect {
     pub away: bool,
     /// 确知这块屏此刻在显示它这台电脑（读到的输入源、或用户指定给这台）。同一块显示器叠着几份时，光标交给这份
     pub shows: bool,
+    /// 显示器关着 / 待机 / 没信号：像拔掉了一样，光标穿过它接到同一方向紧挨着的下一块（见 [`World::routes`]）
+    pub dark: bool,
 }
 
 /// 排列 v3 的单位：1 = 0.25 毫米。数值大小和像素差不多，面板的缩放手感不变。
@@ -306,6 +308,7 @@ impl World {
                     nh: s.height.max(1) as i64,
                     away: away.contains(&format!("{}/{}", d.id, s.id)),
                     shows: false,
+                    dark: false,
                 });
             }
         }
@@ -381,13 +384,15 @@ impl World {
         let mut out: Vec<Route> = Vec::new();
         let mut bridged: Vec<Route> = Vec::new();
         for (b, lo, hi) in self.touching(a, side) {
-            if b.dev == a.dev {
+            if b.dev == a.dev && !b.dark {
                 continue;
             }
-            if reachable(&b.dev) {
+            if reachable(&b.dev) && !b.dark {
                 out.push(Route { to: b, lo, hi, via: vec![] });
             } else {
-                self.bridge(a, b, side, reachable, vec![b.dev.clone()], &mut bridged, 0);
+                // 不可用的电脑、或关着的显示器（本机自己的也算）：穿过去接下一块
+                let via = if b.dev == a.dev { vec![] } else { vec![b.dev.clone()] };
+                self.bridge(a, b, side, reachable, via, &mut bridged, 0);
             }
         }
         for r in bridged {
@@ -403,17 +408,17 @@ impl World {
             return;
         }
         for (c, _, _) in self.touching(skip, side) {
-            if c.dev == a.dev {
+            if c.dev == a.dev && !c.dark {
                 continue;
             }
-            if reachable(&c.dev) {
+            if reachable(&c.dev) && !c.dark {
                 let (lo, hi) = span(a, c, side);
                 if hi > lo && !out.iter().any(|o| std::ptr::eq(o.to, c)) {
                     out.push(Route { to: c, lo, hi, via: via.clone() });
                 }
             } else {
                 let mut v = via.clone();
-                if !v.contains(&c.dev) {
+                if !v.contains(&c.dev) && c.dev != a.dev {
                     v.push(c.dev.clone());
                 }
                 self.bridge(a, c, side, reachable, v, out, depth + 1);
@@ -424,7 +429,7 @@ impl World {
     /// 本机所有通往 reachable 里电脑的边。reachable 之外的电脑（离线、锁屏…）不生成，但会像拔掉的显示器一样被跳过：见 [`World::routes`]。
     pub fn zones(&self, me: &str, reachable: &dyn Fn(&str) -> bool) -> Vec<Zone> {
         let mut out = Vec::new();
-        for a in self.rects.iter().filter(|r| r.dev == me) {
+        for a in self.rects.iter().filter(|r| r.dev == me && !r.dark) {
             for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
                 for r in self.routes(a, side, reachable) {
                     let (from, to) = (a.zone_bound(side, r.lo), a.zone_bound(side, r.hi));
@@ -589,6 +594,31 @@ mod tests {
                 {"id":"lex/DISPLAY1","x":3728,"y":240,"w":1360,"h":850}],
             "away": away});
         World::new(&layout, &devs)
+    }
+
+    /// 显示器关了（关机、待机、没信号）：像拔掉一样，光标穿过它接到同一方向紧挨着的下一块；
+    /// 开回来照旧。本机自己那块关了也一样（Mac 外星人往右，ASUS 关着 → 直接到 LexZeon）
+    #[test]
+    fn dark_monitor_is_skipped_like_unplugged() {
+        let all = |_: &str| true;
+        let mut w = shared_world(json!(["td/DISPLAY6", "td/DISPLAY5"]));
+        assert!(w.cross("mac", "3", Side::Right, 2559, 500, &all).is_none(), "ASUS 开着：外星人右边是 Mac 自己的 ASUS");
+        for r in w.rects.iter_mut().filter(|r| r.display == "5" || r.display == "DISPLAY5") {
+            r.dark = true;
+        }
+        let z = w.zones("mac", &all);
+        let to = w.cross("mac", "3", Side::Right, 2559, 300, &all).map(|l| l.dev);
+        assert_eq!(to, Some("lex".into()), "{z:?}");
+        assert!(z.iter().all(|z| z.display != "5"), "关着的屏不会是起点：{z:?}");
+        assert!(z.iter().filter(|z| z.target_dev == "lex").all(|z| z.via.is_empty()), "本机自己的屏关着不算跳过了电脑：{z:?}");
+        // LexZeon 往左：穿过关着的 ASUS 回到 Mac 外星人
+        assert_eq!(w.cross("lex", "DISPLAY1", Side::Left, 0, 300, &all).map(|l| (l.dev, l.display)), Some(("mac".into(), "3".into())), "{:?}", w.zones("lex", &all));
+        // 开回来：照旧
+        for r in w.rects.iter_mut() {
+            r.dark = false;
+        }
+        assert!(w.cross("mac", "3", Side::Right, 2559, 300, &all).is_none());
+        assert_eq!(w.cross("lex", "DISPLAY1", Side::Left, 0, 300, &all).map(|l| (l.dev, l.display)), Some(("mac".into(), "5".into())));
     }
 
     #[test]

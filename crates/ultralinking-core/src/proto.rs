@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 17;
+pub const VERSION: u16 = 18;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -38,6 +38,8 @@ pub const VERSION_PRESENCE: u16 = 16;
 /// 从这一版起发 Links：本机每块屏用什么接口接的（hdmi/dp/dvi/vga）。同一块显示器接在几台电脑上时，
 /// 几台用同一种接口就分不清输入源编码指的是谁，只按接口类型不能下结论
 pub const VERSION_LINKS: u16 = 17;
+/// 从这一版起认 Dark（本机哪些屏的显示器关着 / 待机：光标像拔掉一样跳过）和 Look（人刚回到键鼠前：各台看一眼显示器）
+pub const VERSION_DARK: u16 = 18;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -191,6 +193,13 @@ pub enum Msg {
 
     // —— 版本 17：本机各块屏的接口类型（屏 id，接口名），变了才发 ——
     Links(Vec<(String, String)>),
+
+    // —— 版本 18 ——
+    /// 本机这些屏的显示器关着 / 待机 / 没信号（读显示器的电源状态 VCP 0xD6，或回过话的显示器很久不回）：光标跳过它们。变了才发
+    Dark(Vec<String>),
+    /// 人刚回到键鼠前（停了一会儿又动了）：各台马上看一眼显示器（刚才可能按了显示器的按钮切输入、关机）。
+    /// 平时不勤问显示器，因为一问很多显示器就把自己的菜单关掉
+    Look,
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

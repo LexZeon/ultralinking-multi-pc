@@ -527,6 +527,10 @@ impl Platform for Mac {
         super::mac_ddc::read_vcp(id, 0x60).map(|(cur, _)| cur)
     }
 
+    fn ddc_power(&self, id: &str) -> Option<u16> {
+        super::mac_ddc::read_vcp(id, 0xD6).map(|(cur, _)| cur)
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         super::mac_ddc::write_vcp(id, 0x60, code)
     }

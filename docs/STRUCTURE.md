@@ -25,3 +25,19 @@
 - `ultralinking status` → `monitors.shared`：每块共享屏归谁、为什么（`readsHere` / `keep` / `userSet` / `othersAway` / `unknown`），本机每块屏的决定和原因。
 - `ultralinking status` → `handoffs`：最近 30 次键鼠归属变化和原因（`edge`、`hotkey…`、`localMouseMoved`、`peerLost`、`hookLost`……）。
 - 数据文件夹里的 `display-log.jsonl`（`kind: owner` 是归属变化）和 `ultralinking.log`（`键鼠归属：` 开头的行）。
+
+## 什么时候读显示器（DDC/CI）
+
+读显示器会关掉很多显示器自己的屏幕菜单（OSD），所以不勤问，靠事件：
+
+| 时机 | 读法 |
+|---|---|
+| 本机系统屏单变了（插拔、启用、摘掉、分辨率） | 马上读，之后 4 秒内 0.4 秒一次 |
+| 别的电脑屏单变了 / 读出换了输入 / 说某块屏关了 | 马上读，同上 |
+| 人停了 ≥2 秒又碰键鼠（刚才可能在按显示器按钮） | 本机看一眼，并发 `Msg::Look` 请别的电脑各看一眼 |
+| 平时兜底 | 只在人正用着这台（3 秒内碰过键鼠）时：协同开 10 秒一次，关 30 秒一次 |
+| 系统的杂通知（屏单没变） | 20 秒内最多读一次 |
+
+显示器关着（`Msg::Dark`，协议 18）：电源状态 VCP 0xD6 读出 2–5，或回过话的显示器连着 3 次、12 秒以上不回。
+引擎 `is_dark`（engine_displays.rs）是唯一判断：共享显示器正在显示的那台读出它关了，几份都算关；
+`World` 里 `Rect.dark` 像拔掉一样被穿过，本机光标也不进（hub away）。诊断：`status.monitors.shared.dark`、display-log `kind=dark`。

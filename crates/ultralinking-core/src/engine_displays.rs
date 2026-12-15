@@ -15,8 +15,70 @@ impl Engine {
                     r.shows = o == r.dev;
                 }
             }
+            r.dark = self.is_dark(&plan, &r.dev, &r.display);
         }
         w
+    }
+
+    /// 这块屏的显示器关着 / 待机 / 没信号：它那台电脑自己读出来的；
+    /// 共享显示器正在显示的那台读出它关了，就是整块显示器关了，几台电脑上的那份都算关着
+    pub(super) fn is_dark(&self, plan: &crate::shared::Plan, dev: &str, id: &str) -> bool {
+        let says = |d: &str, i: &str| self.dark.get(d).is_some_and(|s| s.contains(i));
+        if says(dev, id) {
+            return true;
+        }
+        plan.monitor_of(dev, id).is_some_and(|m| m.owner.dev().is_some_and(|o| m.copies.iter().any(|(d, i)| d == o && says(d, i))))
+    }
+
+    /// 某台电脑（本机或别的）说它哪些屏的显示器关着：本机的告诉别的电脑，重算光标的路
+    pub(super) fn on_dark(&mut self, dev: String, d: HashSet<String>) {
+        let before = self.dark.get(&dev).cloned().unwrap_or_default();
+        if before == d {
+            return;
+        }
+        log::info!("显示器关着 / 待机：{} {:?}（之前 {:?}）", self.name_of(&dev), d, before);
+        display_log(&self.cfg.dir, serde_json::json!({ "kind": "dark", "dev": dev, "dark": d }));
+        if dev == self.me.id {
+            let mut v: Vec<String> = d.iter().cloned().collect();
+            v.sort();
+            for &cid in self.sessions.values() {
+                if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_DARK) {
+                    let _ = c.tx.send(Msg::Dark(v.clone()));
+                }
+            }
+        } else {
+            // 别的电脑那份关了 / 开了：同一块显示器本机这份也看一眼
+            self.kick_monitor_watch();
+        }
+        if d.is_empty() {
+            self.dark.remove(&dev);
+        } else {
+            self.dark.insert(dev, d);
+        }
+        self.refresh_zones();
+        self.notify(Notice::Devices);
+    }
+
+    /// 人停了一会儿又回到本机键鼠前（本机已经看过显示器了）：请别的电脑也看一眼。两秒内只说一次
+    pub(super) fn on_looked(&mut self) {
+        let now = Instant::now();
+        if self.look_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+            return;
+        }
+        self.look_at = Some(now);
+        for &cid in self.sessions.values() {
+            if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_DARK) {
+                let _ = c.tx.send(Msg::Look);
+            }
+        }
+    }
+
+    /// 别的电脑说人刚回来：本机的显示器看一眼（只读一次，不连着勤读）
+    pub(super) fn on_look(&self) {
+        if let Some(t) = &self.monitor_thread {
+            self.mon.look.store(true, std::sync::atomic::Ordering::Release);
+            t.unpark();
+        }
     }
 
     /// 此刻在显示别的电脑的屏（"电脑/屏"）：各台自己读出的，加上共享显示器归属算出来的
@@ -52,27 +114,60 @@ impl Engine {
                 let mut dull: HashMap<String, (u32, Instant)> = HashMap::new();
                 // 回过话的屏：以后读不到多半是正在切输入，不按「根本不回话」那样一分钟才问一次
                 let mut answered: HashSet<String> = HashSet::new();
+                // 回过话的屏从什么时候起一直不回（连着几次）：够久就当显示器关了
+                let mut silent: HashMap<String, (Instant, u32)> = HashMap::new();
+                let mut dark: HashSet<String> = HashSet::new();
+                let mut last_dark: HashSet<String> = HashSet::new();
+                // 平时兜底的下一次读
+                let mut due = Instant::now();
+                let mut idle_prev = p.idle_ms().unwrap_or(0);
                 loop {
                     let want = ids.lock().unwrap().clone();
                     if want.is_empty() {
                         if last.take().is_some_and(|l| l != crate::monitor::Report::default()) {
                             let _ = ev.send(Ev::Cmd(Cmd::Showing(Default::default())));
                         }
+                        if !dark.is_empty() {
+                            dark.clear();
+                            let _ = ev.send(Ev::Cmd(Cmd::Dark(HashSet::new())));
+                        }
+                        silent.clear();
                         mon.readings.lock().unwrap().clear();
                         std::thread::park();
                         continue;
                     }
+                    let now = Instant::now();
                     let kicked = mon.kick.swap(false, std::sync::atomic::Ordering::AcqRel);
-                    if kicked {
-                        // 屏幕刚变过：读不出的屏也重新给机会
-                        dull.clear();
-                        mon.burst(Duration::from_secs(5));
+                    let looked = mon.look.swap(false, std::sync::atomic::Ordering::AcqRel);
+                    // 人停了一会儿又动了键鼠：刚才可能在按显示器的按钮（切输入、关机），看一眼，也请别的电脑看一眼
+                    let idle = p.idle_ms().unwrap_or(0);
+                    let back = idle_prev >= RETURN_IDLE_MS && idle < RETURN_IDLE_MS;
+                    idle_prev = idle;
+                    if back {
+                        let _ = ev.send(Ev::Cmd(Cmd::Looked));
                     }
+                    if kicked {
+                        // 屏幕刚变过（本机或别的电脑）：读不出的屏也重新给机会，接下来几秒读勤一点
+                        dull.clear();
+                        mon.burst(BURST);
+                    } else if back || looked {
+                        // 只看一眼：回过话的屏不等退避
+                        dull.retain(|id, _| !answered.contains(id));
+                    }
+                    let busy = mon.fast_until.lock().unwrap().is_some_and(|t| now < t);
+                    // 平时兜底只在有人用着这台时读：人没碰键鼠的时候多半正在按显示器的按钮开菜单，一问菜单就关了
+                    let calm = now >= due && idle < ACTIVE_IDLE_MS;
+                    // 回过话又不回了的屏到点重试（看它是不是关了 / 又开了）
+                    let retry = dull.iter().any(|(id, (_, next))| silent.contains_key(id) && now >= *next);
+                    if !(kicked || back || looked || busy || calm || retry) {
+                        std::thread::park_timeout(IDLE_CHECK.min(due.saturating_duration_since(now)).max(Duration::from_millis(50)));
+                        continue;
+                    }
+                    due = now + mon.interval();
                     let learned = inputs.lock().unwrap().clone();
                     let mut r = last.clone().unwrap_or_default();
                     r.here.retain(|i| want.contains(i));
                     r.away.retain(|i| want.contains(i));
-                    let now = Instant::now();
                     for id in &want {
                         if dull.get(id).is_some_and(|(_, next)| now < *next) {
                             continue;
@@ -81,7 +176,8 @@ impl Engine {
                         // 偶尔读错一次（显示器回的消息不对），读不到就再读一次
                         let t = Instant::now();
                         let a = p.ddc_input(id);
-                        let code = if a.is_some() { a } else { p.ddc_input(id) };
+                        // 偶尔读错一次就再读一次；回过话的屏读不到多半是显示器正忙（用户开着它的菜单、正在切输入），不再追着问
+                        let code = if a.is_some() || answered.contains(id) { a } else { p.ddc_input(id) };
                         let link = p.monitor_link(id);
                         if let Some(l) = link {
                             if links.insert(id.clone(), l) != Some(l) {
@@ -103,6 +199,25 @@ impl Engine {
                         if code.is_some() {
                             answered.insert(id.clone());
                         }
+                        // 显示器的电源状态（VCP 0xD6：1 开，2 待机，3 挂起，4 软关，5 关）。只问回过话的屏
+                        let power = if answered.contains(id) { p.ddc_power(id) } else { None };
+                        let off = match power {
+                            Some(v) => (2..=5).contains(&v),
+                            None if code.is_none() && answered.contains(id) => {
+                                let s = silent.entry(id.clone()).or_insert((now, 0));
+                                s.1 += 1;
+                                s.1 >= DARK_MISSES && now.duration_since(s.0) >= DARK_SILENT
+                            }
+                            None => false,
+                        };
+                        if code.is_some() || power.is_some() {
+                            silent.remove(id);
+                        }
+                        if off {
+                            dark.insert(id.clone());
+                        } else if code.is_some() || power.is_some() {
+                            dark.remove(id);
+                        }
                         if v.is_some() {
                             dull.remove(id);
                         } else {
@@ -111,6 +226,9 @@ impl Engine {
                             // 连续 10 次后改成一分钟问一次；屏幕一变（插拔、换输入、开协同）马上再问
                             let next = if code.is_none() && n >= 10 && !answered.contains(id) {
                                 now + Duration::from_secs(60)
+                            } else if code.is_none() && answered.contains(id) {
+                                // 回过话的屏这次没回：显示器在忙（多半人正在按它的按钮），退开 5、10、20、30 秒再问，别打断它的菜单
+                                now + Duration::from_secs((5u64 << (n - 1).min(3)).min(30))
                             } else if n >= 5 {
                                 now + Duration::from_secs(15)
                             } else {
@@ -124,17 +242,24 @@ impl Engine {
                         );
                     }
                     mon.readings.lock().unwrap().retain(|k, _| want.contains(k));
+                    silent.retain(|k, _| want.contains(k));
+                    let before = dark.len();
+                    dark.retain(|k| want.contains(k));
+                    if dark != last_dark || before != dark.len() {
+                        last_dark = dark.clone();
+                        let _ = ev.send(Ev::Cmd(Cmd::Dark(dark.clone())));
+                    }
                     if last.as_ref() != Some(&r) {
                         if last.is_some() {
                             // 刚切了输入：接下来几秒读快点，显示器常常要过一会儿才报稳定的值
-                            mon.burst(Duration::from_secs(5));
+                            mon.burst(BURST);
                         }
                         last = Some(r.clone());
                         if ev.send(Ev::Cmd(Cmd::Showing(r))).is_err() {
                             return;
                         }
                     }
-                    std::thread::park_timeout(mon.interval());
+                    std::thread::park_timeout(if mon.fast_until.lock().unwrap().is_some_and(|t| Instant::now() < t) { FAST } else { IDLE_CHECK });
                 }
             })
             .ok();
@@ -168,7 +293,12 @@ impl Engine {
         self.refresh_displays_from("event");
         // 系统往往分几步改完，过一会儿再看几次
         self.display_recheck = [300u64, 1000, 2500].iter().map(|&ms| now + Duration::from_millis(ms)).collect();
-        self.kick_monitor_watch();
+        // 系统的通知很杂（Windows 改个设置也会发），每次都去问显示器会打断它的菜单：
+        // 屏单真的变了由 apply_displays 马上读；只是通知、屏单没变的，20 秒内最多读一次
+        if self.raw_kick_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(20)) {
+            self.raw_kick_at = Some(now);
+            self.kick_monitor_watch();
+        }
     }
 
     /// 接着但没启用的显示器给界面看。摘掉的屏（「给别的电脑用」）是本软件有意关的，排列里已经有它，不再提
@@ -215,6 +345,8 @@ impl Engine {
             serde_json::json!({
                 "monitors": p.monitors.iter().map(|m| serde_json::json!({ "name": m.name, "owner": format!("{:?}", m.owner), "why": m.why, "copies": m.copies })).collect::<Vec<_>>(),
                 "mine": p.mine.iter().map(|(id, w, why)| serde_json::json!({ "id": id, "want": format!("{w:?}"), "why": why })).collect::<Vec<_>>(),
+                // 显示器关着 / 待机的屏（各台自己读出的）
+                "dark": self.dark,
             })
         };
         serde_json::json!({
@@ -295,6 +427,10 @@ impl Engine {
         let changed = if r == crate::monitor::Report::default() { self.showing.remove(&dev).is_some() } else { self.showing.insert(dev.clone(), r.clone()).as_ref() != Some(&r) };
         if !changed {
             return;
+        }
+        if dev != self.me.id {
+            // 别的电脑读出同一块显示器换了输入：本机这份也马上读一遍（不用等兜底的慢读）
+            self.kick_monitor_watch();
         }
         {
             let mut h: Vec<&String> = r.here.iter().collect();
@@ -387,6 +523,8 @@ impl Engine {
         if let Some(r) = self.showing.get(&self.me.id) {
             away_now.extend(r.away.iter().cloned());
         }
+        // 显示器关着的屏：本机光标也不进
+        away_now.extend(self.me.displays.iter().filter(|d| self.is_dark(&plan, &self.me.id, &d.id)).map(|d| d.id.clone()));
         self.hub.set_away(away_now);
         if !self.collab || !self.input_ok || !self.permission {
             self.shared.lock().unwrap().edges.clear();
@@ -463,6 +601,13 @@ impl Engine {
 
     pub(super) fn apply_displays(&mut self, real: Vec<Display>, by: &'static str) {
         let d = self.parked.merge(real.clone());
+        if d == self.me.displays && !real.is_empty() && real != self.hub_real {
+            // 排列里的屏单没变（摘着的屏一直算在里面），但系统那边真的变了：摘着的屏被系统 / 用户又启用了、
+            // 或者刚摘掉。共享显示器多半刚换了输入，马上读一遍
+            display_log(&self.cfg.dir, serde_json::json!({ "kind": "displays", "by": by, "before": displays_brief(&self.hub_real), "after": displays_brief(&real), "parked": self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect::<Vec<_>>() }));
+            self.hub_real = real.clone();
+            self.kick_monitor_watch();
+        }
         if d != self.me.displays && !real.is_empty() {
             display_log(&self.cfg.dir, serde_json::json!({ "kind": "displays", "by": by, "before": displays_brief(&self.hub_real), "after": displays_brief(&real), "parked": self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect::<Vec<_>>() }));
             self.hub_real = real.clone();
@@ -493,12 +638,30 @@ impl Engine {
 }
 
 /// 读显示器输入源的线程和引擎共用的状态
+/// 有动静（屏幕变了、读数变了）后读得勤的那几秒、那时多久读一次
+pub(super) const BURST: Duration = Duration::from_secs(4);
+pub(super) const FAST: Duration = Duration::from_millis(400);
+/// 平时兜底多久读一次（协同开着 / 关着）
+pub(super) const CALM_COLLAB: Duration = Duration::from_secs(10);
+pub(super) const CALM: Duration = Duration::from_secs(30);
+/// 平时兜底只在人用着这台时读：最近这么久内碰过键鼠
+pub(super) const ACTIVE_IDLE_MS: u64 = 3000;
+/// 停了这么久又碰键鼠，算「人刚回来」：看一眼显示器
+pub(super) const RETURN_IDLE_MS: u64 = 2000;
+/// 没事时多久看一次人回来没有（只读系统的空闲时间，不碰显示器）
+pub(super) const IDLE_CHECK: Duration = Duration::from_millis(500);
+/// 回过话的屏连着这么多次、这么久不回，当显示器关了（关机、待机、没信号）
+pub(super) const DARK_MISSES: u32 = 3;
+pub(super) const DARK_SILENT: Duration = Duration::from_secs(12);
+
 #[derive(Default)]
 pub(super) struct MonWatch {
     /// 协同开着：读得勤一点
     pub(super) collab: std::sync::atomic::AtomicBool,
     /// 屏幕刚变过，醒来要马上全读一遍
     pub(super) kick: std::sync::atomic::AtomicBool,
+    /// 人刚回到某台电脑前：醒来看一眼（只读一次）
+    pub(super) look: std::sync::atomic::AtomicBool,
     /// 到这个时刻之前读得很勤（刚有动静）
     pub(super) fast_until: Mutex<Option<Instant>>,
     pub(super) readings: Mutex<HashMap<String, MonReading>>,
@@ -517,14 +680,20 @@ impl MonWatch {
         *self.fast_until.lock().unwrap() = Some(Instant::now() + d);
     }
 
-    /// 下一轮读之前等多久
+    /// 下一轮读之前等多久。
+    ///
+    /// 读显示器（DDC/CI）会打断显示器自己的屏幕菜单：很多显示器一被问就把正开着的菜单关掉，
+    /// 以前协同开着每秒问一次，用户按显示器按钮打开菜单马上就被关掉。现在靠事件、不靠勤问：
+    /// - 切输入时总有一台电脑看到显示器变了（信号断了 / 来了、系统重排屏幕），那台和所有连着的电脑都马上读，
+    ///   接下来几秒读得勤（[`BURST`] 内 [`FAST`] 一次），切换照样一秒左右反映出来；
+    /// - 平时只是兜底：协同开着 [`CALM_COLLAB`] 一次（够人打开菜单选完输入），关着 [`CALM`] 一次
     pub(super) fn interval(&self) -> Duration {
         if self.fast_until.lock().unwrap().is_some_and(|t| Instant::now() < t) {
-            Duration::from_millis(300)
+            FAST
         } else if self.collab.load(std::sync::atomic::Ordering::Relaxed) {
-            Duration::from_secs(1)
+            CALM_COLLAB
         } else {
-            Duration::from_secs(4)
+            CALM
         }
     }
 }

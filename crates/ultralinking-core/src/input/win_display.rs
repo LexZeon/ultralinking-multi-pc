@@ -219,9 +219,13 @@ fn with_physical<T>(id: &str, f: impl FnOnce(windows_sys::Win32::Foundation::HAN
 
 /// 显示器现在用的输入源（MCCS 编码，比如 0x0F DP1、0x11 HDMI1；有的型号用自己的编码）
 pub fn get_input(id: &str) -> Option<u16> {
+    get_vcp(id, VCP_INPUT)
+}
+
+pub fn get_vcp(id: &str, vcp: u8) -> Option<u16> {
     with_physical(id, |h| unsafe {
         let (mut cur, mut max) = (0u32, 0u32);
-        (GetVCPFeatureAndVCPFeatureReply(h, VCP_INPUT, std::ptr::null_mut(), &mut cur, &mut max) != 0).then_some(cur as u16)
+        (GetVCPFeatureAndVCPFeatureReply(h, vcp, std::ptr::null_mut(), &mut cur, &mut max) != 0).then_some(cur as u16)
     })
 }
 

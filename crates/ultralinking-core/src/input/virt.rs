@@ -36,6 +36,10 @@ pub struct Virtual {
     detached: Mutex<Vec<Display>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
     pub inputs: Mutex<std::collections::HashMap<String, u16>>,
+    /// 显示器电源状态（VCP 0xD6），测试用：没有 = 读不到
+    pub powers: Mutex<std::collections::HashMap<String, u16>>,
+    /// 问过显示器几次（DDC 读输入源）：测试看平时有没有勤问、打断显示器的菜单
+    pub ddc_reads: std::sync::atomic::AtomicU64,
     /// 模拟本机用什么接口接每块屏
     pub links: Mutex<std::collections::HashMap<String, crate::monitor::Link>>,
     /// 模拟前台有全屏程序（游戏）
@@ -95,6 +99,8 @@ impl Virtual {
             cursor_locked: std::sync::atomic::AtomicBool::new(false),
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
+            ddc_reads: Default::default(),
+            powers: Default::default(),
             links: Mutex::default(),
             changed: Mutex::default(),
             idle: Mutex::default(),
@@ -114,6 +120,10 @@ impl Virtual {
 
     pub fn timed_log(&self) -> Vec<(Instant, Injected)> {
         self.log.lock().unwrap().clone()
+    }
+
+    pub fn ddc_reads(&self) -> u64 {
+        self.ddc_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn clear_log(&self) {
@@ -234,7 +244,14 @@ impl Platform for Virtual {
         self.notify_displays();
         Ok(())
     }
+    fn ddc_power(&self, id: &str) -> Option<u16> {
+        if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
+            return None;
+        }
+        self.powers.lock().unwrap().get(id).copied()
+    }
     fn ddc_input(&self, id: &str) -> Option<u16> {
+        self.ddc_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 和真的一样：摘掉的屏够不着
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
             return None;
