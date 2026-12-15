@@ -809,6 +809,8 @@ struct Engine {
     pin_state: Mutex<PinState>,
     /// 到时候再算一遍边和摘屏（等读显示器的结果）
     zones_recheck: Mutex<Option<Instant>>,
+    /// 上次记进 display-log 的系统屏单
+    hub_real: Vec<Display>,
     display_event_count: u64,
     display_event_at: Option<Instant>,
     /// 最近一次发现屏幕列表真的变了，是谁发现的（event / poll）和时间
@@ -1045,6 +1047,24 @@ fn preset_code(dir: &std::path::Path) -> Option<String> {
     (until > now_ms() && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
 }
 
+/// 屏幕变化记录（display-log.jsonl，在数据文件夹里，常开）：每次系统里的屏变了、本软件摘 / 接 / 启用屏、
+/// 哪台电脑读出哪块显示器在显示谁，各记一行，带 UTC 毫秒时间。超过 1MB 换成 .old 再重写，最多占 2MB
+fn display_log(dir: &std::path::Path, mut v: serde_json::Value) {
+    use std::io::Write;
+    v["t"] = serde_json::json!(now_ms());
+    let path = dir.join("display-log.jsonl");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::rename(&path, dir.join("display-log.old.jsonl"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{v}");
+    }
+}
+
+fn displays_brief(d: &[Display]) -> Vec<String> {
+    d.iter().map(|d| format!("{} {} {}x{}@{},{}", d.id, d.name, d.width, d.height, d.x, d.y)).collect()
+}
+
 /// 先写临时文件再改名：写到一半断电或崩溃，原文件还是完整的
 fn write_atomic(path: &std::path::Path, data: &[u8]) {
     let tmp = path.with_extension("json.tmp");
@@ -1073,6 +1093,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let id = device_id(&public);
     let parked = Parked::load(&cfg.dir);
     let real0 = cfg.platform.displays();
+    display_log(&cfg.dir, serde_json::json!({ "kind": "start", "version": env!("CARGO_PKG_VERSION"), "displays": displays_brief(&real0), "parked": parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect::<Vec<_>>() }));
     let me = DeviceInfo { id: id.clone(), name: cfg.name.clone(), os: cfg.platform.os().into(), displays: parked.merge(real0.clone()) };
 
     let listener = match TcpListener::bind(("0.0.0.0", cfg.port)).await {
@@ -1150,6 +1171,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         auto_hold: Mutex::default(),
         pin_state: Mutex::default(),
         zones_recheck: Mutex::default(),
+        hub_real: real0.clone(),
         display_event_count: 0,
         display_event_at: None,
         display_change: None,
@@ -2049,9 +2071,16 @@ impl Engine {
     }
 
     fn on_showing(&mut self, dev: String, r: crate::monitor::Report) {
-        let changed = if r == crate::monitor::Report::default() { self.showing.remove(&dev).is_some() } else { self.showing.insert(dev.clone(), r.clone()) != Some(r) };
+        let changed = if r == crate::monitor::Report::default() { self.showing.remove(&dev).is_some() } else { self.showing.insert(dev.clone(), r.clone()).as_ref() != Some(&r) };
         if !changed {
             return;
+        }
+        {
+            let mut h: Vec<&String> = r.here.iter().collect();
+            let mut a: Vec<&String> = r.away.iter().collect();
+            h.sort();
+            a.sort();
+            display_log(&self.cfg.dir, serde_json::json!({ "kind": "showing", "dev": dev, "here": h, "away": a }));
         }
         if dev == self.me.id {
             let m = self.showing_msg().unwrap_or(Msg::Showing { here: vec![], away: vec![] });
@@ -2156,7 +2185,8 @@ impl Engine {
         }
         if !fresh.is_empty() {
             log::info!("别的电脑读出显示器切走了，在本机启用：{fresh:?}");
-            self.parked.flap.lock().unwrap().record("enable", fresh.iter().map(|s| s.to_string()).collect());
+            let why = serde_json::json!({ "awayByOthers": self.showing.iter().filter(|(d, _)| **d != self.me.id).map(|(d, r)| (d.clone(), r.away.iter().cloned().collect::<Vec<_>>())).collect::<HashMap<_, _>>() });
+            self.parked.flap.lock().unwrap().record_why("enable", fresh.iter().map(|s| s.to_string()).collect(), why);
             let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdle(Some(want.iter().cloned().collect()))));
         }
         let _ = self.ev_tx.send(Ev::Cmd(Cmd::IdleWoken(want)));
@@ -2222,7 +2252,15 @@ impl Engine {
         let mine_here = self.showing.get(&self.me.id).map(|r| r.here.clone()).unwrap_or_default();
         // 让本机摘掉它的那台电脑掉线了（退出软件、睡眠、断网、关机）：显示器多半还在显示它，先不接回来，
         // 免得光标和窗口跑进看不见的屏。显示器真的切过来时 Windows 会自己启用它，本机读到「在显示本机」就放开
-        hold.retain(|id, peer| !self.sessions.contains_key(peer) && !mine_here.contains(id));
+        // 那台电脑还在线也一样：它的读数时有时无（读不出来≠切走了），只有它亲自读出切走了、或本机读出在显示本机才接回来，
+        // 不然读数一闪就摘一次接一次，桌面跟着来回重排
+        let name_of = |id: &str| self.me.displays.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+        let peer_away = |peer: &str, id: &str| {
+            let name = name_of(id);
+            let away = self.showing.get(peer).map(|r| &r.away);
+            self.trusted.get(peer).is_some_and(|p| p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &name) && away.is_some_and(|a| a.contains(&d.id))))
+        };
+        hold.retain(|id, peer| !mine_here.contains(id) && !peer_away(peer, id));
         let mut out: HashSet<String> = hold.keys().filter(|id| !already.contains(*id)).cloned().collect();
         let mut others = self.showing.clone();
         others.remove(&self.me.id);
@@ -2234,7 +2272,6 @@ impl Engine {
             infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
         let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         let prefix = format!("{}/", self.me.id);
-        let name_of = |id: &str| self.me.displays.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
         let fresh: Vec<String> = crate::monitor::elsewhere(&online, &others)
             .into_iter()
             .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
@@ -2317,6 +2354,8 @@ impl Engine {
     fn apply_displays(&mut self, real: Vec<Display>, by: &'static str) {
         let d = self.parked.merge(real.clone());
         if d != self.me.displays && !real.is_empty() {
+            display_log(&self.cfg.dir, serde_json::json!({ "kind": "displays", "by": by, "before": displays_brief(&self.hub_real), "after": displays_brief(&real), "parked": self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect::<Vec<_>>() }));
+            self.hub_real = real.clone();
             self.display_change = Some((by, Instant::now()));
             // 系统说会通知、却是轮询先看到的（比如 Mac 上没有主运行循环）：不再信通知，回到勤快的轮询
             if by == "poll" && self.display_events && self.display_event_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
@@ -4787,6 +4826,8 @@ struct Flap {
     /// (什么时候, 做了什么, 哪些屏)
     log: std::collections::VecDeque<(std::time::SystemTime, Instant, &'static str, Vec<String>)>,
     paused_until: Option<Instant>,
+    /// 写 display-log.jsonl 的文件夹
+    dir: Option<std::path::PathBuf>,
 }
 
 impl Flap {
@@ -4795,6 +4836,17 @@ impl Flap {
     const PAUSE: Duration = Duration::from_secs(300);
 
     fn record(&mut self, what: &'static str, ids: Vec<String>) {
+        self.record_why(what, ids, serde_json::Value::Null);
+    }
+
+    fn record_why(&mut self, what: &'static str, ids: Vec<String>, why: serde_json::Value) {
+        // 刚做完、系统屏单还没跟上又做了一遍同样的：算同一次
+        if self.log.back().is_some_and(|e| e.2 == what && e.3 == ids && e.1.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        if let Some(d) = &self.dir {
+            display_log(d, serde_json::json!({ "kind": "auto", "what": what, "ids": ids, "why": why }));
+        }
         self.log.push_back((std::time::SystemTime::now(), Instant::now(), what, ids));
         while self.log.len() > 20 {
             self.log.pop_front();
@@ -4803,6 +4855,9 @@ impl Flap {
         let recent = self.log.iter().filter(|e| now.duration_since(e.1) < Self::WINDOW).count();
         if recent >= Self::LIMIT && self.paused_until.is_none_or(|t| now >= t) {
             log::warn!("两分钟内自动改了 {recent} 次桌面，先停 5 分钟自动摘接，免得屏幕和光标来回跳");
+            if let Some(d) = &self.dir {
+                display_log(d, serde_json::json!({ "kind": "flapPause", "count": recent, "pauseS": Self::PAUSE.as_secs() }));
+            }
             self.paused_until = Some(now + Self::PAUSE);
         }
     }
@@ -4836,7 +4891,7 @@ impl Parked {
         let read = |f: &str| std::fs::read(dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let inputs = read("monitor-inputs.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), flap: Arc::default() }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
     }
 
     fn save(dir: &std::path::Path, list: &[Display]) {
@@ -4900,11 +4955,14 @@ impl Parked {
         }
         {
             let mut f = self.flap.lock().unwrap();
+            let mut a: Vec<&String> = auto.iter().collect();
+            a.sort();
+            let why = serde_json::json!({ "away": want, "auto": a, "user": user });
             if !detach.is_empty() {
-                f.record("park", detach.iter().map(|d| d.id.clone()).collect());
+                f.record_why("park", detach.iter().map(|d| d.id.clone()).collect(), why.clone());
             }
             if !restored.is_empty() {
-                f.record("restore", restored.clone());
+                f.record_why("restore", restored.clone(), why);
             }
         }
         *self.failed.lock().unwrap() = None;
@@ -5094,5 +5152,21 @@ mod flap_tests {
         f.record("restore", vec!["D0".into()]);
         assert!(f.paused());
         assert_eq!(f.json()["history"].as_array().unwrap().len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod flap_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn same_change_twice_counts_once() {
+        let mut f = Flap::default();
+        f.record("park", vec!["D5".into()]);
+        f.record("park", vec!["D5".into()]);
+        f.record("restore", vec!["D5".into()]);
+        f.record("park", vec!["D5".into()]);
+        assert!(!f.paused());
+        assert_eq!(f.log.len(), 3);
     }
 }
