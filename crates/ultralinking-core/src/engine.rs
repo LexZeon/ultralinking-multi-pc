@@ -863,6 +863,8 @@ struct Engine {
     drag_none: bool,
     /// 这次键鼠交出去的时刻
     remote_at: Option<Instant>,
+    /// 上次看到的 input::GRAB_DRIFTS
+    drifts_seen: u64,
 
     pairing: Option<PairState>,
     clip: Option<std::sync::mpsc::Sender<ClipReq>>,
@@ -1178,6 +1180,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         park: None,
         drag_none: false,
         remote_at: None,
+        drifts_seen: 0,
         pairing: None,
         clip: None,
         clip_known: HashMap::new(),
@@ -2755,6 +2758,14 @@ impl Engine {
                 self.cfg.platform.grab(c.0, c.1);
                 self.park = None;
             }
+            return;
+        }
+        // 钩子当场冻住过本机光标（Mac 上系统把鼠标重新关联了）：键鼠一直在给别的电脑，换个停放点就好
+        let drifts = crate::input::GRAB_DRIFTS.load(std::sync::atomic::Ordering::Relaxed);
+        if drifts != self.drifts_seen {
+            self.drifts_seen = drifts;
+            log::warn!("交出期间本机光标被系统放开、已当场冻住（第 {drifts} 次）");
+            self.park = Some(c);
             return;
         }
         match self.park {

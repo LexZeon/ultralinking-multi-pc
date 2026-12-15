@@ -233,6 +233,10 @@ struct Held {
 /// 本机真鼠标（不是注入的）上次动的时刻（进程启动后的毫秒，0 = 没动过）：
 /// 被控时系统光标对不上注入位置，只有本机的人刚动过鼠标才以系统光标为准；否则只是系统处理落后，不拽回
 pub static LOCAL_MOVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 键鼠交出期间，本机光标被系统重新跟鼠标关联（Mac）、动了，钩子已经当场冻住的次数：
+/// 这时键鼠照常只给别的电脑，不是本机的人在本机用，引擎不要因此收回
+pub static GRAB_DRIFTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 pub fn mono_ms() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1

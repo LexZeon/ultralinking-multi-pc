@@ -204,6 +204,17 @@ fn screen_names() -> std::collections::HashMap<CGDirectDisplayID, String> {
 }
 
 // 事件类型
+/// 交出时光标冻住的位置（打包的 x、y）
+static FROZEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn pack(x: i32, y: i32) -> i64 {
+    ((x as i64) << 32) | (y as u32 as i64)
+}
+
+fn unpack(v: i64) -> (i32, i32) {
+    ((v >> 32) as i32, v as i32)
+}
+
 const LEFT_DOWN: u32 = 1;
 const LEFT_UP: u32 = 2;
 const RIGHT_DOWN: u32 = 3;
@@ -284,6 +295,17 @@ fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
         let swallow = match ty {
             MOVED | LEFT_DRAGGED | RIGHT_DRAGGED | OTHER_DRAGGED => {
                 let p = CGEventGetLocation(ev);
+                if hub.grabbed() {
+                    // 交出期间光标应该冻在原地。系统有时会把鼠标和光标重新关联起来（光标在本机跟着动，
+                    // 别的电脑上也在动 = 一只鼠标操作两台）：当场再冻住，键鼠照常只给别的电脑
+                    let (fx, fy) = unpack(FROZEN.load(Ordering::Acquire));
+                    let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
+                    if (x - fx).abs() > 2 || (y - fy).abs() > 2 {
+                        CGAssociateMouseAndMouseCursorPosition(0);
+                        FROZEN.store(pack(x, y), Ordering::Release);
+                        super::GRAB_DRIFTS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 let dx = CGEventGetIntegerValueField(ev, F_DELTA_X) as f64;
                 let dy = CGEventGetIntegerValueField(ev, F_DELTA_Y) as f64;
                 hub.on_motion(p.x.floor() as i32, p.y.floor() as i32, dx, dy)
@@ -582,6 +604,8 @@ impl Platform for Mac {
     }
 
     fn grab(&self, _x: i32, _y: i32) {
+        let (x, y) = self.cursor();
+        FROZEN.store(pack(x, y), Ordering::Release);
         unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
         hide();
     }
