@@ -1880,3 +1880,35 @@ async fn window_drag_across_edge_releases_once_at_edge() {
     let ups2 = b.v.log().iter().filter(|e| **e == Injected::Button { b: 0, down: false }).count();
     assert_eq!(ups, ups2, "物理松开不再给 B");
 }
+
+/// 自动摘掉的屏：让它摘的那台电脑还在线，但读数一时读不出来（读不出≠切走了）——不能接回来，
+/// 不然读数一闪就摘一次接一次，桌面来回重排（TD 上 ASUS 每 5 分钟翻一轮）。那台亲自读出切走了才接回
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_parked_stays_parked_when_peer_reading_drops_out() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("blip-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("blip-m"), vec![named("4", "AW2726DL", 0)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x110F);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    until("Windows 自动摘掉外星人", || w.v.displays().len() == 1).await;
+    // Mac 一时读不出
+    m.v.inputs.lock().unwrap().remove("4");
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(w.v.displays().len(), 1, "Mac 读不出不等于切走了，不能接回来");
+    // Mac 亲自读出切走了（在显示 HDMI 那一路）
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    let t = Instant::now();
+    while w.v.displays().len() != 2 && t.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("接回用了 {:?}", t.elapsed());
+    assert_eq!(w.v.displays().len(), 2, "Mac 读出切走后接回来");
+    w.h.shutdown();
+    m.h.shutdown();
+}

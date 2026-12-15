@@ -2249,7 +2249,15 @@ impl Engine {
         let mine_here = self.showing.get(&self.me.id).map(|r| r.here.clone()).unwrap_or_default();
         // 让本机摘掉它的那台电脑掉线了（退出软件、睡眠、断网、关机）：显示器多半还在显示它，先不接回来，
         // 免得光标和窗口跑进看不见的屏。显示器真的切过来时 Windows 会自己启用它，本机读到「在显示本机」就放开
-        hold.retain(|id, peer| !self.sessions.contains_key(peer) && !mine_here.contains(id));
+        // 那台电脑还在线也一样：它的读数时有时无（读不出来≠切走了），只有它亲自读出切走了、或本机读出在显示本机才接回来，
+        // 不然读数一闪就摘一次接一次，桌面跟着来回重排
+        let name_of = |id: &str| self.me.displays.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+        let peer_away = |peer: &str, id: &str| {
+            let name = name_of(id);
+            let away = self.showing.get(peer).map(|r| &r.away);
+            self.trusted.get(peer).is_some_and(|p| p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, &name) && away.is_some_and(|a| a.contains(&d.id))))
+        };
+        hold.retain(|id, peer| !mine_here.contains(id) && !peer_away(peer, id));
         let mut out: HashSet<String> = hold.keys().filter(|id| !already.contains(*id)).cloned().collect();
         let mut others = self.showing.clone();
         others.remove(&self.me.id);
@@ -2261,7 +2269,6 @@ impl Engine {
             infos.iter().filter(|d| d.id == self.me.id || self.sessions.contains_key(&d.id)).map(|d| (d.id.as_str(), d.displays.as_slice())).collect();
         let pins: Vec<String> = self.layout.get("pinned").and_then(|p| p.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         let prefix = format!("{}/", self.me.id);
-        let name_of = |id: &str| self.me.displays.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
         let fresh: Vec<String> = crate::monitor::elsewhere(&online, &others)
             .into_iter()
             .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
@@ -4816,6 +4823,10 @@ impl Flap {
     }
 
     fn record_why(&mut self, what: &'static str, ids: Vec<String>, why: serde_json::Value) {
+        // 刚做完、系统屏单还没跟上又做了一遍同样的：算同一次
+        if self.log.back().is_some_and(|e| e.2 == what && e.3 == ids && e.1.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
         if let Some(d) = &self.dir {
             display_log(d, serde_json::json!({ "kind": "auto", "what": what, "ids": ids, "why": why }));
         }
@@ -5124,5 +5135,21 @@ mod flap_tests {
         f.record("restore", vec!["D0".into()]);
         assert!(f.paused());
         assert_eq!(f.json()["history"].as_array().unwrap().len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod flap_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn same_change_twice_counts_once() {
+        let mut f = Flap::default();
+        f.record("park", vec!["D5".into()]);
+        f.record("park", vec!["D5".into()]);
+        f.record("restore", vec!["D5".into()]);
+        f.record("park", vec!["D5".into()]);
+        assert!(!f.paused());
+        assert_eq!(f.log.len(), 3);
     }
 }
