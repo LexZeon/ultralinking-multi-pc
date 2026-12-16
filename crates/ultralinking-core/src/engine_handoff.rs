@@ -26,6 +26,7 @@ impl Engine {
         }
         self.kb_back();
         self.injector.enter(x, y);
+        self.clip_poll();
         let name = self.name_of(peer);
         self.notify(Notice::ControlledBy { dev: Some(peer.to_string()), name: Some(name) });
     }
@@ -94,6 +95,7 @@ impl Engine {
         if on {
             if self.collab && self.input_ok {
                 self.kb_from.entry(peer.to_string()).or_default();
+                self.clip_poll();
             }
         } else {
             self.drop_kb_from(peer);
@@ -134,6 +136,9 @@ impl Engine {
 
     /// 那台不再只把键盘交给本机：松开它按着、还没抬起的键（只它的）
     pub(super) fn drop_kb_from(&mut self, peer: &str) {
+        if self.kb_from.contains_key(peer) {
+            self.clip_poll_leaving(); // 键盘走之前：刚复制的也带走
+        }
         if let Some(held) = self.kb_from.remove(peer) {
             for hid in held {
                 self.injector.key(hid, false);

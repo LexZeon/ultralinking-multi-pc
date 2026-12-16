@@ -3059,10 +3059,11 @@ impl Engine {
                 if !self.collab {
                     return;
                 }
-                self.clip_known.insert(peer, text_hash(&text));
+                self.clip_known.insert(peer.clone(), text_hash(&text));
                 if let Some(c) = &self.clip {
                     let _ = c.send(ClipReq::Set(text));
                 }
+                self.clip_onward(&peer);
             }
             // —— 被控方 ——
             Msg::Enter { display: _, x, y } => self.accept_control(&peer, x, y),
@@ -3114,6 +3115,8 @@ impl Engine {
             Msg::FileGet { .. } | Msg::FileHead { .. } | Msg::FileData(_) | Msg::FileErr { .. } => {}
             Msg::Release => {
                 if self.controlled_by.as_deref() == Some(&peer) {
+                    // 人刚离开本机（热键跳走、急停、收回）：最后看一眼剪贴板，刚复制的也带走
+                    self.clip_poll_leaving();
                     self.drag_abort_on_release();
                     self.injector.release_all();
                     self.set_controlled(None, "release");
@@ -3342,6 +3345,10 @@ impl Engine {
                 }
                 self.release_local(None, "viewStarted");
                 if self.send(&dev, Msg::Enter { display, x, y }) {
+                    // 剪贴板跟过去（和推边过去一样）
+                    if let Some(c) = &self.clip {
+                        let _ = c.send(ClipReq::Read { peer: dev.clone() });
+                    }
                     self.view_ctl = Some(dev);
                     self.hub.set_esc_watch(true);
                 } else {

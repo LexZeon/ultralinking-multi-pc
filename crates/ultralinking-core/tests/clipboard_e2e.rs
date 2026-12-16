@@ -168,3 +168,185 @@ async fn screenshot_of_another_computer_lands_on_this_clipboard() {
     assert_eq!(v["error"], "collabOff", "{v}");
     let _ = std::fs::remove_file(&out);
 }
+
+fn introduce(a: &Node, b: &Node) {
+    let s = b.h.status();
+    let d = &b.h.devices()[0];
+    a.h.add_peer_address(&s.id, &d.name, &d.os, format!("127.0.0.1:{}", s.port).parse().unwrap());
+}
+
+fn txt(s: &str) -> Content {
+    Content { text: Some(s.into()), ..Default::default() }
+}
+
+/// 在被控的电脑上复制的，不管怎么回来（热键 / 急停、本机鼠标一动、推边）都已经在控制方的剪贴板里
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_on_the_controlled_computer_is_home_however_you_come_back() {
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    let aid = a.h.status().id;
+    let hub = a.v.hub().unwrap();
+
+    // ① 急停 / 热键回本机（不经过推边）
+    a.clip.copy(txt("from A"));
+    until("A 交出键鼠", || {
+        hub.on_motion(1599, 500, 4.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    until("B 拿到 A 的", || b.clip.get() == txt("from A")).await;
+    b.clip.copy(txt("copied on B"));
+    // 人在 B 上按了复制、过一会儿才回来：这期间就该送到 A
+    until("A 已有 B 复制的", || a.clip.get() == txt("copied on B")).await;
+    a.h.release();
+    until("回到 A", || !hub.grabbed()).await;
+    assert_eq!(a.clip.get(), txt("copied on B"));
+
+    // ② 收回之后 B 自己又复制（没人在操作 B）：不送 A，A 的不被改
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.clip.copy(txt("B alone"));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(a.clip.get(), txt("copied on B"), "没人在操作 B 时，B 的复制不该改 A");
+
+    // ③ 再过去：A 的内容照样送到 B；B 原有的旧内容不会被反送回来
+    a.clip.copy(txt("A again"));
+    until("A 交出键鼠", || {
+        hub.on_motion(1599, 500, 4.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 拿到 A 的", || b.clip.get() == txt("A again")).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(a.clip.get(), txt("A again"));
+    let seq = b.clip.0.lock().unwrap().0;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(b.clip.0.lock().unwrap().0, seq, "不来回写");
+    a.h.release();
+    until("回到 A", || !hub.grabbed()).await;
+}
+
+/// A | B | C：在 B 上复制，马上推到 C，C 拿到的是 B 复制的，不是 A 原来的
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_on_the_middle_computer_reaches_the_next_one() {
+    let a = node("A").await;
+    let b = node("B").await;
+    let c = node("C").await;
+    let (aid, bid, cid) = (a.h.status().id, b.h.status().id, c.h.status().id);
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    introduce(&b, &c);
+    for (n, ids) in [(&a, [&bid, &cid]), (&b, [&aid, &cid]), (&c, [&aid, &bid])] {
+        until("全部连上", || ids.iter().all(|id| n.h.devices().iter().any(|d| &d.id == *id && d.online))).await;
+    }
+    a.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":aid,"x":0,"y":0},{"id":bid,"x":1600,"y":0},{"id":cid,"x":3200,"y":0}],"links":{"disabled":[]}}));
+    for n in [&b, &c] {
+        until("排列同步", || n.h.layout().is_some_and(|l| l["devices"][2]["x"] == 3200)).await;
+    }
+    a.clip.copy(txt("old on A"));
+    let hub = a.v.hub().unwrap();
+    until("到 B", || {
+        hub.on_motion(1599, 300, 5.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    until("B 拿到 A 的", || b.clip.get() == txt("old on A")).await;
+    // 复制完立刻过去（比 B 自己报变化还快）
+    b.clip.copy(Content { text: Some("copied on B".into()), html: Some("<b>copied on B</b>".into()), ..Default::default() });
+    hub.on_motion(0, 0, 5000.0, 0.0);
+    until("交给 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    until("C 拿到 B 复制的", || c.clip.get().text.as_deref() == Some("copied on B")).await;
+    assert_eq!(c.clip.get().html.as_deref(), Some("<b>copied on B</b>"));
+    until("A 也有", || a.clip.get().text.as_deref() == Some("copied on B")).await;
+    // 留一会儿：不会被 A 原来的旧内容盖回去
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(c.clip.get().text.as_deref(), Some("copied on B"));
+
+    // 热键直接跳回 B（不挨着推边）：C 上复制的也带过去
+    c.clip.copy(txt("copied on C"));
+    a.h.take_control(&bid);
+    until("回到 B", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    until("B 拿到 C 复制的", || b.clip.get() == txt("copied on C")).await;
+}
+
+/// 总览大图上「操作」那台：剪贴板也跟过去，那台上复制的也回来
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clipboard_follows_operating_in_the_overview() {
+    use ultralinking_core::engine::ViewInput;
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    a.clip.copy(txt("from A"));
+    a.h.view_input(&bid, ViewInput::Point { display: "1".into(), nx: 0.5, ny: 0.5 });
+    until("B 被操作", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    until("B 拿到 A 的", || b.clip.get() == txt("from A")).await;
+    b.clip.copy(txt("copied on B"));
+    until("A 拿到 B 复制的", || a.clip.get() == txt("copied on B")).await;
+    a.h.view_input(&bid, ViewInput::End);
+}
+
+/// 只有键盘跟过去（键盘跟着最后一次点击走）：在那台上复制的也回到键盘的主人
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_where_only_the_keyboard_went_comes_back() {
+    let a = node("A").await;
+    let b = node("B").await;
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    let aid = a.h.status().id;
+    let (ha, hb) = (a.v.hub().unwrap(), b.v.hub().unwrap());
+    until("两边的边生效", || !ha.zones().is_empty() && !hb.zones().is_empty()).await;
+    b.clip.copy(txt("B before"));
+    // A 上用 A 的鼠标点一下：B 的键盘跟到 A
+    ha.on_button(0, true);
+    ha.on_button(0, false);
+    until("B 的键盘跟到 A", || b.h.status().keyboard.as_deref() == Some(aid.as_str())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.clip.get(), Content::default(), "只交键盘时不把 B 的旧内容塞给 A");
+    a.clip.copy(txt("copied on A"));
+    until("B 拿到", || b.clip.get() == txt("copied on A")).await;
+    // B 上点一下：键盘回 B；之后 A 再复制，不送
+    hb.on_button(0, true);
+    hb.on_button(0, false);
+    until("键盘回 B", || b.h.status().keyboard.is_none()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.clip.copy(txt("A alone"));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(b.clip.get(), txt("copied on A"));
+}
+
+/// 被操作时复制了大文件：不马上传（可能只在那台上用），人离开那台时再带走
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn big_files_copied_while_controlled_go_when_you_leave() {
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    let aid = a.h.status().id;
+    let hub = a.v.hub().unwrap();
+    until("A 交出键鼠", || {
+        hub.on_motion(1599, 500, 4.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    let src = tmpdir("bigsrc");
+    std::fs::create_dir_all(&src).unwrap();
+    let f = std::fs::File::create(src.join("big.bin")).unwrap();
+    f.set_len(70 << 20).unwrap();
+    drop(f);
+    b.clip.copy(Content { text: Some("big.bin".into()), files: vec![src.join("big.bin")], ..Default::default() });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(a.clip.get().files.is_empty(), "大文件不在被操作时马上传");
+    a.h.release();
+    until("回到 A", || !hub.grabbed()).await;
+    // 调试版加密慢，70MB 要十几秒
+    let t = Instant::now();
+    while a.clip.get().files.len() != 1 {
+        assert!(t.elapsed() < Duration::from_secs(90), "等不到：离开时带走");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(std::fs::metadata(&a.clip.get().files[0]).unwrap().len(), 70 << 20);
+    let _ = std::fs::remove_dir_all(&src);
+}
