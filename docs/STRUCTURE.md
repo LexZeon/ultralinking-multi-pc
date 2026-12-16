@@ -41,3 +41,7 @@
 显示器关着（`Msg::Dark`，协议 18）：电源状态 VCP 0xD6 读出 2–5，或一直稳稳回话（连着回过 3 次）的显示器连着 3 次、12 秒以上不回；时灵时不灵的（Mac 经 HDMI 转接的 ASUS）永远不当关了。
 引擎 `is_dark`（engine_displays.rs）是唯一判断：共享显示器正在显示的那台读出它关了，几份都算关；
 `World` 里 `Rect.dark` 像拔掉一样被穿过，本机光标也不进（hub away）。诊断：`status.monitors.shared.dark`、display-log `kind=dark`。
+
+## 共享剪贴板跟着人走（PR #24，合进 61zlp4）
+
+被操作的电脑一复制就把剪贴板送回控制方，控制方再转给键鼠此刻所在的那台；接管、交出、键盘跟随时各读一次。改动集中在 engine_clip.rs。
