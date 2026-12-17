@@ -742,6 +742,13 @@ async fn away_display_switches_monitor_input() {
     a.h.set_layout(layout(vec![]));
     until("恢复", || a.v.displays().len() == 2).await;
     until("切回本机", || now() == Some(0x11)).await;
+    // 4. 刚接回的屏头几次读不到（12-17 LexZeon）：等它能读了照样切回本机
+    a.h.set_layout(layout(vec![format!("{id}/2")]));
+    until("又切走摘掉", || a.v.displays().len() == 1 && now() == Some(0x0F)).await;
+    a.v.ddc_mute.store(3, std::sync::atomic::Ordering::Relaxed);
+    a.h.set_layout(layout(vec![]));
+    until("恢复", || a.v.displays().len() == 2).await;
+    until("读到了再切回本机", || now() == Some(0x11)).await;
     let saved = std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap();
     assert!(saved.contains("\"here\":17") && saved.contains("\"away\":15"), "{saved}");
     a.h.shutdown();

@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 pub const STEADY: Duration = Duration::from_secs(3);
 /// 读出「不在显示我」要连着报这么久才算（切走比切来可靠：只读出别的输入就够，按键切换后 1–2 秒内跟上）
 pub const AWAY_STEADY: Duration = Duration::from_secs(1);
-/// 面板刚改了「给谁用」：本软件正在把显示器切过去（接回、切输入、重新协商），这段时间里跟它相反的读数是显示器还没跟上，不算一次操作；过了还这么读才算
-pub const SETTLE: Duration = Duration::from_secs(10);
+/// 面板刚改了「给谁用」：本软件正在把显示器切过去（接回、切输入、重新协商），这段时间里跟它相反的读数是显示器还没跟上，不算一次操作；过了还这么读才算。
+/// 要比闲时读显示器的间隔（10 秒）长出一截，保证切完以后至少又读过一次
+pub const SETTLE: Duration = Duration::from_secs(20);
 /// 本机系统里自己出现的共享屏要连着在这么久才算一次操作（12-17 真机：显示器扫输入时会 1.5 秒内出现又没了）
 pub const APPEAR_STEADY: Duration = Duration::from_secs(2);
 /// 标给别人、却刚出现在本机的屏：先等这么久的读数再决定摘不摘（免得摘掉一块正在看的屏）
@@ -697,15 +698,15 @@ mod tests {
             assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("lex".into()), "{t}");
         }
         w.say("lex", &["DISPLAY2"], &[]);
-        for t in [17.2, 20.3, 30.0] {
+        for t in [17.2, 20.3, 35.0] {
             let p = w.at("mac", t);
             assert!(p.claim.is_empty(), "{t}");
             assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("lex".into()), "{t}");
         }
         // 之后用户按按键切回 Mac：LexZeon 一直读出不在显示自己 → 照样算 Mac 的
         w.say("lex", &[], &["DISPLAY2"]);
-        w.at("mac", 40.0);
-        let p = w.at("mac", 41.1);
+        w.at("mac", 50.0);
+        let p = w.at("mac", 51.1);
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
         assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
     }
@@ -721,8 +722,8 @@ mod tests {
         w.at("mac", 10.0);
         w.say("lex", &[], &["DISPLAY2"]);
         w.at("mac", 12.0);
-        assert!(w.at("mac", 19.9).claim.is_empty());
-        let p = w.at("mac", 20.1);
+        assert!(w.at("mac", 29.9).claim.is_empty());
+        let p = w.at("mac", 30.1);
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
         assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
     }

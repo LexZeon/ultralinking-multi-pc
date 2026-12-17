@@ -1248,9 +1248,18 @@ pub(super) fn save_inputs(dir: &std::path::Path, inp: &HashMap<String, Inputs>) 
 
 /// 让显示器切到本机这一路。返回 false：还不知道本机这一路的编码（读到的就是别的电脑那一路，或者读不到）
 pub(super) fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs, shared: bool) -> bool {
-    let cur = p.ddc_input(id);
     let link = p.monitor_link(id);
     let (here, away) = e.usable(link, shared);
+    let mut cur = p.ddc_input(id);
+    // 刚接回来的屏，系统要一会儿才能经它读写显示器（12-17 LexZeon：接回 0.8 秒时读不到，就没切，
+    // 显示器停在 Mac 那一路）。知道本机这一路时多读几次，最多 3 秒；读不到就不切（不盲写）
+    for _ in 0..6 {
+        if cur.is_some() || here.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        cur = p.ddc_input(id);
+    }
     match (here, cur) {
         (Some(h), Some(c)) if c != h => {
             p.ddc_set_input(id, h);

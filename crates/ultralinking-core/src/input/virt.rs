@@ -42,6 +42,8 @@ pub struct Virtual {
     pub ddc_reads: std::sync::atomic::AtomicU64,
     /// 重新协商过几次（降一档再升回）
     pub relinks: std::sync::atomic::AtomicU64,
+    /// 接下来这么多次读显示器输入读不到（像刚接回的屏系统还没准备好）
+    pub ddc_mute: std::sync::atomic::AtomicU64,
     /// 模拟本机用什么接口接每块屏
     pub links: Mutex<std::collections::HashMap<String, crate::monitor::Link>>,
     /// 模拟前台有全屏程序（游戏）
@@ -103,6 +105,7 @@ impl Virtual {
             inputs: Mutex::new(std::collections::HashMap::new()),
             ddc_reads: Default::default(),
             relinks: Default::default(),
+            ddc_mute: Default::default(),
             powers: Default::default(),
             links: Mutex::default(),
             changed: Mutex::default(),
@@ -262,6 +265,9 @@ impl Platform for Virtual {
         self.ddc_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 和真的一样：摘掉的屏够不着
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
+            return None;
+        }
+        if self.ddc_mute.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
             return None;
         }
         self.inputs.lock().unwrap().get(id).copied()
