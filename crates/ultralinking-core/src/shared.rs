@@ -28,6 +28,10 @@ pub const SETTLE: Duration = Duration::from_secs(20);
 pub const APPEAR_STEADY: Duration = Duration::from_secs(2);
 /// 标给别人、却刚出现在本机的屏：先等这么久的读数再决定摘不摘（免得摘掉一块正在看的屏）
 pub const FRESH_WAIT: Duration = Duration::from_secs(3);
+/// 屏断开不到这么久又接上 = 抖了一下（显示器换输入、开菜单、待机时线路会断一下），不是有人在系统里启用它
+pub const BLIP: Duration = Duration::from_secs(5);
+/// 一块共享屏这么久没再见到，才忘掉「最后一次是谁操作的」（短暂看不到时照样记着）
+pub const FORGET: Duration = Duration::from_secs(24 * 3600);
 
 /// 一台电脑：在不在线、有哪些屏（本机的含已经摘掉的）
 pub struct Dev<'a> {
@@ -158,6 +162,10 @@ pub struct Tracker {
     appeared: HashMap<String, Instant>,
     /// 型号键 → 用户这次改选择之前归哪台（切过去的途中显示器还会照它读）
     before: HashMap<String, String>,
+    /// 本机屏上次从系统里消失的时刻（很快又出现 = 抖了一下）
+    gone_at: HashMap<String, Instant>,
+    /// 型号键 → 最近一次还看得到这块共享屏的时刻
+    alive: HashMap<String, Instant>,
 }
 
 fn key(name: &str) -> String {
@@ -202,12 +210,25 @@ impl Tracker {
         let now = inp.now;
         let Some(prev) = self.active_prev.replace(inp.active.clone()) else { return };
         let mine = |id: &str| monitors.iter().find(|m| m.copies.iter().any(|(d, i)| d == inp.me && i == id)).map(|m| key(&m.name));
+        // 系统自己断开的（不是本软件摘的）才算可能的抖动
+        for id in prev.difference(inp.active).filter(|i| !inp.parked.contains(*i)) {
+            self.gone_at.insert(id.clone(), now);
+        }
+        self.gone_at.retain(|_, t| now.duration_since(*t) < BLIP * 4);
+        // 本软件不能摘屏的电脑（Mac）：屏在系统里出现 / 消失只是线路通断（显示器换输入、开菜单、待机都会），不是有人在系统里启用它
+        if !inp.can_act {
+            self.appearing.clear();
+            self.parked_prev = inp.parked.clone();
+            return;
+        }
         // 本软件接回（上次摘着、这次不摘了）或启用的，不算
         for id in inp.active.difference(&prev) {
             let Some(k) = mine(id) else { continue };
             // 本软件接回的：上次摘着、这次已经不在摘着的单子里。还在单子里却出现了 = 系统自己（或用户）启用的
             let ours = (self.parked_prev.contains(id) && !inp.parked.contains(id)) || self.woke_at.get(&k).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(10));
-            if !ours {
+            // 刚断开一下又接上：抖动，不是操作
+            let blip = self.gone_at.get(id).is_some_and(|t| now.duration_since(*t) < BLIP);
+            if !ours && !blip {
                 self.appearing.insert(id.clone(), now);
             }
         }
@@ -245,14 +266,15 @@ impl Tracker {
         };
 
         // 读数从什么时候起一直是「在显示我」
-        let reported = |dev: &str, id: &str, here: bool| inp.reports.get(dev).is_some_and(|r| if here { r.here.contains(id) } else { r.away.contains(id) });
+        // 本机摘掉的屏读不到了：摘之前留下的读数作废
+        let reported = |dev: &str, id: &str, here: bool| !(dev == inp.me && inp.parked.contains(id)) && inp.reports.get(dev).is_some_and(|r| if here { r.here.contains(id) } else { r.away.contains(id) });
         self.here_since.retain(|k, _| k.split_once('/').is_some_and(|(d, i)| reported(d, i, true)));
         self.away_since.retain(|k, _| k.split_once('/').is_some_and(|(d, i)| reported(d, i, false)));
         for (dev, r) in inp.reports {
-            for id in &r.here {
+            for id in r.here.iter().filter(|i| reported(dev, i, true)) {
                 self.here_since.entry(format!("{dev}/{id}")).or_insert(now);
             }
-            for id in &r.away {
+            for id in r.away.iter().filter(|i| reported(dev, i, false)) {
                 self.away_since.entry(format!("{dev}/{id}")).or_insert(now);
             }
         }
@@ -359,8 +381,15 @@ impl Tracker {
             m.owner = owner;
             m.why = why;
         }
-        self.owners.retain(|k, _| monitors.iter().any(|m| key(&m.name) == *k));
-        self.last.retain(|k, _| monitors.iter().any(|m| key(&m.name) == *k));
+        // 共享屏一时看不到（换输入时某台上的那份断开一下）照样记着最后一次操作，很久不见才忘
+        for m in &monitors {
+            self.alive.insert(key(&m.name), now);
+        }
+        self.alive.retain(|_, t| now.duration_since(*t) < FORGET);
+        let alive = self.alive.clone();
+        self.owners.retain(|k, _| alive.contains_key(k));
+        self.last.retain(|k, _| alive.contains_key(k));
+        self.before.retain(|k, _| alive.contains_key(k));
         plan.claim.dedup();
         if !inp.collab {
             plan.claim.clear();
@@ -459,6 +488,8 @@ mod tests {
         t0: Instant,
         tr: Tracker,
         me: Option<&'static str>,
+        /// 本软件不能摘屏的电脑
+        cannot: HashSet<&'static str>,
     }
 
     impl World {
@@ -475,6 +506,7 @@ mod tests {
                 t0: Instant::now(),
                 tr: Tracker::default(),
                 me: None,
+                cannot: HashSet::new(),
             }
         }
 
@@ -506,12 +538,13 @@ mod tests {
                 active: &active,
                 parked: &self.parked,
                 idle: &self.idle,
-                can_act: true,
+                can_act: !self.cannot.contains(me),
                 collab: true,
                 now: self.t0 + Duration::from_secs_f32(secs),
             };
             let p = self.tr.step(&inp);
-            self.parked = p.park.clone();
+            // 不能摘屏的电脑上什么也没摘（计划里的 park 只是照用户标记的说法）
+            self.parked = if self.cannot.contains(me) { HashSet::new() } else { p.park.clone() };
             p
         }
     }
@@ -707,6 +740,61 @@ mod tests {
         w.say("lex", &[], &["DISPLAY2"]);
         w.at("mac", 50.0);
         let p = w.at("mac", 51.1);
+        assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
+        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+    }
+
+    /// 12-17 build.210：选「仅 Mac」后 LexZeon 摘了 ASUS；换输入时 Mac 上那份断开 1.5 秒，共享屏分组跟着没了，
+    /// 「最后一次操作」被删，分组回来时 LexZeon 摘之前留下的「在显示我」被当成新操作抢了回去
+    #[test]
+    fn brief_absence_keeps_last_operation_and_parked_readings_are_void() {
+        let mut w = World::new();
+        w.td.retain(|s| s.id != "DISPLAY5");
+        let asus = w.mac.iter().find(|s| s.id == "5").cloned().unwrap();
+        w.say("lex", &["DISPLAY2"], &[]);
+        w.at("lex", 0.0);
+        assert_eq!(w.at("lex", 3.1).monitor_of("lex", "DISPLAY2").unwrap().owner, Owner::Sure("lex".into()));
+        // 面板选「仅 Mac」：LexZeon 摘掉
+        w.away = set(&["lex/DISPLAY2"]);
+        let p = w.at("lex", 10.0);
+        assert_eq!(p.park, set(&["DISPLAY2"]));
+        // Mac 上那份断开一下又回来（LexZeon 的读数还是摘之前的「在显示我」）
+        w.mac.retain(|s| s.id != "5");
+        w.at("lex", 12.0);
+        w.mac.push(asus);
+        for t in [13.5, 14.0, 17.0, 30.0] {
+            let p = w.at("lex", t);
+            assert!(p.claim.is_empty(), "{t}: 摘之前的读数不是新操作");
+            assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()), "{t}");
+            assert_eq!(p.park, set(&["DISPLAY2"]), "{t}");
+        }
+    }
+
+    /// 12-17 build.210：ASUS 经转接头接 Mac，显示器换输入 / 开菜单 / 待机时 Mac 系统里它断开 1.5 秒又接上，
+    /// Mac 把「出现」当成用户切到 Mac，把「仅 LexZeon」改成了「仅 Mac」。不能摘屏的电脑上，出现不算操作
+    #[test]
+    fn appearing_where_we_cannot_park_is_not_an_operation() {
+        let mut w = World::new();
+        w.cannot.insert("mac");
+        let asus = w.mac.iter().find(|s| s.id == "5").cloned().unwrap();
+        w.away = set(&["mac/5", "td/DISPLAY5"]);
+        w.at("mac", 0.0);
+        w.at("mac", 1.0);
+        for i in 0..3 {
+            let t = 10.0 + i as f32 * 20.0;
+            w.mac.retain(|s| s.id != "5");
+            assert!(w.at("mac", t).claim.is_empty());
+            w.mac.push(asus.clone());
+            for dt in [1.5, 4.0, 8.0] {
+                let p = w.at("mac", t + dt);
+                assert!(p.claim.is_empty(), "{}: 出现不算操作", t + dt);
+                assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("lex".into()));
+            }
+        }
+        // Mac 读到的显示器读数照样算：读出在显示 Mac → 归 Mac
+        w.say("mac", &["5"], &[]);
+        w.at("mac", 80.0);
+        let p = w.at("mac", 83.1);
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
         assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
     }

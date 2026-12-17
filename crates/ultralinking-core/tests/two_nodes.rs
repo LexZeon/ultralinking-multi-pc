@@ -742,6 +742,9 @@ async fn away_display_switches_monitor_input() {
     a.h.set_layout(layout(vec![]));
     until("恢复", || a.v.displays().len() == 2).await;
     until("切回本机", || now() == Some(0x11)).await;
+    // 软件把显示器切到了本机：读数判断不了黑屏，重新协商一次（12-17 LexZeon 读出在显示本机，画面却是黑的）
+    let relinks = || a.v.relinks.load(std::sync::atomic::Ordering::Relaxed);
+    until("切到本机后重新协商一次", || relinks() == 1).await;
     // 4. 刚接回的屏头几次读不到（12-17 LexZeon）：等它能读了照样切回本机
     a.h.set_layout(layout(vec![format!("{id}/2")]));
     until("又切走摘掉", || a.v.displays().len() == 1 && now() == Some(0x0F)).await;
@@ -749,6 +752,25 @@ async fn away_display_switches_monitor_input() {
     a.h.set_layout(layout(vec![]));
     until("恢复", || a.v.displays().len() == 2).await;
     until("读到了再切回本机", || now() == Some(0x11)).await;
+    until("又重新协商一次", || relinks() == 2).await;
+    // 5. 只读：只看不动。标走不摘、不切输入、不重新协商
+    a.h.set_pref("monitorControl", serde_json::json!("read"));
+    a.h.set_layout(layout(vec![format!("{id}/2")]));
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(a.v.displays().len(), 2, "只读时不摘屏");
+    assert_eq!(now(), Some(0x11), "只读时不切输入");
+    assert_eq!(a.h.status().monitors.unwrap()["monitorControl"], serde_json::json!("read"));
+    // 用户按按键切走再切回：只读，照样不重新协商
+    input(0x0F);
+    user_back(&a).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    input(0x11);
+    user_back(&a).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(relinks(), 2, "只读时不改分辨率");
+    // 改回读写：照标记摘掉、切走
+    a.h.set_pref("monitorControl", serde_json::json!("write"));
+    until("读写：照标记摘掉", || a.v.displays().len() == 1 && now() == Some(0x0F)).await;
     let saved = std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap();
     assert!(saved.contains("\"here\":17") && saved.contains("\"away\":15"), "{saved}");
     a.h.shutdown();
@@ -1331,9 +1353,9 @@ async fn shared_monitor_switch_is_quick() {
     let (aid, bid) = (a.h.status().id, b.h.status().id);
     let elsewhere = |n: &Node, dev: &str| n.h.devices().into_iter().find(|d| d.id == dev).map(|d| d.elsewhere).unwrap_or_default();
     until("B 的 ASUS 在显示别人", || elsewhere(&b, &bid) == vec!["5".to_string()]).await;
-    // 平时（几秒没动静）：协同开着也只是十秒兜底读一次，不打断显示器菜单
+    // 平时（几秒没动静）：不定时读，不打断显示器菜单
     let calm = |n: &Node| n.h.status().monitors.unwrap()["ddcEveryMs"].as_u64();
-    until("A 平时读得慢", || calm(&a).is_some_and(|ms| ms >= 10_000)).await;
+    until("A 平时不读", || calm(&a).is_none()).await;
     // A 读出在显示自己是一次操作：把「仅 A」写进排列（之后才算平时）
     until("A 认出操作写进排列", || a.h.layout().is_some_and(|v| v["pinned"]["asuspa279"] == serde_json::json!(aid))).await;
     tokio::time::sleep(Duration::from_millis(4500)).await;

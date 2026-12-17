@@ -130,6 +130,14 @@ fn pair_cancel(app: AppHandle) {
     }
 }
 
+/// 黑屏时重新点亮本机这块屏（降一档分辨率再升回）
+#[tauri::command]
+fn relink_display(app: AppHandle, id: String) {
+    if let Some(e) = engine(&app) {
+        e.relink_display(&id);
+    }
+}
+
 /// 接着但没启用的显示器：在本机启用（扩展到它们）
 #[tauri::command]
 fn enable_idle_monitors(app: AppHandle) {
@@ -632,6 +640,7 @@ pub fn run() {
             pair_cancel,
             forget_device,
             enable_idle_monitors,
+            relink_display,
             take_control,
             set_lock,
             open_permission_settings,

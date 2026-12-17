@@ -320,5 +320,12 @@
   "skip_asleep": "Sleeping · skipped",
   "skip_noControl": "No permission · skipped",
   "linkAway": "{name} can't be used right now, so this edge is idle; it joins again when it's back.",
-  "bridgeTip": "{skipped} is away, so {a} and {b} connect directly, like unplugging a monitor. The arrangement comes back when it returns."
+  "bridgeTip": "{skipped} is away, so {a} and {b} connect directly, like unplugging a monitor. The arrangement comes back when it returns.",
+  "monitorControl": "Monitors",
+  "monitorRead": "Read only",
+  "monitorWrite": "Read & write",
+  "monitorControlTip": "Read only: watch and show only; never switches inputs, removes screens or changes resolution. Read & write: a monitor belongs to whoever used it last. Applies to all computers.",
+  "monitorReadNote": "Monitor control is read only: the app watches but changes nothing. Switch to Read & write to let it act.",
+  "monitorRelink": "Wake screen",
+  "monitorRelinkTip": "If it stays black: drop the resolution one step and back so the monitor locks on again"
 }

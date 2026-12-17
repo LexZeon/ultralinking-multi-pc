@@ -15,6 +15,7 @@
 //!   ultralinking collab on|off           开关协同模式
 //!   ultralinking border on|off           被看、被操控时亮蓝框（默认关，所有电脑一起）
 //!   ultralinking keep-awake on|off       在别的电脑上用着时这台不黑屏、不睡、不闲置锁屏（默认开，所有电脑一起）
+//!   ultralinking monitors read|write     显示器操控：只读（只看不动）/ 读写（谁最后操作归谁，默认），所有电脑一起
 //!   ultralinking lock-together on|off    锁一台，其他几台跟着锁（默认关，所有电脑一起）
 //!   ultralinking take <id>               键鼠直接交给某台电脑（地图总览里的「操控」）
 //!   ultralinking perms                   每台电脑缺哪些系统权限（辅助功能、屏幕录制、防火墙）
@@ -380,6 +381,7 @@ pub fn main(args: &[String]) -> i32 {
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
         ["keep-awake", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "keepAwake", "value": *on == "on" })),
+        ["monitors", m @ ("read" | "write")] => live("setPref", serde_json::json!({ "key": "monitorControl", "value": *m })),
         ["lock-together", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "lockTogether", "value": *on == "on" })),
         ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),
         // 共用偏好：switchKeys ctrlAlt|ctrlShift|altShift|off、edgeMode instant|dwell|double、edgeDelay 毫秒、edgeCorners / findCursor true|false、switchNums '{"id":1}'

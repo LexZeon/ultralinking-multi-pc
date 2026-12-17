@@ -320,5 +320,12 @@
   "skip_asleep": "要睡了 · 光标跳过它",
   "skip_noControl": "没授权 · 光标跳过它",
   "linkAway": "{name} 暂时用不了，这条边先不通；它回来后自动接上。",
-  "bridgeTip": "{skipped} 暂时不在，{a} 和 {b} 先直接连着，像拔掉了一块显示器；它回来后自动恢复原样。"
+  "bridgeTip": "{skipped} 暂时不在，{a} 和 {b} 先直接连着，像拔掉了一块显示器；它回来后自动恢复原样。",
+  "monitorControl": "显示器",
+  "monitorRead": "只读",
+  "monitorWrite": "读写",
+  "monitorControlTip": "只读：只看、只显示，不切输入、不摘接屏、不改分辨率。读写：谁最后操作，显示器就归谁。所有电脑一起。",
+  "monitorReadNote": "显示器操控是只读：软件只看不动，要改请切到读写。",
+  "monitorRelink": "重新点亮",
+  "monitorRelinkTip": "黑屏时点一下：本机降一档分辨率再升回，重新和显示器握手"
 }

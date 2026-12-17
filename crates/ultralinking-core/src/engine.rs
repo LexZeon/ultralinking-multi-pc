@@ -335,6 +335,10 @@ enum Cmd {
     EnableIdle(Option<Vec<String>>),
     /// 启用做完了（成功与否）
     EnableIdleDone(Result<(), String>),
+    /// 本软件刚把这块屏的显示器切到本机那一路（接回时）：过一会儿重新协商一次（读数判断不了黑屏）
+    SwitchedHere(String),
+    /// 用户在面板上点了「重新点亮」
+    RelinkNow(String),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -414,6 +418,10 @@ impl Handle {
     /// 把接着但没启用的显示器启用（Windows 扩展到它们）。做完发 Notice::IdleEnabled
     pub fn enable_idle_monitors(&self) {
         self.cmd(Cmd::EnableIdle(None))
+    }
+    /// 黑屏了：让本机这块屏降一档分辨率再升回，重新协商一次（面板「重新点亮」；只读时不做）
+    pub fn relink_display(&self, id: &str) {
+        self.cmd(Cmd::RelinkNow(id.into()))
     }
     /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
@@ -2385,6 +2393,8 @@ impl Engine {
                 }
                 self.save_prefs();
                 self.apply_switch();
+                // 显示器只读 / 读写变了：马上照新模式重算（改回读写就照现在的归属摘接）
+                self.refresh_zones();
                 let m = Msg::Prefs { rev, json: self.prefs.to_string() };
                 self.broadcast(VERSION_COLLAB, m);
                 self.publish();
@@ -2485,9 +2495,16 @@ impl Engine {
                 self.on_dark(me, d);
             }
             Cmd::Looked => self.on_looked(),
+            Cmd::SwitchedHere(id) => self.relink_switched(&id),
+            Cmd::RelinkNow(id) => self.relink_now(&id),
             Cmd::DisplaysChanged => self.on_displays_changed(),
             Cmd::DisplaysRead(real, by, ms, idle) => self.on_displays_read(real, by, ms, idle),
             Cmd::EnableIdle(only) => {
+                if !self.monitor_write() {
+                    log::info!("显示器操控是只读：不启用屏");
+                    let _ = self.ev_tx.send(Ev::Cmd(Cmd::EnableIdleDone(Err("readOnly".into()))));
+                    return;
+                }
                 let (p, tx) = (self.cfg.platform.clone(), self.ev_tx.clone());
                 std::thread::spawn(move || {
                     let before: Vec<String> = p.displays().into_iter().map(|d| d.id).collect();
@@ -2999,6 +3016,7 @@ impl Engine {
                             self.prefs = v;
                             self.save_prefs();
                             self.apply_switch();
+                            self.refresh_zones();
                             self.publish();
                             self.notify(Notice::Prefs);
                         }

@@ -43,6 +43,14 @@
           <button role="tab" id="tab-overview" data-view="overview" data-i18n="viewOverview"></button>
         </nav>
         <span class="spacer" data-tauri-drag-region></span>
+        <!-- 显示器操控：只读 / 读写，放在工具栏上一眼看得到 -->
+        <div class="mon-mode" id="mon-mode" role="radiogroup" data-i18n-title="monitorControlTip">
+          <span data-i18n="monitorControl"></span>
+          <div class="seg glass">
+            <button role="radio" data-mode="read" data-i18n="monitorRead"></button>
+            <button role="radio" data-mode="write" data-i18n="monitorWrite"></button>
+          </div>
+        </div>
         <label class="switch" data-i18n-title="collabTip">
           <span id="collab-label" data-i18n="collab"></span>
           <input type="checkbox" id="collab" role="switch" />

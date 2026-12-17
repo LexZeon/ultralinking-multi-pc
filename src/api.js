@@ -187,6 +187,10 @@ export async function pairCancel() {
   if (inTauri) return tauri.core.invoke("pair_cancel");
 }
 
+export async function relinkDisplay(id) {
+  if (inTauri) return tauri.core.invoke("relink_display", { id });
+}
+
 export async function enableIdleMonitors() {
   if (inTauri) return tauri.core.invoke("enable_idle_monitors");
 }

@@ -131,6 +131,14 @@ body.live-on .live-hint-off, body:not(.live-on) .live-hint-on { display: none; }
 .switch:active input:checked + .track .thumb { transform: translateX(6px); }
 .switch input:focus-visible + .track { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 2px; }
 
+/* —— 显示器操控：只读 / 读写（分段按钮，当前那段高亮） —— */
+.mon-mode { display: flex; align-items: center; gap: 8px; color: var(--label-2); margin-right: 14px; user-select: none; }
+.mon-mode .seg { display: flex; padding: 2px; border-radius: 9px; gap: 2px; }
+.mon-mode .seg button { font: inherit; font-size: 12px; border: 0; background: none; color: var(--label-2); padding: 3px 10px; border-radius: 7px; cursor: pointer; }
+.mon-mode .seg button[aria-checked="true"] { background: var(--accent); color: #fff; }
+.mon-mode .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mon-mode.read .seg button[aria-checked="true"] { background: var(--orange, #ff9f0a); }
+
 /* —— 展厅 —— */
 .stage {
   position: relative; flex: 1; margin: 14px 24px 20px; min-height: 300px; overflow: hidden; touch-action: none;

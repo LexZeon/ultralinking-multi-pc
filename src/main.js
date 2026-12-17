@@ -82,6 +82,13 @@ async function init() {
   const pl = $("pref-lock-together");
   pl.checked = shared.lockTogether === true;
   pl.addEventListener("change", () => api.setSharedPref("lockTogether", pl.checked));
+  // 显示器操控：只读 / 读写（默认读写，所有电脑共用）
+  setMonMode(shared.monitorControl);
+  for (const b of document.querySelectorAll("#mon-mode button"))
+    b.addEventListener("click", () => {
+      setMonMode(b.dataset.mode);
+      api.setSharedPref("monitorControl", b.dataset.mode);
+    });
   live.init({
     stage,
     mode: () => mode,
@@ -1253,6 +1260,19 @@ function setPin(g, dev) {
   if (off.length) showToast(t("awayWin", { name: off.map((c) => c.dev.name).join("、") }), 5000);
 }
 
+let monMode = "write";
+function setMonMode(m) {
+  monMode = m === "read" ? "read" : "write";
+  const box = $("mon-mode");
+  box.classList.toggle("read", monMode === "read");
+  for (const b of box.querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.mode === monMode));
+  try {
+    renderShared();
+  } catch {
+    // 设备列表还没载入：载入后会画
+  }
+}
+
 function renderShared() {
   const box = $("shared-note");
   box.replaceChildren();
@@ -1262,6 +1282,12 @@ function renderShared() {
   const h = document.createElement("h2");
   h.textContent = t("monitorsTitle");
   box.append(h);
+  if (monMode === "read") {
+    const p = document.createElement("p");
+    p.className = "hint mon-note ask";
+    p.textContent = t("monitorReadNote");
+    box.append(p);
+  }
   for (const g of list) {
     const pin = pinOf(g.name);
     const row = document.createElement("div");
@@ -1311,6 +1337,16 @@ function renderShared() {
       b.className = "mon-fix";
       b.textContent = t("monitorUseOther", { name: nameOf(fix) });
       b.addEventListener("click", () => setPin(g, fix));
+      row.append(b);
+    }
+    // 本机（Windows）那份归本机：黑屏时一键重新点亮
+    const mine = g.copies.find((c) => c.dev.local && c.dev.os === "windows");
+    if (monMode === "write" && mine && (owner ?? pin) === mine.dev.id) {
+      const b = document.createElement("button");
+      b.className = "mon-fix";
+      b.textContent = t("monitorRelink");
+      b.title = t("monitorRelinkTip");
+      b.addEventListener("click", () => api.relinkDisplay(mine.s.id));
       row.append(b);
     }
     box.append(row);
@@ -1619,6 +1655,7 @@ async function setupLang() {
     }
     if (typeof p.keepAwake === "boolean") $("pref-keep-awake").checked = p.keepAwake;
     if (typeof p.lockTogether === "boolean") $("pref-lock-together").checked = p.lockTogether;
+    if (typeof p.monitorControl === "string") setMonMode(p.monitorControl);
   });
 }
 
