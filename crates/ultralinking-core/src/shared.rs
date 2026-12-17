@@ -56,6 +56,11 @@ pub struct Input<'a> {
     pub parked: &'a HashSet<String>,
     /// 本机接着但没启用的显示器（型号名）
     pub idle: &'a [String],
+    /// 本机以前当过共享屏、现在系统里没有的显示器（型号名）：显示器切到别的输入时有的接口（DP）连这块屏都看不到，
+    /// 线还接着。也算本机的一份（屏 id "idle:型号"），但不去启用它（启用只针对系统报的「接着没启用」）
+    pub seen: &'a [String],
+    /// 别的电脑接着但没启用、或以前接过的显示器（它们发来的 Msg::Idle）：同一块显示器也接在那台上，算它的一份（屏 id "idle:型号"）
+    pub peer_idle: &'a HashMap<String, Vec<String>>,
     /// 本机能摘屏、协同开着
     pub can_act: bool,
     /// 本机系统里屏自己出现算一次操作（Platform::appear_is_operation）
@@ -182,13 +187,16 @@ fn key(name: &str) -> String {
 }
 
 /// 把各台电脑上同一块显示器的几份归到一起（至少两台都有才算共享屏）
-pub fn group(devs: &[Dev], idle: &[String], me: &str) -> Vec<Monitor> {
+pub fn group(devs: &[Dev], idle: &[String], seen: &[String], peer_idle: &HashMap<String, Vec<String>>, me: &str) -> Vec<Monitor> {
     let mut out: Vec<Monitor> = Vec::new();
     for d in devs {
         let mut mine: Vec<(String, String)> = d.displays.iter().map(|s| (s.id.clone(), s.name.clone())).collect();
-        if d.id == me {
-            // 接着没启用的那块也是本机的一份（屏 id 用 "idle:型号"）
-            mine.extend(idle.iter().filter(|n| !d.displays.iter().any(|s| same_monitor(&s.name, n))).map(|n| (format!("idle:{n}"), n.clone())));
+        // 接着没启用 / 以前接过的那块也是这台的一份（屏 id 用 "idle:型号"）：本机自己知道的，别的电脑告诉我的
+        let extra: Vec<&String> = if d.id == me { idle.iter().chain(seen.iter()).collect() } else { peer_idle.get(d.id).map(|v| v.iter().collect()).unwrap_or_default() };
+        for n in extra {
+            if !d.displays.iter().any(|s| same_monitor(&s.name, n)) && !mine.iter().any(|(_, m)| same_monitor(m, n)) {
+                mine.push((format!("idle:{n}"), n.clone()));
+            }
         }
         for (id, name) in &mine {
             // 同一台上有两块这个型号：分不清哪块是哪块，不当共享屏
@@ -321,7 +329,7 @@ impl Tracker {
             self.seen.entry(id.clone()).or_insert(now);
         }
 
-        let mut monitors = group(&inp.devs, inp.idle, inp.me);
+        let mut monitors = group(&inp.devs, inp.idle, inp.seen, inp.peer_idle, inp.me);
         self.watch_appear(inp, &monitors, &mut plan);
         for m in monitors.iter_mut() {
             let k = key(&m.name);
@@ -508,6 +516,10 @@ impl Tracker {
         if inp.can_act {
             for m in &monitors {
                 let Some((_, id)) = m.copies.iter().find(|(d, i)| d == inp.me && i.starts_with("idle:")) else { continue };
+                // 只启用系统报的「接着没启用」；以前接过、现在看不到的启用不了
+                if !inp.idle.iter().any(|n| same_monitor(n, &m.name)) {
+                    continue;
+                }
                 if m.owner.dev() == Some(inp.me) {
                     let k = key(&m.name);
                     if self.woken.insert(k.clone()) {
@@ -599,6 +611,8 @@ mod tests {
             let parked = self.parked.get(me).cloned().unwrap_or_default();
             let active: HashSet<String> = mine.iter().map(|s| s.id.clone()).filter(|i| !parked.contains(i)).collect();
             let idle: Vec<String> = if me == "td" { self.idle.clone() } else { vec![] };
+            // TD 接着没启用的那块：别的电脑从 TD 发来的 Idle 知道（TD 在线才知道）
+            let peer_idle: HashMap<String, Vec<String>> = if me != "td" && self.online.contains("td") { HashMap::from([("td".to_string(), self.idle.clone())]) } else { HashMap::new() };
             let inp = Input {
                 me,
                 devs,
@@ -608,6 +622,8 @@ mod tests {
                 active: &active,
                 parked: &parked,
                 idle: &idle,
+                seen: &[],
+                peer_idle: &peer_idle,
                 can_act: !self.cannot.contains(me),
                 appear_ops: !self.cannot.contains(me) && !self.no_appear.contains(me),
                 collab: true,
@@ -664,7 +680,7 @@ mod tests {
                 assert!(round < 3, "{secs}: 写排列停不下来");
             }
             if !self.no_check {
-                let owners = |p: &Plan| p.monitors.iter().filter(|m| !m.copies.iter().any(|(_, i)| i.starts_with("idle:"))).map(|m| (m.name.clone(), m.owner.clone())).collect::<Vec<_>>();
+                let owners = |p: &Plan| p.monitors.iter().map(|m| (m.name.clone(), m.owner.clone())).collect::<Vec<_>>();
                 let mine = owners(&last[me]);
                 for (dev, p) in &last {
                     assert_eq!(owners(p), mine, "{secs}: {dev} 和 {me} 算出的归属不一样");
@@ -684,11 +700,81 @@ mod tests {
     fn groups_each_physical_monitor_once() {
         let w = World::new();
         let devs = vec![Dev { id: "mac", online: true, displays: &w.mac }, Dev { id: "td", online: true, displays: &w.td }, Dev { id: "lex", online: true, displays: &w.lex }];
-        let g = group(&devs, &[], "td");
+        let g = group(&devs, &[], &[], &HashMap::new(), "td");
         // 外星人两份、ASUS 三份；内建屏和「Display 1」不算
         assert_eq!(g.len(), 2);
         let asus = g.iter().find(|m| m.name.contains("ASUS")).unwrap();
         assert_eq!(asus.copies.len(), 3);
+    }
+
+    /// 别的电脑「接着没启用 / 以前接过」的那份也算一份（通用组合：两台、四台、同型号两块、一台全没启用）
+    #[test]
+    fn copies_not_in_the_system_still_count_everywhere() {
+        let a = vec![d("1", "Dell U2723QE")];
+        let b = vec![d("1", "Built-in")];
+        let c = vec![d("1", "Dell U2723QE"), d("2", "LG 27UK850")];
+        let e = vec![d("1", "LG 27UK850"), d("2", "LG 27UK850")];
+        let dev = |id: &'static str, ds: &'static [Display]| Dev { id, online: true, displays: ds };
+        let (a, b, c, e): (&'static [Display], &'static [Display], &'static [Display], &'static [Display]) =
+            (Box::leak(a.into_boxed_slice()), Box::leak(b.into_boxed_slice()), Box::leak(c.into_boxed_slice()), Box::leak(e.into_boxed_slice()));
+        // 两台：b 那份没启用（b 告诉 a），a 和 b 算出来一样
+        let devs = vec![dev("a", a), dev("b", b)];
+        let peer = HashMap::from([("b".to_string(), vec!["DELL U2723QE".to_string()])]);
+        let ga = group(&devs, &[], &[], &peer, "a");
+        let gb = group(&devs, &["Dell U2723QE".into()], &[], &HashMap::new(), "b");
+        assert_eq!(ga.len(), 1);
+        assert_eq!(ga[0].copies, vec![("a".into(), "1".into()), ("b".into(), "idle:DELL U2723QE".into())]);
+        assert_eq!(gb[0].copies.len(), 2, "b 自己看到的和 a 看到的同一块屏");
+        // b 以前接过（DP：显示器切走后连屏都看不到）：b 自己记得，也告诉了 a
+        let gb = group(&devs, &[], &["Dell U2723QE".into()], &HashMap::new(), "b");
+        assert_eq!(gb[0].copies.len(), 2);
+        // 四台：Dell 接 a、b（没启用）、c；LG 接 c 和 e（e 上两块同型号：分不清，不算）
+        let devs = vec![dev("a", a), dev("b", b), dev("c", c), dev("e", e)];
+        let g = group(&devs, &[], &[], &peer, "a");
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert_eq!(g[0].copies.len(), 3);
+        // 一台全没启用（b 上什么共享屏都没启用）也照样列出；没人有第二份的不算共享屏
+        let devs = vec![dev("a", a), dev("b", b)];
+        assert!(group(&devs, &[], &[], &HashMap::new(), "a").is_empty());
+        // 系统里已经有了的不会再多出一份 idle
+        let devs = vec![dev("a", a), dev("c", c)];
+        let peer = HashMap::from([("c".to_string(), vec!["Dell U2723QE".to_string()])]);
+        let g = group(&devs, &[], &[], &peer, "a");
+        assert_eq!(g[0].copies, vec![("a".into(), "1".into()), ("c".into(), "1".into())]);
+    }
+
+    /// 以前接过、现在看不到的那份归本机时不去「启用」（启用只对系统报的接着没启用）
+    #[test]
+    fn remembered_copy_is_not_woken() {
+        let mut w = World::new();
+        w.pinned.insert("aw2726dl".into(), "td".into());
+        // TD 上外星人只是以前接过，不是「接着没启用」
+        let mac = w.mac.clone();
+        let td: Vec<Display> = vec![d("DISPLAY1", "Display 1")];
+        let devs = vec![Dev { id: "mac", online: true, displays: &mac }, Dev { id: "td", online: true, displays: &td }];
+        let active: HashSet<String> = HashSet::from(["DISPLAY1".to_string()]);
+        let none = HashSet::new();
+        let empty = HashMap::new();
+        let mut tr = Tracker::default();
+        let inp = Input {
+            me: "td",
+            devs,
+            reports: &w.reports,
+            user_away: &none,
+            pinned: &w.pinned,
+            active: &active,
+            parked: &none,
+            idle: &[],
+            seen: &["AW2726DL".into()],
+            peer_idle: &empty,
+            can_act: true,
+            appear_ops: true,
+            collab: true,
+            now: Instant::now(),
+        };
+        let p = tr.step(&inp);
+        assert!(p.monitors.iter().any(|m| m.name == "AW2726DL" && m.copies.len() == 2), "以前接过的那份照样算");
+        assert!(p.wake.is_empty(), "以前接过、现在看不到的不去启用");
     }
 
     #[test]

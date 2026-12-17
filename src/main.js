@@ -1214,14 +1214,18 @@ const touches = (a, b) => {
 // 自动 = 跟着显示器读到的输入源走，读不出就问一句
 function monitorGroups() {
   const out = [];
-  for (const d of devices)
-    for (const s of d.displays) {
-      const c = { id: `${d.id}/${s.id}`, dev: d, s };
+  for (const d of devices) {
+    // 系统里现在没有、但接着没启用或以前当过共享屏的显示器也是这台的一份（核心给的 known）：屏 id 用 "idle:型号"，和核心一致。
+    // 显示器切到别的输入时有的接口（DP）连这块屏都看不到，「给谁用」里照样要能选这台
+    const idle = (d.known ?? []).filter((n) => !d.displays.some((s) => sameMonitor(s.name, n))).map((n) => ({ id: `idle:${n}`, name: n, idle: true }));
+    for (const s of [...d.displays, ...idle]) {
+      const c = { id: `${d.id}/${s.id}`, dev: d, s, idle: !!s.idle };
       const g = out.find((g) => sameMonitor(g.name, s.name));
       if (!g) out.push({ key: monitorKey(s.name), name: s.name, copies: [c] });
       else if (g.copies.some((x) => x.dev.id === d.id)) g.twins = true;
       else g.copies.push(c);
     }
+  }
   // 同一台电脑上有两块同型号的：分不清哪块是哪块，不管
   return out.filter((g) => g.copies.length > 1 && !g.twins);
 }
@@ -1256,7 +1260,7 @@ function setPin(g, dev) {
     for (const c of g.copies) away.delete(c.id);
   }
   render();
-  const off = dev ? g.copies.filter((c) => c.dev.id !== dev && (c.dev.os === "windows" || c.dev.os === "macos")) : [];
+  const off = dev ? g.copies.filter((c) => !c.idle && c.dev.id !== dev && (c.dev.os === "windows" || c.dev.os === "macos")) : [];
   if (off.length) showToast(t("awayWin", { name: off.map((c) => c.dev.name).join("、") }), 5000);
 }
 
@@ -1987,7 +1991,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.why ?? {}, d.dark ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.why ?? {}, d.dark ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""]), d.known ?? []]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

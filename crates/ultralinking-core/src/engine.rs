@@ -219,6 +219,10 @@ pub struct DeviceView {
     /// 线接着、系统却没启用的显示器（型号名）：比如 Windows 设成了「仅电脑屏幕」。只有本机知道
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub idle: Vec<IdleView>,
+    /// 这台系统里现在没有、但接着（没启用）或以前当过共享屏的显示器（型号名）：面板把它算作那块显示器在这台上的一份，
+    /// 「给谁用」里照样能选这台。本机的自己记，别的电脑的由它发来（Msg::Idle）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<String>,
     /// 在线但暂时不能用、光标跳过它：locked（锁屏）/ asleep（要睡了）/ noControl（没授权、钩子没装上）。离线看 online
     #[serde(skip_serializing_if = "Option::is_none")]
     pub absent: Option<&'static str>,
@@ -848,6 +852,11 @@ struct Engine {
     /// 上次请别的电脑看一眼显示器（Msg::Look）的时刻
     look_at: Option<Instant>,
     peer_links: HashMap<String, HashMap<String, crate::monitor::Link>>,
+    /// 别的电脑接着但没启用的显示器（它们发来的 Msg::Idle）。掉线了也留着：显示器还接在那台上
+    peer_idle: HashMap<String, Vec<String>>,
+    /// 本机当过共享屏的显示器（型号名 → 最后一次在本机系统里看到的时刻，毫秒）。存 monitor-seen.json。
+    /// 显示器切到别的输入时，有的接口（DP）连这块屏都看不到：靠它记得这块屏也接在本机上（30 天没见过就忘）
+    seen_mon: Mutex<HashMap<String, u64>>,
     /// 共享显示器：唯一判断「哪块屏在显示谁」的地方（shared.rs），和最近一次的结果
     shared_mon: Mutex<crate::shared::Tracker>,
     plan: Mutex<crate::shared::Plan>,
@@ -1104,6 +1113,16 @@ fn log_layout_change(dir: &std::path::Path, old: &serde_json::Value, new: &serde
     display_log(dir, serde_json::json!({ "kind": "layout", "by": by, "rev": rev, "pinned": np, "away": na }));
 }
 
+/// 本机当过共享屏的显示器（monitor-seen.json）：型号名 → 最后看到的时刻。30 天没见过的不要
+fn load_seen_monitors(dir: &std::path::Path) -> HashMap<String, u64> {
+    let m: HashMap<String, u64> = std::fs::read(dir.join("monitor-seen.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let cut = now_ms().saturating_sub(SEEN_FOR_MS);
+    m.into_iter().filter(|(_, t)| *t >= cut).collect()
+}
+
+/// 当过共享屏的显示器记多久（30 天）
+const SEEN_FOR_MS: u64 = 30 * 24 * 3600 * 1000;
+
 /// 屏幕变化记录（display-log.jsonl，在数据文件夹里，常开）：每次系统里的屏变了、本软件摘 / 接 / 启用屏、
 /// 哪台电脑读出哪块显示器在显示谁，各记一行，带 UTC 毫秒时间。超过 1MB 换成 .old 再重写，最多占 2MB
 fn display_log(dir: &std::path::Path, mut v: serde_json::Value) {
@@ -1232,6 +1251,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         dark: HashMap::new(),
         look_at: None,
         peer_links: HashMap::new(),
+        peer_idle: HashMap::new(),
+        seen_mon: Mutex::new(load_seen_monitors(&cfg.dir)),
         shared_mon: Mutex::new(shared_mon),
         plan: Mutex::default(),
         zones_recheck: Mutex::default(),
@@ -1799,6 +1820,12 @@ impl Engine {
             dark: Vec::new(),
             hotkey: None,
             idle: self.idle_views(),
+            known: {
+                let mut v: Vec<String> = self.idle.iter().map(|m| m.name.clone()).chain(self.seen_names()).filter(|n| !self.me.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, n))).collect();
+                v.sort();
+                v.dedup();
+                v
+            },
             absent: None,
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
@@ -1827,6 +1854,7 @@ impl Engine {
             dark: Vec::new(),
                 hotkey: None,
                 idle: Vec::new(),
+                known: self.peer_idle.get(&p.id).map(|v| v.iter().filter(|n| !p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, n))).cloned().collect()).unwrap_or_default(),
                 absent: None,
             });
         }
@@ -2891,6 +2919,9 @@ impl Engine {
         if conn.version >= crate::proto::VERSION_LINKS && !self.my_links.is_empty() {
             let _ = conn.tx.send(self.links_msg());
         }
+        if conn.version >= crate::proto::VERSION_IDLE {
+            let _ = conn.tx.send(self.idle_msg());
+        }
         if conn.version >= crate::proto::VERSION_DARK_WHY {
             if let Some(d) = self.dark.get(&self.me.id).filter(|d| !d.is_empty()) {
                 let _ = conn.tx.send(displays_impl::dark_msg(d));
@@ -3051,6 +3082,20 @@ impl Engine {
             // 版本 18 不分原因：只当它自己那份
             Msg::Dark(d) => self.on_dark(peer.clone(), d.into_iter().map(|i| (i, false)).collect()),
             Msg::DarkWhy(d) => self.on_dark(peer.clone(), d.into_iter().collect()),
+            Msg::Idle(mut v) => {
+                v.sort();
+                v.dedup();
+                if self.peer_idle.get(&peer) != Some(&v) {
+                    log::info!("{} 接着但没启用的显示器：{v:?}", self.name_of(&peer));
+                    if v.is_empty() {
+                        self.peer_idle.remove(&peer);
+                    } else {
+                        self.peer_idle.insert(peer.clone(), v);
+                    }
+                    self.refresh_zones();
+                    self.notify(Notice::Devices);
+                }
+            }
             Msg::Look => self.on_look(),
             Msg::Showing { here, away } => {
                 // 版本 17 以前的电脑只按接口类型判断「在显示我」，不知道别的电脑也用同类接口接着同一块屏（12-15 LexZeon 把

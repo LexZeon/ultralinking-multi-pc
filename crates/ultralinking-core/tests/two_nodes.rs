@@ -2336,3 +2336,20 @@ async fn giving_a_monitor_away_from_mac_switches_it_and_keeps_the_copy() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// 别的电脑「接着没启用」的那块显示器，本机也要当成共享屏（面板「给谁用」能选那台）：那台把它告诉别人（协议 20）
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_copy_on_another_computer_is_shared_everywhere() {
+    let named = |id: &str, name: &str| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x: 0, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node_idle("W", tmpdir("idles-w"), vec![named("DISPLAY1", "Display 1")], "AW2726DL").await;
+    let m = node_os("M", tmpdir("idles-m"), vec![named("4", "AW2726DL")], "macos").await;
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let wid = w.h.status().id;
+    until("Mac 知道 W 上也接着外星人", || m.h.devices().iter().any(|d| d.id == wid && d.known.iter().any(|n| n == "AW2726DL"))).await;
+    let shared = |n: &Node| n.h.status().monitors.map(|v| v["shared"]["monitors"].as_array().map(|a| a.iter().filter(|m| m["name"] == "AW2726DL").map(|m| m["copies"].as_array().map(|c| c.len()).unwrap_or(0)).sum::<usize>()).unwrap_or(0)).unwrap_or(0);
+    until("两台都把外星人当成两份的共享屏", || shared(&w) == 2 && shared(&m) == 2).await;
+    w.h.shutdown();
+    m.h.shutdown();
+}

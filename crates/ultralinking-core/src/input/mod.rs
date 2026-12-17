@@ -720,7 +720,15 @@ impl Hub {
         let zones = self.zones.read().unwrap();
         // 光标已经顶在边上时，系统可能报告一次「没动」的移动（鼠标在动、光标被屏边挡住），也算往外推
         let still = dx == 0.0 && dy == 0.0;
-        let hit = zones.iter().find(|z| {
+        // 一条边只对它自己那块屏算数：光标在那块屏上、上一下还在那块屏（这一下刚越过边）、或者不在任何本机屏里（顶出了桌面）。
+        // 系统里挨着、排列里不挨着的另一块本机屏上的光标，坐标再对得上也不是在顶这条边（12-17 True_Dragon：ASUS 里往右走被当成顶笔记本屏右边）
+        let (on, was) = {
+            let ds = self.displays.read().unwrap();
+            let (px, py) = ((x as f64 - dx).round() as i32, (y as f64 - dy).round() as i32);
+            (ds.iter().find(|d| d.contains(x, y)).map(|d| d.id.clone()), ds.iter().find(|d| d.contains(px, py)).map(|d| d.id.clone()))
+        };
+        let own = |z: &Zone| on.as_ref().is_none_or(|id| *id == z.display) || was.as_ref() == Some(&z.display);
+        let hit = zones.iter().filter(|z| own(z)).find(|z| {
             let (along, push) = match z.side {
                 Side::Right => (y, x >= z.at && (dx > 0.0 || still)),
                 Side::Left => (y, x <= z.at && (dx < 0.0 || still)),
@@ -1249,6 +1257,44 @@ mod tests {
         v.fullscreen.store(false, Ordering::Relaxed);
         assert!(hub.on_motion(3839, 500, 8.0, 0.0), "另一块屏不是全屏，马上就能过去");
         assert_eq!(edge_reason(EDGE_LAST.load(Ordering::Relaxed)), "handed");
+    }
+
+    /// 12-17 True_Dragon：笔记本屏 DISPLAY1 右边在系统里紧挨着 ASUS（DISPLAY5），排列里中间隔着 Mac。
+    /// DISPLAY1 右边（at 1919）通 Mac 的那条边只对 DISPLAY1 上（或刚越过它的边、不在别的本机屏里）的光标算数：
+    /// 光标已经在 DISPLAY5 里面往右走，不能因为 x >= 1919、y 在 0..1200 就被当成顶着 DISPLAY1 的右边交给 Mac
+    #[test]
+    fn an_edge_only_counts_on_its_own_screen() {
+        let ds = vec![disp("DISPLAY1", 1920, 1200, 0, 0, 1.25), disp("DISPLAY5", 2160, 3840, 1920, -1417, 2.5)];
+        let v = Arc::new(Virtual::new(ds.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_displays(ds);
+        *hub.displays_at.lock().unwrap() = None;
+        hub.set_separated(HashSet::from([("DISPLAY1".to_string(), "DISPLAY5".to_string()), ("DISPLAY5".to_string(), "DISPLAY1".to_string())]));
+        hub.set_zones(vec![
+            Zone { display: "DISPLAY1".into(), side: Side::Right, from: 0, to: 1200, at: 1919, target_dev: "mac".into(), via: vec![] },
+            Zone { display: "DISPLAY5".into(), side: Side::Left, from: -855, to: 1251, at: 1920, target_dev: "mac".into(), via: vec![] },
+        ]);
+        // 在 ASUS 里面往右走：不交出
+        for (x, dx) in [(1921, 1.0), (1930, 6.0), (2500, 6.0), (4000, 6.0)] {
+            assert!(!hub.on_motion(x, 600, dx, 0.0), "在 DISPLAY5 里 x={x} 往右走被交出去了");
+            assert!(!hub.grabbed());
+        }
+        // 刚从 Mac 进到 ASUS 左边缘（x=1920）、继续往右（下一下在 1923）：不交出
+        assert!(!hub.on_motion(1923, 600, 3.0, 0.0));
+        assert!(!hub.grabbed());
+        // ASUS 左边缘往左推：交给 Mac（走 DISPLAY5 自己的边）
+        assert!(hub.on_motion(1920, 600, -4.0, 0.0));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "DISPLAY5".into(), side: Side::Left, x: 1920, y: 600 });
+        hub.release(None);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // 笔记本屏往右推：系统会把光标挪进 ASUS（越过 1~几个像素），照样交给 Mac（走 DISPLAY1 的边）
+        assert!(hub.on_motion(1919, 600, 5.0, 0.0));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "DISPLAY1".into(), side: Side::Right, x: 1919, y: 600 });
+        hub.release(None);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(hub.on_motion(1922, 600, 5.0, 0.0), "上一下还在 DISPLAY1、这一下越过边进了 ASUS：仍是顶着 DISPLAY1 的边");
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "DISPLAY1".into(), side: Side::Right, x: 1919, y: 600 });
     }
 
     #[test]

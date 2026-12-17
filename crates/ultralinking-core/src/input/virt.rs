@@ -38,6 +38,9 @@ pub struct Virtual {
     pub no_signal: Mutex<std::collections::HashSet<String>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
     pub inputs: Mutex<std::collections::HashMap<String, u16>>,
+    /// 模拟显示器切过去后自己跳回别的输入（自动找信号源）：屏 id → (跳回哪一路, 还会跳几次)。切一次后下一次读就跳回
+    pub bounce: Mutex<std::collections::HashMap<String, (u16, u32)>>,
+    bounce_due: Mutex<std::collections::HashSet<String>>,
     /// 显示器电源状态（VCP 0xD6），测试用：没有 = 读不到
     pub powers: Mutex<std::collections::HashMap<String, u16>>,
     /// 问过显示器几次（DDC 读输入源）：测试看平时有没有勤问、打断显示器的菜单
@@ -106,6 +109,8 @@ impl Virtual {
             detached: Mutex::new(Vec::new()),
             no_signal: Mutex::default(),
             inputs: Mutex::new(std::collections::HashMap::new()),
+            bounce: Mutex::default(),
+            bounce_due: Mutex::default(),
             ddc_reads: Default::default(),
             relinks: Default::default(),
             ddc_mute: Default::default(),
@@ -279,6 +284,12 @@ impl Platform for Virtual {
         if self.ddc_mute.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
             return None;
         }
+        if self.bounce_due.lock().unwrap().remove(id) {
+            if let Some((code, n)) = self.bounce.lock().unwrap().get_mut(id).filter(|(_, n)| *n > 0) {
+                *n -= 1;
+                self.inputs.lock().unwrap().insert(id.to_string(), *code);
+            }
+        }
         self.inputs.lock().unwrap().get(id).copied()
     }
     fn can_read_input(&self) -> bool {
@@ -328,6 +339,7 @@ impl Platform for Virtual {
             return false;
         }
         self.inputs.lock().unwrap().insert(id.to_string(), code);
+        self.bounce_due.lock().unwrap().insert(id.to_string());
         true
     }
     fn restore_displays(&self) -> Result<(), String> {

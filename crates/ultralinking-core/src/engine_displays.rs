@@ -401,6 +401,62 @@ impl Engine {
         }
     }
 
+    /// 本机接着但没启用的显示器（型号名）：告诉别的电脑，它们才知道这块显示器也接在这台上
+    pub(super) fn idle_msg(&self) -> Msg {
+        let mut v: Vec<String> = self.idle.iter().map(|m| m.name.clone()).chain(self.seen_names()).collect();
+        v.sort();
+        v.dedup();
+        Msg::Idle(v)
+    }
+
+    /// 本机当过共享屏、现在系统里没有的显示器（型号名）
+    pub(super) fn seen_names(&self) -> Vec<String> {
+        let seen = self.seen_mon.lock().unwrap();
+        let mut v: Vec<String> = seen.keys().filter(|n| !self.me.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, n))).cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// 记下本机当前当着共享屏的显示器（在本机系统里真有的那份）。多了新的就存盘、告诉别的电脑；
+    /// 同一块屏的时刻一小时最多更新一次（不勤写盘）
+    fn note_seen(&self, plan: &crate::shared::Plan) {
+        let now = crate::store::now_ms();
+        let mut added = false;
+        let mut dirty = false;
+        {
+            let mut seen = self.seen_mon.lock().unwrap();
+            for m in &plan.monitors {
+                if !m.copies.iter().any(|(d, i)| *d == self.me.id && !i.starts_with("idle:")) {
+                    continue;
+                }
+                match seen.get_mut(&m.name) {
+                    Some(t) if now.saturating_sub(*t) < 3_600_000 => {}
+                    Some(t) => {
+                        *t = now;
+                        dirty = true;
+                    }
+                    None => {
+                        seen.insert(m.name.clone(), now);
+                        added = true;
+                    }
+                }
+            }
+            if added || dirty {
+                if let Ok(b) = serde_json::to_vec(&*seen) {
+                    write_atomic(&self.cfg.dir.join("monitor-seen.json"), &b);
+                }
+            }
+        }
+        if added {
+            let m = self.idle_msg();
+            for &cid in self.sessions.values() {
+                if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_IDLE) {
+                    let _ = c.tx.send(m.clone());
+                }
+            }
+        }
+    }
+
     pub(super) fn links_msg(&self) -> Msg {
         let mut v: Vec<(String, String)> = self.my_links.iter().map(|(id, l)| (id.clone(), crate::monitor::link_name(*l).to_string())).collect();
         v.sort();
@@ -614,6 +670,16 @@ impl Engine {
             let k: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
             pinned.retain(|key, _| !crate::geometry::same_monitor(key, name));
             pinned.insert(k, owner.clone().into());
+            // 拿到的那台：这块显示器在它上面的每一份都取消标走——「接着没启用」的那份（idle:型号）接回来后换成了系统里的屏 id，
+            // 以前用那个 id 标走的也要去掉（12-17 测试：取消了 idle:AW2726DL、留着 W/X，接回后 X 照旧被当成标走摘掉）
+            let owner_disp: Vec<&Display> = infos.iter().filter(|x| x.id == *owner).flat_map(|x| x.displays.iter()).collect();
+            let owner_ids: Vec<String> = owner_disp.iter().filter(|s| crate::geometry::same_monitor(&s.name, name)).map(|s| format!("{owner}/{}", s.id)).collect();
+            away.retain(|x| !owner_ids.contains(x));
+            // 那台的这份现在系统里没有（idle:）：它以前用的屏 id 不知道是哪个，那台系统里已经不存在的屏 id 的标走都去掉
+            if m.copies.iter().any(|(d, i)| d == owner && i.starts_with("idle:")) {
+                let prefix = format!("{owner}/");
+                away.retain(|x| !x.strip_prefix(&prefix).is_some_and(|id| !id.starts_with("idle:") && !owner_disp.iter().any(|s| s.id == id)));
+            }
             for (d, i) in &m.copies {
                 let tag = format!("{d}/{i}");
                 if d == owner {
@@ -660,6 +726,8 @@ impl Engine {
             active: &active,
             parked: &parked,
             idle: &idle,
+            seen: &self.seen_names(),
+            peer_idle: &self.peer_idle,
             can_act,
             appear_ops: self.cfg.platform.appear_is_operation(),
             collab: write && self.collab,
@@ -679,15 +747,25 @@ impl Engine {
                 *r = Some(t + Duration::from_millis(50));
             }
         }
+        self.note_seen(&plan);
         {
             // 归属变了：记进 display-log（查屏幕问题先看它）
             let mut last = self.plan.lock().unwrap();
             let owners = |p: &crate::shared::Plan| p.monitors.iter().map(|m| (m.name.clone(), m.owner.clone())).collect::<Vec<_>>();
-            if owners(&last) != owners(&plan) {
+            let changed = owners(&last) != owners(&plan);
+            if changed {
                 let v: Vec<serde_json::Value> = plan.monitors.iter().map(|m| serde_json::json!({ "name": m.name, "owner": format!("{:?}", m.owner), "why": m.why, "copies": m.copies })).collect();
                 display_log(&self.cfg.dir, serde_json::json!({ "kind": "owner", "monitors": v }));
             }
+            // 面板上「正在显示谁」「可它现在在显示 X」都照归属画：归属、理由、几份变了就让面板重取电脑列表
+            // （12-17：只发了排列变了，面板还拿着几秒前的归属，说法和下拉框对不上）
+            let view = |p: &crate::shared::Plan| p.monitors.iter().map(|m| (m.name.clone(), m.owner.clone(), m.why, m.copies.clone())).collect::<Vec<_>>();
+            let notify = view(&last) != view(&plan);
             *last = plan.clone();
+            drop(last);
+            if notify {
+                self.notify(Notice::Devices);
+            }
         }
         self.learn_codes(&plan);
         // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号照旧编号的决定
@@ -815,6 +893,12 @@ impl Engine {
         if idle != self.idle {
             log::info!("接着但没启用的显示器：{:?}", idle.iter().map(|m| m.name.as_str()).collect::<Vec<_>>());
             self.idle = idle;
+            let m = self.idle_msg();
+            for &cid in self.sessions.values() {
+                if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_IDLE) {
+                    let _ = c.tx.send(m.clone());
+                }
+            }
             self.notify(Notice::Devices);
             self.refresh_zones();
         }
@@ -1447,7 +1531,38 @@ pub(super) fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs, shared: bo
     log::info!("给回本机的屏 {id}：读到 {cur:?}，本机这一路 {here:?}{}", if here.is_some_and(|h| cur.is_some_and(|c| c != h)) { "，切过来" } else { "" });
     match (here, cur) {
         (Some(h), Some(c)) if c != h => {
-            p.ddc_set_input(id, h);
+            // 切完要确认停住了：有的显示器切过去一时没信号，会自己跳回还有信号的那一路（12-17 ASUS：LexZeon 切到 HDMI2，
+            // 不到 3 秒自己跳回 Mac 的 HDMI1，随后的重新协商对着别的输入做，等于没做）。跳走了就再切，隔得越来越久，最多 3 次；
+            // 读不到（显示器正在重新握手）就再等等。最后还在别的那一路：不算切过来（不重新协商），记一行
+            let mut tries = 0;
+            let mut last = None;
+            'outer: while tries < 3 {
+                p.ddc_set_input(id, h);
+                tries += 1;
+                let wait = Duration::from_millis(2000 + 1000 * tries as u64);
+                let t0 = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    last = p.ddc_input(id);
+                    match last {
+                        Some(c) if c == h => {
+                            if t0.elapsed() >= wait {
+                                break 'outer;
+                            }
+                        }
+                        Some(_) => {
+                            log::info!("给回本机的屏 {id}：切过来后显示器自己跳回了 {last:?}（第 {tries} 次），再切");
+                            continue 'outer;
+                        }
+                        None if t0.elapsed() >= wait * 3 => break 'outer,
+                        None => {}
+                    }
+                }
+            }
+            if last.is_some_and(|c| c != h) {
+                log::info!("给回本机的屏 {id}：切了 {tries} 次显示器还是跳回 {last:?}，先不重新协商");
+                return Some(false);
+            }
             Some(true)
         }
         (Some(_), _) => Some(false),
@@ -1458,6 +1573,36 @@ pub(super) fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs, shared: bo
             Some(false)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use crate::input::virt::Virtual;
+
+    fn virt() -> Virtual {
+        let v = Virtual::new(vec![Display { id: "D1".into(), name: "Mon".into(), width: 1080, height: 1920, x: 0, y: 0, physical_mm: [0, 0], scale: 1.0 }]);
+        v.inputs.lock().unwrap().insert("D1".into(), 0x11);
+        v
+    }
+
+    /// 切过去后显示器自己跳回别的输入：再切，直到停住；停住了才算切过来（才去重新协商）
+    #[test]
+    fn switch_here_retries_when_the_monitor_jumps_back() {
+        let v = virt();
+        v.bounce.lock().unwrap().insert("D1".into(), (0x11, 1));
+        let mut e = Inputs { here: Some(0x12), away: Some(0x11), sure: true };
+        assert_eq!(switch_here(&v, "D1", &mut e, true), Some(true));
+        assert_eq!(v.inputs.lock().unwrap()["D1"], 0x12);
+        // 一直跳回去：不算切过来，不重新协商
+        let v = virt();
+        v.bounce.lock().unwrap().insert("D1".into(), (0x11, 99));
+        assert_eq!(switch_here(&v, "D1", &mut e, true), Some(false));
+        // 本来就停在本机这一路：不切
+        let v = virt();
+        v.inputs.lock().unwrap().insert("D1".into(), 0x12);
+        assert_eq!(switch_here(&v, "D1", &mut e, true), Some(false));
     }
 }
 
