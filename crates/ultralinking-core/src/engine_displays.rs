@@ -1260,6 +1260,7 @@ pub(super) fn switch_here(p: &dyn Platform, id: &str, e: &mut Inputs, shared: bo
         std::thread::sleep(Duration::from_millis(500));
         cur = p.ddc_input(id);
     }
+    log::info!("给回本机的屏 {id}：读到 {cur:?}，本机这一路 {here:?}{}", if here.is_some_and(|h| cur.is_some_and(|c| c != h)) { "，切过来" } else { "" });
     match (here, cur) {
         (Some(h), Some(c)) if c != h => {
             p.ddc_set_input(id, h);
