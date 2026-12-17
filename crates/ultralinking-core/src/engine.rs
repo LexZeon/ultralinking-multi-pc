@@ -318,8 +318,6 @@ enum Cmd {
     TestBtDial(tokio::io::DuplexStream, String),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
-    /// 正在等用户按显示器的输入按钮（done=false），或者已经记住了本机这一路（done=true）
-    InputLearn { display: String, done: bool },
     /// 本机读显示器输入源的结果变了（见 monitor.rs）
     Showing(crate::monitor::Report),
     /// 读输入源的线程看到本机屏的接口类型（变了才发）
@@ -847,6 +845,8 @@ struct Engine {
     plan: Mutex<crate::shared::Plan>,
     /// 到时候再算一遍边和摘屏（等读显示器的结果）
     zones_recheck: Mutex<Option<Instant>>,
+    /// 黑屏自动重新协商：归本机、刚启用的共享屏 → 到这个时刻看一次（每次启用只看一次）
+    relink: Mutex<Relink>,
     /// 上次记进 display-log 的系统屏单
     hub_real: Vec<Display>,
     display_event_count: u64,
@@ -1171,9 +1171,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let prefs = read_json("prefs.json").filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
     let forgotten: HashMap<String, u64> = read_json("forgotten.json").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let trusted = store.peers().into_iter().map(|p| (p.id.clone(), p)).collect();
-    // 学到的「不在显示就从系统里消失」的连接（共享屏的信号证据），重启后照用
-    let mut shared_mon = crate::shared::Tracker::default();
-    shared_mon.set_drops(read_json("monitor-drops.json").and_then(|v| serde_json::from_value::<Vec<String>>(v).ok()).unwrap_or_default());
+    // 206 学的「切走就断开」的连接（不再用）
+    let _ = std::fs::remove_file(cfg.dir.join("monitor-drops.json"));
+    let shared_mon = crate::shared::Tracker::default();
 
     let shared = Arc::new(Mutex::new(Shared::default()));
     let injector = Injector::new(cfg.platform.clone());
@@ -1214,6 +1214,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         shared_mon: Mutex::new(shared_mon),
         plan: Mutex::default(),
         zones_recheck: Mutex::default(),
+        relink: Mutex::new(Relink { ok: read_json("ddc-ok.json").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(), ..Default::default() }),
         hub_real: real0.clone(),
         display_event_count: 0,
         raw_kick_at: None,
@@ -2257,6 +2258,7 @@ impl Engine {
             *self.zones_recheck.lock().unwrap() = None;
             self.refresh_zones();
         }
+        self.relink_due(now);
         if self.park_retry.is_some_and(|(t, _)| now >= t) {
             if let Some((_, n)) = self.park_retry {
                 self.park_retry = Some((now + Duration::from_secs(3600 * 24 * 365), n));
@@ -2462,7 +2464,6 @@ impl Engine {
                 self.refresh_perms();
             }
             Cmd::RefreshPerms => self.refresh_perms(),
-            Cmd::InputLearn { display, done } => self.notify(Notice::InputLearn { display, done }),
             Cmd::Showing(r) => {
                 let me = self.me.id.clone();
                 self.on_showing(me, r);

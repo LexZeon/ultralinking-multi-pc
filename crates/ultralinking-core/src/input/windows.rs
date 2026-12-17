@@ -459,6 +459,10 @@ impl Platform for Win {
         super::win_display::get_vcp(id, 0xD6)
     }
 
+    fn relink_display(&self, id: &str) -> bool {
+        super::win_display::relink(id)
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         super::win_display::set_input(id, code)
     }

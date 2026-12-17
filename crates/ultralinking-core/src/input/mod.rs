@@ -138,6 +138,11 @@ pub trait Platform: Send + Sync + 'static {
     }
     /// DDC/CI：显示器现在的输入源（VCP 0x60）。慢（几十毫秒），不要在钩子或引擎线程里调
     /// 显示器的电源状态（DDC/CI VCP 0xD6：1 开着，2 待机，3 挂起，4 关（软），5 关（电源键））。读不到 None
+    /// 让电脑和这块显示器重新协商画面格式（降一档再升回）。显示器切过来后电脑以为在送画面、显示器却黑着时用
+    fn relink_display(&self, _id: &str) -> bool {
+        false
+    }
+
     fn ddc_power(&self, _id: &str) -> Option<u16> {
         None
     }

@@ -233,6 +233,37 @@ pub fn set_input(id: &str, code: u16) -> bool {
     with_physical(id, |h| unsafe { (SetVCPFeature(h, VCP_INPUT, code as u32) != 0).then_some(()) }).is_some()
 }
 
+/// 让电脑和这块显示器重新协商一次画面格式：先换到低一档（1920x1080，同刷新率），再换回原来的模式，位置不变。
+/// 12-17 真机：显示器切输入后 HDMI 断了又接上，Windows 照旧按 4K60 送，显示器没接住、一直黑着；手动降一档再升回就亮了。
+/// 只改这一块屏，不写注册表（换回原来的模式）
+pub fn relink(id: &str) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, EnumDisplaySettingsW, DEVMODEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS};
+    let name: Vec<u16> = format!(r"\\.\{id}").encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut cur: DEVMODEW = std::mem::zeroed();
+        cur.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur) == 0 {
+            return false;
+        }
+        let mut low = cur;
+        if cur.dmPelsWidth > 1920 {
+            low.dmPelsWidth = 1920;
+            low.dmPelsHeight = 1080;
+        } else {
+            low.dmPelsWidth = 1280;
+            low.dmPelsHeight = 720;
+        }
+        low.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
+        let mut back = cur;
+        back.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
+        let a = ChangeDisplaySettingsExW(name.as_ptr(), &low, std::ptr::null_mut(), 0, std::ptr::null());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let b = ChangeDisplaySettingsExW(name.as_ptr(), &back, std::ptr::null_mut(), 0, std::ptr::null());
+        log::info!("重新协商 {id}：降到 {}x{}（{a}），回到 {}x{}@{}（{b}）", low.dmPelsWidth, low.dmPelsHeight, cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency);
+        a == 0 && b == 0
+    }
+}
+
 // —— 显示器变化的系统通知 ——
 //
 // 插拔、改分辨率、改缩放、改排列、显示器睡醒时 Windows 会给顶层窗口广播 WM_DISPLAYCHANGE / WM_SETTINGCHANGE，

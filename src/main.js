@@ -1289,17 +1289,16 @@ function renderShared() {
     const note = document.createElement("p");
     note.className = "hint mon-note";
     const owner = g.copies.map((c) => c.dev.owners?.[c.s.id]).find(Boolean);
-    const whys = g.copies.map((c) => c.dev.why?.[c.s.id]).filter(Boolean);
     let fix = null;
-    if (pin && whys.includes("pinAbsent")) {
-      // 选的那台此刻没接到它（显示器按按钮切走了）：上次的选择不作数，问现在在显示哪台
-      note.textContent = t("monitorPinGone", { name: nameOf(pin) });
-      note.classList.add("ask");
-    } else if (pin && owner && owner !== pin) {
+    if (pin && owner && owner !== pin) {
       // 指定给 A，显示器却在显示 B：一键改成 B
       note.textContent = t("monitorPinOther", { name: nameOf(pin), other: nameOf(owner) });
       note.classList.add("ask");
       fix = owner;
+    } else if (pin && g.copies.some((c) => c.dev.id === pin && ["userSet", "pinned"].includes(c.dev.why?.[c.s.id]))) {
+      // 照你的选择给了 X，但没有哪台读得出显示器真的切过去了（有的显示器只有正在显示那台才能通话）：提醒按输入键
+      note.textContent = t("monitorPinUnconfirmed", { name: nameOf(pin) });
+      note.classList.add("ask");
     } else if (pin) note.textContent = t("monitorPinned", { name: nameOf(pin) });
     else if (owner) note.textContent = t("monitorSeen", { name: nameOf(owner) });
     else {

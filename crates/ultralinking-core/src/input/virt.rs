@@ -40,6 +40,8 @@ pub struct Virtual {
     pub powers: Mutex<std::collections::HashMap<String, u16>>,
     /// 问过显示器几次（DDC 读输入源）：测试看平时有没有勤问、打断显示器的菜单
     pub ddc_reads: std::sync::atomic::AtomicU64,
+    /// 重新协商过几次（降一档再升回）
+    pub relinks: std::sync::atomic::AtomicU64,
     /// 模拟本机用什么接口接每块屏
     pub links: Mutex<std::collections::HashMap<String, crate::monitor::Link>>,
     /// 模拟前台有全屏程序（游戏）
@@ -100,6 +102,7 @@ impl Virtual {
             detached: Mutex::new(Vec::new()),
             inputs: Mutex::new(std::collections::HashMap::new()),
             ddc_reads: Default::default(),
+            relinks: Default::default(),
             powers: Default::default(),
             links: Mutex::default(),
             changed: Mutex::default(),
@@ -250,6 +253,11 @@ impl Platform for Virtual {
         }
         self.powers.lock().unwrap().get(id).copied()
     }
+    fn relink_display(&self, _id: &str) -> bool {
+        self.relinks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     fn ddc_input(&self, id: &str) -> Option<u16> {
         self.ddc_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 和真的一样：摘掉的屏够不着

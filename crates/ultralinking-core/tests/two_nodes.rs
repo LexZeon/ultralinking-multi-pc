@@ -717,7 +717,11 @@ async fn away_display_renumbered_by_windows_stays_away() {
 async fn away_display_switches_monitor_input() {
     // 外接屏（DDC/CI）：本机是 HDMI1（0x11），另一台是 DP1（0x0F）
     let a = node("A", tmpdir("ddc"), vec![disp("1", 1920, 1080, 0, 0, 1.0), disp("2", 2560, 1440, 1920, 0, 1.0)]).await;
+    // 有配对的电脑才会读显示器（只有一台时没有共享屏可言）
+    let b = node("B", tmpdir("ddc-b"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
     let id = a.h.status().id;
+    a.h.set_collab(true);
     let input = |v: u16| a.v.inputs.lock().unwrap().insert("2".into(), v);
     let now = || a.v.inputs.lock().unwrap().get("2").copied();
     let layout = |away: Vec<String>| serde_json::json!({"version":3,"devices":[{"id":id,"x":0,"y":0}],"away":away});
@@ -725,11 +729,12 @@ async fn away_display_switches_monitor_input() {
     input(0x0F);
     a.h.set_layout(layout(vec![format!("{id}/2")]));
     until("摘掉", || a.v.displays().len() == 1).await;
-    // 2. 给回本机：还不知道本机这一路，提示用户按按钮；用户按了以后记住
+    // 2. 给回本机：还不知道本机这一路，不切（也不反复读显示器去学）；用户按按钮切回本机后，读到了就记住
     a.h.set_layout(layout(vec![]));
-    until("提示按按钮", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::InputLearn { done: false, .. }))).await;
+    until("恢复", || a.v.displays().len() == 2).await;
     input(0x11);
-    until("记住本机这一路", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::InputLearn { done: true, .. }))).await;
+    user_back(&a).await;
+    until("记住本机这一路", || std::fs::read_to_string(a.dir.join("monitor-inputs.json")).is_ok_and(|s| s.contains("\"here\":17"))).await;
     // 3. 以后一键：标走就切到另一台，给回来就切回本机
     a.h.set_layout(layout(vec![format!("{id}/2")]));
     until("切到另一台并摘掉", || a.v.displays().len() == 1).await;
@@ -740,6 +745,7 @@ async fn away_display_switches_monitor_input() {
     let saved = std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap();
     assert!(saved.contains("\"here\":17") && saved.contains("\"away\":15"), "{saved}");
     a.h.shutdown();
+    b.h.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1321,6 +1327,9 @@ async fn shared_monitor_switch_is_quick() {
     // 平时（几秒没动静）：协同开着也只是十秒兜底读一次，不打断显示器菜单
     let calm = |n: &Node| n.h.status().monitors.unwrap()["ddcEveryMs"].as_u64();
     until("A 平时读得慢", || calm(&a).is_some_and(|ms| ms >= 10_000)).await;
+    // A 读出在显示自己是一次操作：把「仅 A」写进排列（之后才算平时）
+    until("A 认出操作写进排列", || a.h.layout().is_some_and(|v| v["pinned"]["asuspa279"] == serde_json::json!(aid))).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     let reads = |n: &Node| n.v.ddc_reads();
     let r0 = reads(&a);
     tokio::time::sleep(Duration::from_millis(3000)).await;
@@ -1331,9 +1340,9 @@ async fn shared_monitor_switch_is_quick() {
     b.v.set_displays(vec![named("1", "Display 1", 0), named("5", "ASUS PA279", -2560)]);
     until("B 马上知道 ASUS 切给了自己", || elsewhere(&b, &aid) == vec!["2".to_string()] && elsewhere(&b, &bid).is_empty()).await;
     assert!(t.elapsed() < Duration::from_millis(1500), "切输入反映得太慢：{:?}", t.elapsed());
-    let m = a.h.status().monitors.unwrap();
-    assert_eq!(m["reading"]["2"]["code"], "0x11");
-    assert_eq!(m["reading"]["2"]["showingHere"], false);
+    // 显示器切走是一次操作（两台共用：切到的就是 B）：A 那份摘掉，B 把「仅 B」写进排列
+    until("A 摘掉自己那份", || a.v.displays().len() == 1).await;
+    until("排列改成仅 B", || a.h.layout().is_some_and(|v| v["pinned"]["asuspa279"] == serde_json::json!(bid))).await;
     a.h.shutdown();
     b.h.shutdown();
 }
@@ -1862,6 +1871,8 @@ async fn pinned_monitor_follows_hand_switch() {
     w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
         "away":[format!("{wid}/DISPLAY6")], "pinned":{"aw2726dl": mid}}));
     until("照指定摘掉", || w.v.displays().len() == 1).await;
+    // 过一会儿（真人不会在摘掉的同一毫秒按按键）
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     // 用户亲手切回 Windows
     w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x1111);
     w.v.set_displays(vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]);
@@ -1964,7 +1975,8 @@ async fn pinned_idle_monitor_wakes_when_switched_here() {
     user_back(&m).await;
     let t = Instant::now();
     until("切回 Mac 后摘掉", || w.v.displays().len() == 1).await;
-    assert!(t.elapsed() < Duration::from_millis(3000), "摘得太慢：{:?}", t.elapsed());
+    // 显示器报「在显示 Mac」要稳定 3 秒才算一次操作（读不准的屏会一闪而过）
+    assert!(t.elapsed() < Duration::from_millis(4000), "摘得太慢：{:?}", t.elapsed());
     w.h.shutdown();
     m.h.shutdown();
 }
@@ -2168,40 +2180,75 @@ async fn three_computers_share_one_monitor_same_interface_is_not_proof() {
     t.h.shutdown();
 }
 
-/// 规则 3「信号」：T 的 DP 那一路在显示器不在 T 时会从系统里消失。学会以后，
-/// T 的系统里一出现这块屏 = 显示器在显示 T；L 那份（假连接，读不出 DDC）就摘掉，光标不进黑屏
+/// 用户的规则（12-17）：谁后操作是谁的。ASUS 选的是 Mac，用户按显示器按键切到 L：L 的 Windows 里它出现了 →
+/// 先不摘，稳定 2 秒算一次操作，L 把「仅 L」写进排列，同步到 M
 #[tokio::test(flavor = "multi_thread")]
-async fn link_that_drops_when_not_shown_is_proof() {
+async fn monitor_switched_to_me_by_button_is_claimed() {
     let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
-    let l = node("L", tmpdir("sig-l"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]).await;
-    let m = node_os("M", tmpdir("sig-m"), vec![named("1", "Built-in Retina Display", 0), named("5", "ASUS PA279", 1512)], "macos").await;
-    let t = node("T", tmpdir("sig-t"), vec![named("DISPLAY1", "Display 1", 0)]).await;
-    use ultralinking_core::monitor::Link;
-    l.v.links.lock().unwrap().insert("DISPLAY2".into(), Link::Hdmi);
-    m.v.links.lock().unwrap().insert("5".into(), Link::Hdmi);
-    t.v.links.lock().unwrap().insert("DISPLAY5".into(), Link::Dp);
+    let l = node("L", tmpdir("claim-l"), vec![named("DISPLAY1", "Display 1", 0)]).await;
+    let m = node_os("M", tmpdir("claim-m"), vec![named("1", "Built-in Retina Display", 0), named("5", "ASUS PA279", 1512)], "macos").await;
     pair(&l, &m).await;
-    pair(&l, &t).await;
-    let tid = t.h.status().id;
-    until("M 和 T 互相认识并连上", || m.h.devices().iter().any(|d| d.id == tid && d.online)).await;
     l.h.set_collab(true);
-    let with = vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY5", "ASUS PA279", 1920)];
-    let without = vec![named("DISPLAY1", "Display 1", 0)];
-    // 还没学会：光有 T 那份出现不算证据，L 那份不动
-    t.v.set_displays(with.clone());
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(l.v.displays().len(), 2, "只出现过一次，还不知道 T 那一路会断");
-    // 切走：T 那份消失（T 一直在线）→ 学会这一路「不在显示就断开」
-    t.v.set_displays(without.clone());
-    until("L 学到 T 那一路会断", || std::fs::read_to_string(l.dir.join("monitor-drops.json")).is_ok_and(|s| s.contains("asuspa279"))).await;
-    assert_eq!(l.v.displays().len(), 2, "T 没有它：显示器不在 T，但在 L 还是 M 不知道，L 那份不动");
-    // 再切到 T：T 的系统里又有了 → 显示器在显示 T，L 那份摘掉
-    t.v.set_displays(with.clone());
-    until("L 摘掉假连接的那份", || l.v.displays().len() == 1).await;
-    // 切走：T 又没了 → L 那份接回
-    t.v.set_displays(without);
-    until("L 接回", || l.v.displays().len() == 2).await;
+    let (lid, mid) = (l.h.status().id, m.h.status().id);
+    // 用户在面板选了「仅 M」：L 那份标走
+    let mut v = l.h.layout().unwrap_or(serde_json::json!({}));
+    v["away"] = serde_json::json!([format!("{lid}/DISPLAY2")]);
+    v["pinned"] = serde_json::json!({ "asuspa279": mid });
+    l.h.set_layout(v);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // 按键切到 L：L 的系统里出现了 ASUS
+    l.v.set_displays(vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1800) {
+        assert_eq!(l.v.displays().len(), 2, "刚出现的不摘（可能正是用户切过来）");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    until("L 认出操作，排列改成「仅 L」", || l.h.layout().is_some_and(|v| v["pinned"]["asuspa279"] == serde_json::json!(lid))).await;
+    until("M 收到", || m.h.layout().is_some_and(|v| v["pinned"]["asuspa279"] == serde_json::json!(lid))).await;
+    assert_eq!(l.v.displays().len(), 2, "归 L 了：不摘");
+    let lay = l.h.layout().unwrap();
+    assert!(lay["away"].as_array().unwrap().iter().all(|x| x.as_str() != Some(&format!("{lid}/DISPLAY2"))));
     l.h.shutdown();
     m.h.shutdown();
-    t.h.shutdown();
+}
+
+/// 12-17 真机：ASUS 切到 LexZeon，Windows 以为在送 4K、显示器没接住一直黑着，降一档再升回才亮。
+/// 现在：归本机、刚启用的共享屏，过 6 秒还不回话（而这型号在本机回过话）→ 自动重新协商一次，只一次
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_monitor_is_relinked_once() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let run = |known: bool, tag: &'static str| async move {
+        let dir = tmpdir(tag);
+        if known {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ddc-ok.json"), br#"["asuspa279"]"#).unwrap();
+        }
+        let l = node("L", dir, vec![named("DISPLAY1", "Display 1", 0)]).await;
+        let m = node_os("M", tmpdir(&format!("{tag}-m")), vec![named("1", "Built-in Retina Display", 0), named("5", "ASUS PA279", 1512)], "macos").await;
+        pair(&l, &m).await;
+        l.h.set_collab(true);
+        let lid = l.h.status().id;
+        let mut v = l.h.layout().unwrap_or(serde_json::json!({}));
+        v["pinned"] = serde_json::json!({ "asuspa279": lid });
+        v["away"] = serde_json::json!([format!("{}/5", m.h.status().id)]);
+        l.h.set_layout(v);
+        let reads0 = l.v.ddc_reads();
+        // 显示器切到 L：L 的系统里出现了，却读不出（没接住）
+        l.v.set_displays(vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]);
+        tokio::time::sleep(Duration::from_millis(12500)).await;
+        let _ = reads0;
+        // 切换后读一阵（4 秒内）、重新协商前后各读一次；之后不再读（不轮询打扰显示器菜单）
+        let r1 = l.v.ddc_reads();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let n = l.v.relinks.load(std::sync::atomic::Ordering::Relaxed);
+        let reads = l.v.ddc_reads() - r1;
+        l.h.shutdown();
+        m.h.shutdown();
+        (n, reads)
+    };
+    let (n, reads) = run(true, "relink-yes").await;
+    assert_eq!(n, 1, "回过话的型号：重新协商一次，只一次");
+    assert_eq!(reads, 0, "安静下来后不再读显示器");
+    let (n, _) = run(false, "relink-no").await;
+    assert_eq!(n, 0, "本来就读不出的显示器：不去闪它");
 }
