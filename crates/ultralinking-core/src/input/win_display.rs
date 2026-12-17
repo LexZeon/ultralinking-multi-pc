@@ -245,41 +245,35 @@ pub fn relink(id: &str) -> bool {
         if EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur) == 0 {
             return false;
         }
-        // 降一档：从显示器自己报的模式里挑，方向（横 / 竖）不变，比现在小，越接近 1080p 越好。
-        // 12-17：竖着用的 ASUS（2160x3840）按横的 1920x1080 降，Windows 回 -2（不支持），重新协商等于没做
-        let portrait = cur.dmPelsHeight > cur.dmPelsWidth;
-        let area = |w: u32, h: u32| w as u64 * h as u64;
-        let target = area(1920, 1080);
-        let mut best: Option<(u32, u32)> = None;
+        // 降一档：只从这块屏自己报的模式里挑（见 monitor::lower_mode），方向、刷新率都不写死
+        let mut modes = Vec::new();
         let mut i = 0u32;
-        loop {
+        while i < 4000 {
             let mut m: DEVMODEW = std::mem::zeroed();
             m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-            if EnumDisplaySettingsW(name.as_ptr(), i, &mut m) == 0 || i > 2000 {
+            if EnumDisplaySettingsW(name.as_ptr(), i, &mut m) == 0 {
                 break;
             }
             i += 1;
-            let (w, h) = (m.dmPelsWidth, m.dmPelsHeight);
-            if (h > w) != portrait || area(w, h) >= area(cur.dmPelsWidth, cur.dmPelsHeight) {
-                continue;
-            }
-            let score = |w: u32, h: u32| area(w, h).abs_diff(target);
-            if best.is_none_or(|(bw, bh)| score(w, h) < score(bw, bh)) {
-                best = Some((w, h));
+            if m.dmBitsPerPel == cur.dmBitsPerPel {
+                modes.push((m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency));
             }
         }
-        let (lw, lh) = best.unwrap_or(if cur.dmPelsWidth.max(cur.dmPelsHeight) > 1920 { (1920, 1080) } else { (1280, 720) });
-        let (lw, lh) = if portrait && best.is_none() { (lh, lw) } else { (lw, lh) };
+        let Some((lw, lh, lhz)) = crate::monitor::lower_mode((cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency), &modes) else {
+            log::info!("重新协商 {id}：{}x{}@{} 没有同方向、更小的模式可降（共 {} 个模式），不做", cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency, modes.len());
+            return false;
+        };
         let mut low = cur;
         low.dmPelsWidth = lw;
         low.dmPelsHeight = lh;
+        low.dmDisplayFrequency = lhz;
         low.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
         let mut back = cur;
         back.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
         let a = ChangeDisplaySettingsExW(name.as_ptr(), &low, std::ptr::null_mut(), 0, std::ptr::null());
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let b = ChangeDisplaySettingsExW(name.as_ptr(), &back, std::ptr::null_mut(), 0, std::ptr::null());
-        log::info!("重新协商 {id}：降到 {}x{}（{a}），回到 {}x{}@{}（{b}）", low.dmPelsWidth, low.dmPelsHeight, cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency);
+        log::info!("重新协商 {id}：降到 {}x{}@{}（{a}），回到 {}x{}@{}（{b}）", low.dmPelsWidth, low.dmPelsHeight, low.dmDisplayFrequency, cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency);
         a == 0 && b == 0
     }
 }

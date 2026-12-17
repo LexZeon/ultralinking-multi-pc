@@ -79,8 +79,12 @@ pub const UNITS_PER_MM: f64 = 4.0;
 /// 一块屏按实际物理大小在排列里占多大（v3 单位）。系统报的物理尺寸不可信时（0、比例对不上），
 /// 按「1 逻辑点 ≈ 0.25 毫米」估计。高度一律按像素比例算，避免物理尺寸取整带来的变形。
 pub fn base_size(d: &Display) -> (i64, i64) {
-    let (pw, ph) = (d.physical_mm[0] as f64, d.physical_mm[1] as f64);
+    let (mut pw, mut ph) = (d.physical_mm[0] as f64, d.physical_mm[1] as f64);
     let ar = d.height.max(1) as f64 / d.width.max(1) as f64;
+    // 竖着用的屏：有的系统按显示器面板（横的）报毫米数。像素是竖的、毫米是横的就对调，别当成不可信
+    if (ph > pw) != (ar > 1.0) && pw != ph {
+        std::mem::swap(&mut pw, &mut ph);
+    }
     let trusted = pw >= 80.0 && ph >= 40.0 && ((ph / pw) / ar - 1.0).abs() < 0.15;
     let w = if trusted { pw * UNITS_PER_MM } else { d.width as f64 / d.scale.max(0.1) };
     (w.round().max(1.0) as i64, (w * ar).round().max(1.0) as i64)
@@ -561,6 +565,25 @@ mod tests {
         let layout = json!({"devices":[{"id":"pc","x":0,"y":0},{"id":"mac","x":2560,"y":0}]});
         let w = World::new(&layout, &devices());
         assert!(w.zones("pc", &|d| d != "mac").is_empty());
+    }
+
+    #[test]
+    fn rotated_screen_keeps_its_real_size() {
+        // 竖着用的 27 寸（2160x3840）：系统按面板报横的毫米数，或者已经转好的，都按真实大小算；缩放不同也一样
+        let mut a = disp("asus", 2160, 3840, 0, 0);
+        a.physical_mm = [597, 336];
+        let mut b = a.clone();
+        b.physical_mm = [336, 597];
+        assert_eq!(base_size(&a), base_size(&b));
+        assert_eq!(base_size(&a), (1344, 2389));
+        let mut c = disp("asus", 1080, 1920, 0, 0);
+        c.physical_mm = [597, 336];
+        c.scale = 0.5;
+        assert_eq!(base_size(&c).0, 1344, "像素少一半（缩放 200%）实际大小不变");
+        // 物理尺寸横竖都对不上（坏 EDID）：照旧按像素估
+        let mut d = disp("bad", 2160, 3840, 0, 0);
+        d.physical_mm = [500, 500];
+        assert_eq!(base_size(&d), (2160, 3840));
     }
 
     #[test]

@@ -1554,10 +1554,14 @@ impl Engine {
             return;
         }
         self.loop_stats = LoopStats::default();
-        let display = watch.then(|| self.sessions.get(&peer).and_then(|c| self.conns.get(c)).and_then(|c| c.displays.first()).map(|d| d.id.clone())).flatten();
-        if let Some(d) = &display {
+        // 测负载用的画面：长边最多 2560，横竖照那块屏自己的方向
+        let first = watch.then(|| self.sessions.get(&peer).and_then(|c| self.conns.get(c)).and_then(|c| c.displays.first()).map(|d| (d.id.clone(), d.width, d.height))).flatten();
+        let display = first.as_ref().map(|(id, _, _)| id.clone());
+        if let Some((d, w, h)) = &first {
             if !self.watching.contains_key(&(peer.clone(), d.clone())) {
-                self.watch(peer.clone(), d.clone(), Want { max_w: 2560, max_h: 1600, fps: 30, region: None });
+                let k = 2560.0 / (*w).max(*h).max(1) as f64;
+                let (mw, mh) = if k < 1.0 { ((*w as f64 * k) as u32, (*h as f64 * k) as u32) } else { (*w, *h) };
+                self.watch(peer.clone(), d.clone(), Want { max_w: mw.max(16), max_h: mh.max(16), fps: 30, region: None });
             }
         }
         self.probe = Some(ProbeRun { peer, paths: HashMap::new(), best: HashMap::new(), bt: HashMap::new(), bt_ticks: Vec::new(), watch: display, frames: 0, frame_bytes: 0, ticks: 0, t0: self.epoch.elapsed().as_micros() as u64, mains: Vec::new(), slow: Vec::new(), reply });

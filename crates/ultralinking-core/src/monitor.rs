@@ -146,8 +146,41 @@ pub fn shared_candidates(mine: &[Display], others: &[&[Display]]) -> Vec<String>
     mine.iter().filter(|d| others.iter().any(|o| o.iter().any(|t| same_monitor(&t.name, &d.name)))).map(|d| d.id.clone()).collect()
 }
 
+/// 重新协商时降到哪一档：只从这块屏自己报的模式里挑（宽、高、刷新率），不写死任何分辨率。
+/// 横竖方向和现在一样、像素比现在少；同刷新率的优先；再挑最接近「长宽各一半」的（整数倍缩放的模式显示器一般原生支持，
+/// 换过去显示器一定重新握手）。一个合适的都没有就不降（返回 None），不硬塞一个它不支持的模式。
+/// 12-17：竖着用的 ASUS（2160x3840）被按横的 1920x1080 降，Windows 拒绝，重新协商等于没做
+pub fn lower_mode(cur: (u32, u32, u32), modes: &[(u32, u32, u32)]) -> Option<(u32, u32, u32)> {
+    let (cw, ch, chz) = cur;
+    let portrait = ch > cw;
+    let area = |w: u32, h: u32| w as u64 * h as u64;
+    let half = area(cw, ch) / 4;
+    modes
+        .iter()
+        .copied()
+        .filter(|&(w, h, _)| w > 0 && h > 0 && (h > w) == portrait && area(w, h) < area(cw, ch))
+        .min_by_key(|&(w, h, hz)| (hz != chz, area(w, h).abs_diff(half), hz.abs_diff(chz)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lower_mode_keeps_orientation_and_refresh() {
+        // 竖屏（ASUS 竖着用）：只挑竖的，最接近长宽各一半
+        let modes = [(3840, 2160, 60), (1920, 1080, 60), (2160, 3840, 60), (1080, 1920, 60), (1080, 1920, 30), (1440, 2560, 60), (720, 1280, 60)];
+        assert_eq!(lower_mode((2160, 3840, 60), &modes), Some((1080, 1920, 60)));
+        // 横屏同理
+        assert_eq!(lower_mode((3840, 2160, 60), &modes), Some((1920, 1080, 60)));
+        // 现在 144Hz：有同刷新率的就用同刷新率的
+        let hi = [(1280, 720, 60), (1920, 1080, 60), (1920, 1080, 144), (1280, 720, 144)];
+        assert_eq!(lower_mode((2560, 1440, 144), &hi), Some((1280, 720, 144)));
+        // 没有同刷新率的：照样降，挑像素最接近一半、刷新率最接近的
+        assert_eq!(lower_mode((2560, 1440, 120), &hi), Some((1280, 720, 144)));
+        assert_eq!(lower_mode((2560, 1440, 75), &hi), Some((1280, 720, 60)));
+        // 同方向更小的一个都没有：不降（不硬塞不支持的模式）
+        assert_eq!(lower_mode((1080, 1920, 60), &[(1920, 1080, 60), (1080, 1920, 60)]), None);
+        assert_eq!(lower_mode((1080, 1920, 60), &[]), None);
+    }
     use super::*;
 
     fn disp(id: &str, name: &str) -> Display {
