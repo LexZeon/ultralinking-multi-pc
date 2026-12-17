@@ -58,6 +58,8 @@ pub struct Input<'a> {
     pub idle: &'a [String],
     /// 本机能摘屏、协同开着
     pub can_act: bool,
+    /// 本机系统里屏自己出现算一次操作（Platform::appear_is_operation）
+    pub appear_ops: bool,
     /// 协同开着（认出的操作才写进排列、同步给别的电脑）
     pub collab: bool,
     pub now: Instant,
@@ -223,7 +225,7 @@ impl Tracker {
         }
         self.gone_at.retain(|_, t| now.duration_since(*t) < BLIP * 4);
         // 本软件不能摘屏的电脑（Mac）：屏在系统里出现 / 消失只是线路通断（显示器换输入、开菜单、待机都会），不是有人在系统里启用它
-        if !inp.can_act {
+        if !inp.can_act || !inp.appear_ops {
             self.appearing.clear();
             self.parked_prev = inp.parked.clone();
             return;
@@ -604,6 +606,7 @@ mod tests {
                 parked: &parked,
                 idle: &idle,
                 can_act: !self.cannot.contains(me),
+                appear_ops: !self.cannot.contains(me),
                 collab: true,
                 now,
             };

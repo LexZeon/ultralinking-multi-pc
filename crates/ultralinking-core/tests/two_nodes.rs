@@ -2281,3 +2281,58 @@ async fn silent_monitor_is_relinked_once() {
     let (n, _) = run(false, "relink-no").await;
     assert_eq!(n, 0, "本来就读不出的显示器：不去闪它");
 }
+
+/// 12-17 build.211 真机：面板把外星人从 Mac Studio 给 True_Dragon。
+/// Mac Studio 现在也能摘屏：摘掉自己那份，并先把显示器切到 TD 那一路；
+/// TD 接回时显示器还没切过来（这一路没信号，Windows 点不亮）：那份留在摘掉的单子里，别的电脑照样看得到，不反复重试
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_a_monitor_away_from_mac_switches_it_and_keeps_the_copy() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node("W", tmpdir("give-w"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY6", "AW2726DL", 1920)]).await;
+    let m = node_os("M", tmpdir("give-m"), vec![named("4", "AW2726DL", 0), named("5", "Studio Display", 2560)], "macos").await;
+    use ultralinking_core::monitor::Link;
+    w.v.links.lock().unwrap().insert("DISPLAY6".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    // Mac 见过显示器在 TD 那一路（学到 TD 那一路的编码），现在在显示 Mac
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F11);
+    w.v.inputs.lock().unwrap().insert("DISPLAY6".into(), 0x1111);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
+        "away":[format!("{wid}/DISPLAY6")], "pinned":{"aw2726dl": mid}}));
+    until("TD 照指定摘掉", || w.v.displays().len() == 1).await;
+    assert_eq!(m.v.displays().len(), 2, "Mac 自己那份在用");
+    // 显示器不在 TD 那一路时，TD 接不回来
+    w.v.no_signal.lock().unwrap().insert("DISPLAY6".into());
+    // 面板改成「仅 TD」
+    m.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":0,"y":0}],
+        "away":[format!("{mid}/4")], "pinned":{"aw2726dl": wid}}));
+    until("Mac 摘掉自己那份", || m.v.displays().len() == 1).await;
+    let code = m.v.inputs.lock().unwrap().get("4").copied();
+    assert!(matches!(code, Some(c) if c & 0xFF == 0x11), "Mac 把显示器切到 TD 那一路：{code:?}");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(w.v.displays().len(), 1, "这一路没信号，接不回来");
+    let copies = |n: &Node| {
+        let st = n.h.status();
+        st.monitors.unwrap()["shared"]["monitors"].as_array().cloned().unwrap_or_default().iter().filter(|x| x["name"] == "AW2726DL").map(|x| x["copies"].as_array().map(|c| c.len()).unwrap_or(0)).next().unwrap_or(0)
+    };
+    assert_eq!(copies(&m), 2, "TD 那份还在共享屏里（Mac 看得到）");
+    assert_eq!(copies(&w), 2);
+    let history = w.h.status().monitors.unwrap()["auto"]["history"].as_array().map(|a| a.len()).unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let later = w.h.status().monitors.unwrap()["auto"]["history"].as_array().map(|a| a.len()).unwrap_or(0);
+    assert_eq!(history, later, "系统里的屏没变就不反复接");
+    // 显示器切过来了（本机读不到，也没有通知）：隔一阵再试就接回来
+    w.v.no_signal.lock().unwrap().clear();
+    let t = Instant::now();
+    while w.v.displays().len() != 2 {
+        assert!(t.elapsed() < Duration::from_secs(15), "隔一阵再试");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    w.h.shutdown();
+    m.h.shutdown();
+}

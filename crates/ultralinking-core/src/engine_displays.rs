@@ -455,7 +455,7 @@ impl Engine {
 
     /// 显示器刚切到本机（本软件切的，或读出从别人那一路变成本机）：过一会儿重新协商一次
     pub(super) fn relink_switched(&self, id: &str) {
-        if self.monitor_write() && self.collab && self.cfg.platform.can_detach() {
+        if self.monitor_write() && self.collab && self.cfg.platform.can_relink() {
             let mut rl = self.relink.lock().unwrap();
             rl.switched.insert(id.to_string());
             rl.due.insert(id.to_string(), Instant::now() + RELINK_SWITCHED);
@@ -547,6 +547,39 @@ impl Engine {
         }
     }
 
+    /// 本机这一份读出在显示别的电脑、而那台自己也读出在显示它：记下「切到那台」用的编码（按电脑记）。
+    /// 再把这次要给别人的屏记下给了哪台（摘之前切到那台那一路）
+    fn learn_codes(&self, plan: &crate::shared::Plan) {
+        let mut target = HashMap::new();
+        let mut learned = false;
+        let readings = self.mon.readings.lock().unwrap();
+        let mut codes = self.parked.codes.lock().unwrap();
+        for m in &plan.monitors {
+            let Some((_, id)) = m.copies.iter().find(|(d, _)| *d == self.me.id) else { continue };
+            let Some(owner) = m.owner.dev().filter(|o| *o != self.me.id) else { continue };
+            target.insert(id.clone(), owner.to_string());
+            let owner_reads_here = m.copies.iter().any(|(d, i)| d == owner && self.showing.get(d).is_some_and(|r| r.here.contains(i)));
+            if let Some(r) = readings.get(id).filter(|r| owner_reads_here && r.verdict == Some(false) && r.code.is_some()) {
+                // 接口类型用读的时候记下的（主循环里不去问系统：Mac 上要等读屏线程的锁）
+                let link = match r.link.as_deref() {
+                    Some("hdmi") => Some(crate::monitor::Link::Hdmi),
+                    Some("dp") => Some(crate::monitor::Link::Dp),
+                    _ => None,
+                };
+                let c = crate::monitor::active_code(link, r.code.unwrap_or_default());
+                if codes.entry(id.clone()).or_default().insert(owner.to_string(), c) != Some(c) {
+                    learned = true;
+                }
+            }
+        }
+        if learned {
+            if let Ok(b) = serde_json::to_vec(&*codes) {
+                write_atomic(&self.cfg.dir.join("monitor-codes.json"), &b);
+            }
+        }
+        *self.parked.target.lock().unwrap() = target;
+    }
+
     /// 本机读出了这几块屏的输入源（在显示本机或别人）：记下这型号在本机回过话
     pub(super) fn note_ddc_ok(&self, ids: impl IntoIterator<Item = String>) {
         let mut rl = self.relink.lock().unwrap();
@@ -628,6 +661,7 @@ impl Engine {
             parked: &parked,
             idle: &idle,
             can_act,
+            appear_ops: self.cfg.platform.appear_is_operation(),
             collab: write && self.collab,
             now: Instant::now(),
         });
@@ -655,12 +689,20 @@ impl Engine {
             }
             *last = plan.clone();
         }
+        self.learn_codes(&plan);
         // Windows 给同一块显示器重新编号（DISPLAY5 → DISPLAY7）时，新编号照旧编号的决定
         let mut away_now = plan.park.clone();
         away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| plan.park.contains(old)).map(|(new, _)| new));
         if write {
             let hold: HashSet<String> = plan.mine.iter().filter(|(_, w, _)| *w != crate::shared::Want::Use).map(|(id, _, _)| id.clone()).collect();
             self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &plan.auto, &claimed, &hold, plan.user, &self.ev_tx);
+        }
+        // 接回了却没出现的屏：到下次再试的时刻再算一次
+        if let Some(t) = self.parked.unshown.lock().unwrap().next.filter(|t| *t > Instant::now()) {
+            let mut r = self.zones_recheck.lock().unwrap();
+            if r.is_none_or(|x| t < x) {
+                *r = Some(t + Duration::from_millis(50));
+            }
         }
         let paused = self.parked.flap.lock().unwrap().paused();
         if paused {
@@ -695,7 +737,7 @@ impl Engine {
             let switched = rl.switched.clone();
             rl.due.retain(|id, _| mine.contains(id) || switched.contains(id));
             for id in mine {
-                if rl.seen.insert(id.clone()) && self.collab && write {
+                if rl.seen.insert(id.clone()) && self.collab && write && self.cfg.platform.can_relink() {
                     rl.due.insert(id, Instant::now() + RELINK_AFTER);
                 }
             }
@@ -976,8 +1018,24 @@ pub(super) struct Parked {
     pub(super) alias: Mutex<HashMap<String, String>>,
     /// 自动摘掉的屏（别的电脑读出这块显示器正显示它，不是用户标的）：摘和恢复都不去切显示器的输入
     pub(super) auto: Mutex<HashSet<String>>,
+    /// 接回了却没出现的屏（显示器不在本机这一路，Windows 点不亮）、那时系统里的屏、下次再试的时刻、试了几次：
+    /// 系统里的屏没变就隔一阵再试（10 秒起，每次翻倍，最多 2 分钟；显示器切过来时本机读不到它，只能这样等）
+    pub(super) unshown: Arc<Mutex<Unshown>>,
+    /// 本机这一份共享屏在显示别的电脑时读到的编码，按那台电脑记（屏 → 电脑 → 编码，monitor-codes.json）：
+    /// 把屏给某台时切到那台的那一路（三台共用一块时「别的电脑那一路」不止一个）
+    pub(super) codes: Arc<Mutex<HashMap<String, HashMap<String, u16>>>>,
+    /// 这次要摘的屏给了哪台（摘之前切到那台那一路）
+    pub(super) target: Mutex<HashMap<String, String>>,
     /// 最近自动改桌面（摘 / 接 / 启用）的记录，status.monitors.history 里看；也用来防来回摘接
     pub(super) flap: Arc<Mutex<Flap>>,
+}
+
+#[derive(Default)]
+pub(super) struct Unshown {
+    pub(super) ids: HashSet<String>,
+    pub(super) real: Vec<String>,
+    pub(super) next: Option<Instant>,
+    pub(super) tries: u32,
 }
 
 /// 防来回摘接：自动改桌面每次都让 Windows 重排屏幕、窗口跳、光标乱，短时间内反复就先停一阵
@@ -1082,7 +1140,8 @@ impl Parked {
         if dropped {
             save_inputs(dir, &inputs);
         }
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
+        let codes: HashMap<String, HashMap<String, u16>> = read("monitor-codes.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
     }
 
     pub(super) fn save(dir: &std::path::Path, list: &[Display]) {
@@ -1136,8 +1195,14 @@ impl Parked {
         let failed_before = self.failed.lock().unwrap().as_ref() == Some(&want);
         let parked = self.list.lock().unwrap().clone();
         let detach: Vec<Display> = if failed_before { vec![] } else { real.iter().filter(|d| away.contains(&d.id)).cloned().collect() };
-        let restored: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id)).map(|d| d.id.clone()).collect();
-        let restored_names: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id)).map(|d| d.name.clone()).collect();
+        // 上次接回没出现的：系统里的屏没变化（显示器还没切过来）就别反复试（每次都让 Windows 重排一遍）；用户亲手改的照试
+        let skip: HashSet<String> = {
+            let u = self.unshown.lock().unwrap();
+            let now: Vec<String> = real.iter().map(|d| d.id.clone()).collect();
+            if !user && u.real == now && u.next.is_some_and(|t| Instant::now() < t) { u.ids.clone() } else { HashSet::new() }
+        };
+        let restored: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id) && !skip.contains(&d.id)).map(|d| d.id.clone()).collect();
+        let restored_names: Vec<String> = parked.iter().filter(|d| !away.contains(&d.id) && !skip.contains(&d.id)).map(|d| d.name.clone()).collect();
         if detach.is_empty() && restored.is_empty() && new_claims.is_empty() {
             return;
         }
@@ -1168,15 +1233,21 @@ impl Parked {
         };
         let hold = hold.clone();
         let (list, busy, p, dir, ev, inputs) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone(), self.inputs.clone());
+        let unshown = self.unshown.clone();
         let shared = self.shared_links.lock().unwrap().clone();
         let alias = self.aliases();
+        let to_code: HashMap<String, u16> = {
+            let codes = self.codes.lock().unwrap();
+            self.target.lock().unwrap().iter().filter_map(|(id, dev)| codes.get(id).and_then(|m| m.get(dev)).map(|c| (id.clone(), *c))).collect()
+        };
         std::thread::spawn(move || {
             let mut inp = inputs.lock().unwrap().clone();
             let before = inp.clone();
-            let mut keep: Vec<Display> = parked.into_iter().filter(|d| want.contains(&d.id)).collect();
+            let mut keep: Vec<Display> = parked.iter().filter(|d| want.contains(&d.id) || skip.contains(&d.id)).cloned().collect();
             let mut ok = true;
             // Windows 恢复只能「全部扩展」：顺带启用了的、本来没启用的别的屏（比如正在显示别的电脑的 ASUS）再放回去
             let mut extra: Vec<String> = Vec::new();
+            let mut missing: HashSet<String> = HashSet::new();
             if !restored.is_empty() {
                 let shown: Vec<String> = p.displays().into_iter().map(|d| d.id).collect();
                 // 恢复会把摘掉的屏一起放回来，还要摘的再摘一次
@@ -1185,6 +1256,22 @@ impl Parked {
                     ok = false;
                 }
                 std::thread::sleep(Duration::from_millis(800));
+                // 接回了却没出现（显示器在别的电脑那一路，这一路没信号）：还留在摘掉的单子里——别的电脑照样看得到这一份，
+                // 显示器切过来、Windows 自己点亮时算一次操作（12-17：TD 外星人接回失败后整块从共享屏里消失）
+                let now_ids: Vec<String> = p.displays().into_iter().map(|d| d.id).collect();
+                missing = restored.iter().filter(|id| !now_ids.contains(id)).cloned().collect();
+                if !missing.is_empty() {
+                    log::info!("接回的屏没出现（显示器多半不在本机这一路）：{missing:?}，留在摘掉的单子里");
+                    display_log(&dir, serde_json::json!({ "kind": "restoreMissing", "ids": missing }));
+                    keep.extend(parked.iter().filter(|d| missing.contains(&d.id)).cloned());
+                }
+                {
+                    let mut u = unshown.lock().unwrap();
+                    u.tries = if missing.is_empty() { 0 } else { u.tries + 1 };
+                    u.next = (!missing.is_empty()).then(|| Instant::now() + Duration::from_secs((10u64 << (u.tries - 1).min(4)).min(120)));
+                    u.ids = missing.clone();
+                    u.real = now_ids;
+                }
                 let names: Vec<String> = restored_names.clone();
                 extra = p
                     .displays()
@@ -1196,7 +1283,7 @@ impl Parked {
             }
             // 给回本机的屏：切回本机那一路输入
             // 归属还没定给本机的（比如系统里刚出现、还在等）不切：先切了显示器，读数就跟着变，自己把归属搅乱
-            for id in restored.iter().chain(new_claims.iter()).filter(|id| !quiet.contains(*id)) {
+            for id in restored.iter().chain(new_claims.iter()).filter(|id| !quiet.contains(*id) && !missing.contains(*id)) {
                 if hold.contains(id) {
                     log::info!("给回本机的屏 {id}：归属还没定给本机，先不切显示器输入");
                     continue;
@@ -1220,6 +1307,8 @@ impl Parked {
                 let link = p.monitor_link(&d.id);
                 let sh = shared.contains(&d.id);
                 let (here, away) = e.usable(link, sh);
+                // 给了哪台就切到那台的那一路（见过那台在用时读到的编码）；没见过才用「别的电脑那一路」
+                let away = to_code.get(&d.id).copied().or(away);
                 let cur = p.ddc_input(&d.id);
                 log::info!("摘屏 {}：读到 {cur:?}，本机这一路 {here:?}，别的电脑那一路 {away:?}{}", d.id, if cur.is_some() && cur == here && away.is_some() { "，切过去" } else { "" });
                 match cur {
@@ -1236,7 +1325,7 @@ impl Parked {
                             if e.away == Some(c) {
                                 e.away = None;
                             }
-                            if let Some(a) = e.away {
+                            if let Some(a) = to_code.get(&d.id).copied().or(e.away) {
                                 p.ddc_set_input(&d.id, a);
                             }
                         }
@@ -1261,10 +1350,11 @@ impl Parked {
                 }
             }
             if (!keep.is_empty() && !(restored.is_empty() && detach.is_empty())) || !extra.is_empty() {
-                let mut ids: Vec<String> = keep.iter().map(|d| d.id.clone()).collect();
+                // 没出现的那几块本来就不在系统里，不用再摘
+                let mut ids: Vec<String> = keep.iter().filter(|d| !missing.contains(&d.id) && !skip.contains(&d.id)).map(|d| d.id.clone()).collect();
                 ids.extend(detach.iter().filter(|d| alias.contains_key(&d.id)).map(|d| d.id.clone()));
                 ids.extend(extra.iter().cloned());
-                if let Err(e) = p.detach_displays(&ids) {
+                if let Err(e) = if ids.is_empty() { Ok(()) } else { p.detach_displays(&ids) } {
                     log::warn!("摘掉显示器失败：{e}");
                     keep.clear();
                     ok = false;

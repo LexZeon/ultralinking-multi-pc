@@ -34,6 +34,8 @@ pub struct Virtual {
     pub cursor_locked: std::sync::atomic::AtomicBool,
     /// 模拟「从桌面上摘掉」的屏
     detached: Mutex<Vec<Display>>,
+    /// 显示器不在本机这一路（没信号）的屏：「全部扩展」也接不回来（12-17 TD 外星人）
+    pub no_signal: Mutex<std::collections::HashSet<String>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
     pub inputs: Mutex<std::collections::HashMap<String, u16>>,
     /// 显示器电源状态（VCP 0xD6），测试用：没有 = 读不到
@@ -102,6 +104,7 @@ impl Virtual {
             grabbed: Mutex::new(false),
             cursor_locked: std::sync::atomic::AtomicBool::new(false),
             detached: Mutex::new(Vec::new()),
+            no_signal: Mutex::default(),
             inputs: Mutex::new(std::collections::HashMap::new()),
             ddc_reads: Default::default(),
             relinks: Default::default(),
@@ -235,6 +238,9 @@ impl Platform for Virtual {
     fn can_detach(&self) -> bool {
         true
     }
+    fn appear_is_operation(&self) -> bool {
+        self.os() != "macos"
+    }
     fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
         if self.detach_fail.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             self.detach_fail.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -255,6 +261,9 @@ impl Platform for Virtual {
             return None;
         }
         self.powers.lock().unwrap().get(id).copied()
+    }
+    fn can_relink(&self) -> bool {
+        true
     }
     fn relink_display(&self, _id: &str) -> bool {
         self.relinks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -322,7 +331,13 @@ impl Platform for Virtual {
         true
     }
     fn restore_displays(&self) -> Result<(), String> {
-        let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
+        let dark = self.no_signal.lock().unwrap().clone();
+        let back: Vec<Display> = {
+            let mut det = self.detached.lock().unwrap();
+            let (stay, back): (Vec<Display>, Vec<Display>) = det.drain(..).partition(|d| dark.contains(&d.id));
+            *det = stay;
+            back
+        };
         // 和真的一样：已经启用着的屏（系统自己又启用了的）不会多出一份
         let mut ds = self.displays.lock().unwrap();
         for d in back {

@@ -20,6 +20,8 @@ mod drag_mac;
 #[cfg(target_os = "macos")]
 mod mac_ddc;
 #[cfg(target_os = "macos")]
+mod mac_display;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod drag_win;
@@ -114,9 +116,13 @@ pub trait Platform: Send + Sync + 'static {
     fn edge_blocked(&self) -> bool {
         false
     }
-    /// 能不能把屏从桌面上暂时摘掉（Windows 可以；Mac 没有公开的接口，只挡光标）
+    /// 能不能把屏从桌面上暂时摘掉（Windows：SetDisplayConfig；Mac：系统内部接口 CGSConfigureDisplayEnabled，找不到就只挡光标）
     fn can_detach(&self) -> bool {
         false
+    }
+    /// 系统里一块屏自己出现了，算不算有人把显示器切过来 / 在系统设置里启用了它（Mac 的转接头接法线路常断常接，不算）
+    fn appear_is_operation(&self) -> bool {
+        self.can_detach()
     }
     /// 把这些屏从桌面上摘掉（「给别的电脑用」）。会阻塞一两秒，不要在钩子或引擎线程里调
     fn detach_displays(&self, _ids: &[String]) -> Result<(), String> {
@@ -140,6 +146,10 @@ pub trait Platform: Send + Sync + 'static {
     /// 显示器的电源状态（DDC/CI VCP 0xD6：1 开着，2 待机，3 挂起，4 关（软），5 关（电源键））。读不到 None
     /// 让电脑和这块显示器重新协商画面格式（降一档再升回）。显示器切过来后电脑以为在送画面、显示器却黑着时用
     fn relink_display(&self, _id: &str) -> bool {
+        false
+    }
+    /// 能不能重新协商（Windows 可以；Mac 还没有）
+    fn can_relink(&self) -> bool {
         false
     }
 

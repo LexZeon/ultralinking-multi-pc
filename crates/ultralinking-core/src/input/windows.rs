@@ -463,6 +463,10 @@ impl Platform for Win {
         super::win_display::relink(id)
     }
 
+    fn can_relink(&self) -> bool {
+        true
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         super::win_display::set_input(id, code)
     }
