@@ -298,6 +298,8 @@ pub struct Hub {
     displays: RwLock<Vec<Display>>,
     /// 标成「给别的电脑用」的本机屏：系统以为它还接着（显示器切到了别的电脑），光标不该进去
     away: RwLock<HashSet<String>>,
+    /// 本机在排列里被别的电脑隔开的两块屏（见 World::separated）：系统里挨着也不让光标直接过去
+    separated: RwLock<HashSet<(String, String)>>,
     /// 交出控制时所在屏的缩放，用来把原生位移换成逻辑点
     scale: Mutex<f64>,
     held: Mutex<Held>,
@@ -338,6 +340,7 @@ impl Hub {
             zones: RwLock::new(Vec::new()),
             displays: RwLock::new(platform.displays()),
             away: RwLock::new(HashSet::new()),
+            separated: RwLock::new(HashSet::new()),
             scale: Mutex::new(1.0),
             held: Mutex::new(Held::default()),
             esc_watch: AtomicBool::new(false),
@@ -564,6 +567,26 @@ impl Hub {
         self.displays_at.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
     }
 
+    pub fn set_separated(&self, s: HashSet<(String, String)>) {
+        *self.separated.write().unwrap() = s;
+    }
+
+    /// 光标从本机一块屏直接走进了排列里隔着别的电脑的另一块（系统里它们挨着）：挡回原来那块屏的边上
+    fn keep_apart(&self, x: i32, y: i32, dx: f64, dy: f64) -> Option<(i32, i32)> {
+        let sep = self.separated.read().unwrap();
+        if sep.is_empty() {
+            return None;
+        }
+        let ds = self.displays.read().unwrap();
+        let (px, py) = ((x as f64 - dx).round() as i32, (y as f64 - dy).round() as i32);
+        let to = ds.iter().find(|d| d.contains(x, y))?;
+        let from = ds.iter().find(|d| d.contains(px, py))?;
+        if from.id == to.id || !sep.contains(&(from.id.clone(), to.id.clone())) {
+            return None;
+        }
+        Some((x.clamp(from.x, from.x + (from.width as i32 - 1).max(0)), y.clamp(from.y, from.y + (from.height as i32 - 1).max(0))))
+    }
+
     pub fn set_away(&self, a: HashSet<String>) {
         *self.away.write().unwrap() = a;
     }
@@ -677,7 +700,7 @@ impl Hub {
             return self.forward(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
         }
         // 进了「给别的电脑用」的屏：当成顶在原来那块屏的边上（那条边通往别的电脑就照常交出去）
-        let confined = self.confine(x, y, dx, dy);
+        let confined = self.confine(x, y, dx, dy).or_else(|| self.keep_apart(x, y, dx, dy));
         let (x, y) = confined.unwrap_or((x, y));
         let zones = self.zones.read().unwrap();
         // 光标已经顶在边上时，系统可能报告一次「没动」的移动（鼠标在动、光标被屏边挡住），也算往外推

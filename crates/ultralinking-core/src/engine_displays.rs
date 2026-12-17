@@ -523,9 +523,12 @@ impl Engine {
         if !self.collab || !self.input_ok || !self.permission {
             self.shared.lock().unwrap().edges.clear();
             self.hub.set_zones(vec![]);
+            self.hub.set_separated(HashSet::new());
             return;
         }
-        let z = self.world().zones(&self.me.id, &|d| self.available(d));
+        let w = self.world();
+        self.hub.set_separated(w.separated(&self.me.id));
+        let z = w.zones(&self.me.id, &|d| self.available(d));
         self.shared.lock().unwrap().edges = z
             .iter()
             .map(|z| serde_json::json!({ "display": z.display, "side": format!("{:?}", z.side).to_lowercase(), "from": z.from, "to": z.to, "at": z.at, "to_dev": z.target_dev, "via": z.via }))

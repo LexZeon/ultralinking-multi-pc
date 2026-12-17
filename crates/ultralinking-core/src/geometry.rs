@@ -330,6 +330,48 @@ impl World {
         self.rects.iter().find(|r| r.dev == dev && r.display == display)
     }
 
+    /// 本机哪两块屏在排列里被别的电脑的屏隔开了（"屏 id"，两个方向都列）。
+    /// 系统里它们可能紧挨着（比如 True_Dragon 的笔记本屏和 ASUS 在 Windows 里并排），光标会直接从一块走进另一块，
+    /// 跳过排在中间的电脑：钩子照这个把它挡在边上，从边上推出去照常交给中间那台。
+    /// 排列里挨着、或者中间只是空白的，照系统的走（不挡）
+    pub fn separated(&self, me: &str) -> std::collections::HashSet<(String, String)> {
+        let mine: Vec<&Rect> = self.rects.iter().filter(|r| r.dev == me && !r.away).collect();
+        let others: Vec<&Rect> = self.rects.iter().filter(|r| r.dev != me && !r.away).collect();
+        let mut out = std::collections::HashSet::new();
+        for a in &mine {
+            for b in &mine {
+                if std::ptr::eq(*a, *b) {
+                    continue;
+                }
+                // a、b 之间的那条缝（只看左右 / 上下分开的情况，沿边方向取两块重叠或并起来的范围）
+                let gap = if b.x >= a.x + a.w {
+                    Some((a.x + a.w, b.x, a.y.min(b.y), (a.y + a.h).max(b.y + b.h)))
+                } else if a.x >= b.x + b.w {
+                    Some((b.x + b.w, a.x, a.y.min(b.y), (a.y + a.h).max(b.y + b.h)))
+                } else if b.y >= a.y + a.h {
+                    Some((a.x.min(b.x), (a.x + a.w).max(b.x + b.w), a.y + a.h, b.y))
+                } else if a.y >= b.y + b.h {
+                    Some((a.x.min(b.x), (a.x + a.w).max(b.x + b.w), b.y + b.h, a.y))
+                } else {
+                    None
+                };
+                let Some((x0, x1, y0, y1)) = gap else { continue };
+                if x1 <= x0 && y1 <= y0 {
+                    continue;
+                }
+                let between = others.iter().any(|o| {
+                    let ox = (o.x + o.w).min(x1.max(x0 + 1)) > o.x.max(x0);
+                    let oy = (o.y + o.h).min(y1.max(y0 + 1)) > o.y.max(y0);
+                    ox && oy
+                });
+                if between {
+                    out.insert((a.display.clone(), b.display.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// 从 a 的 side 边出去，贴着的屏（不含 a 自己、给别的电脑用的屏、用户断开的连接），以及共享的那一段（排列坐标，沿边方向）
     fn touching(&self, a: &Rect, side: Side) -> Vec<(&Rect, i64, i64)> {
         self.rects.iter().filter_map(|b| {
@@ -594,6 +636,24 @@ mod tests {
                 {"id":"lex/DISPLAY1","x":3728,"y":240,"w":1360,"h":850}],
             "away": away});
         World::new(&layout, &devs)
+    }
+
+    /// 真机 12-17：True_Dragon 的 ASUS 摆在 Mac 右边（和 Mac 的 ASUS 叠着），笔记本屏在 Mac 左边。
+    /// Windows 里笔记本屏和 ASUS 挨着，光标直接走过去跳过了 Mac：这两块屏算「被隔开」，钩子挡在边上
+    #[test]
+    fn own_screens_with_another_computer_between_are_separated() {
+        let w = shared_world(json!(["td/DISPLAY6", "mac/5"]));
+        let s = w.separated("td");
+        assert!(s.contains(&("DISPLAY1".to_string(), "DISPLAY5".to_string())), "{s:?}");
+        assert!(s.contains(&("DISPLAY5".to_string(), "DISPLAY1".to_string())));
+        // 摘掉的屏不算
+        assert!(!s.iter().any(|(a, b)| a == "DISPLAY6" || b == "DISPLAY6"));
+        // 中间只是空白：不挡（照系统的走）
+        let mut gap = shared_world(json!(["td/DISPLAY6", "mac/5"]));
+        gap.rects.retain(|r| r.dev != "mac");
+        assert!(gap.separated("td").is_empty());
+        // Mac 自己两块屏挨着：不挡
+        assert!(w.separated("mac").is_empty());
     }
 
     /// 显示器关了（关机、待机、没信号）：像拔掉一样，光标穿过它接到同一方向紧挨着的下一块；

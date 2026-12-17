@@ -1622,6 +1622,34 @@ async fn shared_monitor_off_vs_one_side_silent() {
     m.h.shutdown();
 }
 
+/// 真机 12-17：True_Dragon 的笔记本屏和 ASUS 在 Windows 里挨着，排列里中间隔着 Mac。
+/// 光标从笔记本屏往右不能直接走进 ASUS（跳过 Mac），要交给 Mac；在 Mac 上再往右才到 True_Dragon 的 ASUS
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_screens_split_by_another_computer_are_kept_apart() {
+    let named = |id: &str, name: &str, w: u32, x: i32| Display { id: id.into(), name: name.into(), width: w, height: 1080, x, y: 0, physical_mm: [0, 0], scale: 1.0 };
+    let t = node("T", tmpdir("apart-t"), vec![named("DISPLAY1", "Display 1", 1920, 0), named("DISPLAY5", "Display 5", 1920, 1920)]).await;
+    let m = node_os("M", tmpdir("apart-m"), vec![named("4", "Display 4", 1920, 0)], "macos").await;
+    pair(&t, &m).await;
+    t.h.set_collab(true);
+    let (tid, mid) = (t.h.status().id, m.h.status().id);
+    t.h.set_layout(serde_json::json!({"version":2,"devices":[{"id":tid,"x":0,"y":0},{"id":mid,"x":1920,"y":0}],"links":{"disabled":[]},
+        "displays":[{"id":format!("{tid}/DISPLAY1"),"x":0,"y":0},{"id":format!("{tid}/DISPLAY5"),"x":3840,"y":0},{"id":format!("{mid}/4"),"x":1920,"y":0}]}));
+    until("M 收到排列、协同开", || m.h.status().collab && m.h.layout().is_some()).await;
+    until("T 右边接 M", || t.h.edges().iter().any(|e| e["display"] == "DISPLAY1" && e["side"] == "right" && e["to_dev"] == mid.as_str())).await;
+    let hub = t.v.hub().unwrap();
+    // 屏角防误切挡着（不交出）时，系统照样把光标挪进了旁边的 ASUS：要挡回边上，不能跳过 M
+    t.v.set_cursor(1925, 3);
+    assert!(hub.on_motion(1925, 3, 6.0, 0.0), "屏角不交出时也不能直接走进隔着 M 的那块屏");
+    assert!(t.v.cursor().0 < 1920, "光标该挡回笔记本屏边上：{:?}", t.v.cursor());
+    assert!(m.h.status().controlled_by.is_none(), "屏角不交出");
+    // 系统把光标从 1919 挪到了 1925（已经进了 ASUS）：挡回边上、交给 M
+    t.v.set_cursor(1925, 500);
+    assert!(hub.on_motion(1925, 500, 6.0, 0.0), "不能直接走进隔着 M 的那块屏");
+    until("交给了 M", || m.h.status().controlled_by.as_deref() == Some(tid.as_str())).await;
+    t.h.shutdown();
+    m.h.shutdown();
+}
+
 /// 像拔掉一块显示器：A | B | C 一字排开，B 锁屏、要睡、断线时 A 和 C 临时接上，B 回来后恢复原样；
 /// 光标正在 B 上时 B 锁了，键鼠回到 A
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
