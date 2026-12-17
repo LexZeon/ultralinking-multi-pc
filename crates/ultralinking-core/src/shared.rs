@@ -166,6 +166,10 @@ pub struct Tracker {
     gone_at: HashMap<String, Instant>,
     /// 型号键 → 最近一次还看得到这块共享屏的时刻
     alive: HashMap<String, Instant>,
+    /// "电脑/屏" → 上一次确定的读数（true = 在显示我）。本机摘掉的屏清掉（读不到了，之后的第一次读数不算变化）
+    read_was: HashMap<String, bool>,
+    /// 这次的「在显示我」/「不在显示我」是从相反读数变过来的（"h:电脑/屏"、"a:电脑/屏"）：只有变化才是操作
+    flipped: HashSet<String>,
 }
 
 fn key(name: &str) -> String {
@@ -270,12 +274,29 @@ impl Tracker {
         let reported = |dev: &str, id: &str, here: bool| !(dev == inp.me && inp.parked.contains(id)) && inp.reports.get(dev).is_some_and(|r| if here { r.here.contains(id) } else { r.away.contains(id) });
         self.here_since.retain(|k, _| k.split_once('/').is_some_and(|(d, i)| reported(d, i, true)));
         self.away_since.retain(|k, _| k.split_once('/').is_some_and(|(d, i)| reported(d, i, false)));
+        for id in inp.parked {
+            self.read_was.remove(&format!("{}/{id}", inp.me));
+        }
+        // 读数只有「从相反的变过来」才是一次操作：屏刚能读（刚出现、刚接回、刚开机）的第一次读数只是现状
+        let (here_since, away_since) = (&self.here_since, &self.away_since);
+        self.flipped.retain(|f| match f.split_at(2) {
+            ("h:", k) => here_since.contains_key(k),
+            ("a:", k) => away_since.contains_key(k),
+            _ => false,
+        });
         for (dev, r) in inp.reports {
-            for id in r.here.iter().filter(|i| reported(dev, i, true)) {
-                self.here_since.entry(format!("{dev}/{id}")).or_insert(now);
-            }
-            for id in r.away.iter().filter(|i| reported(dev, i, false)) {
-                self.away_since.entry(format!("{dev}/{id}")).or_insert(now);
+            for (here, ids) in [(true, &r.here), (false, &r.away)] {
+                for id in ids.iter().filter(|i| reported(dev, i, here)) {
+                    let k = format!("{dev}/{id}");
+                    let since = if here { &mut self.here_since } else { &mut self.away_since };
+                    if !since.contains_key(&k) {
+                        since.insert(k.clone(), now);
+                        if self.read_was.get(&k) == Some(&!here) {
+                            self.flipped.insert(format!("{}{k}", if here { "h:" } else { "a:" }));
+                        }
+                    }
+                    self.read_was.insert(k, here);
+                }
             }
         }
 
@@ -323,9 +344,12 @@ impl Tracker {
             };
             // 显示器自己报的：某台连着读出「在显示我」够 STEADY，就是一次「切到它」的操作（时刻 = 稳定下来那一刻）
             for (dev, id) in &m.copies {
-                if let Some(t) = self.here_since.get(&format!("{dev}/{id}")) {
+                let rk = format!("{dev}/{id}");
+                if let Some(t) = self.here_since.get(&rk) {
                     let at = settled(*t + STEADY, dev, &self.last);
-                    if now < at {
+                    let counts = self.flipped.contains(&format!("h:{rk}")) || !self.last.contains_key(&k);
+                    if !counts {
+                    } else if now < at {
                         recheck(at, &mut plan);
                     } else if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
                         self.last.insert(k.clone(), (at, dev.clone(), "readsHere"));
@@ -338,8 +362,13 @@ impl Tracker {
             // 显示器报「切走了」：几份里别的都稳定读出不在显示自己、只剩一份 → 切到了那一份（两台共用时就是另一台）
             let mut away_at: Option<Instant> = None;
             let mut not_away: Vec<&String> = Vec::new();
+            let mut away_flipped = !self.last.contains_key(&k);
             for (dev, id) in &m.copies {
-                match self.away_since.get(&format!("{dev}/{id}")) {
+                let rk = format!("{dev}/{id}");
+                if self.away_since.contains_key(&rk) && self.flipped.contains(&format!("a:{rk}")) {
+                    away_flipped = true;
+                }
+                match self.away_since.get(&rk) {
                     Some(t) if now >= *t + AWAY_STEADY => away_at = away_at.max(Some(*t + AWAY_STEADY)),
                     Some(t) => {
                         recheck(*t + AWAY_STEADY, &mut plan);
@@ -348,7 +377,7 @@ impl Tracker {
                     None => not_away.push(dev),
                 }
             }
-            if let (Some(at), [dev]) = (away_at, not_away.as_slice()) {
+            if let (Some(at), [dev], true) = (away_at, not_away.as_slice(), away_flipped) {
                 let at = settled(at, dev, &self.last);
                 if now < at {
                     recheck(at, &mut plan);
@@ -640,7 +669,9 @@ mod tests {
         w.say("mac", &["4"], &[]);
         w.at("td", 0.0);
         w.at("td", 3.5);
+        // 显示器切到 TD：Mac 读出切走，TD 那份接回后读出在显示本机
         w.parked.clear();
+        w.say("mac", &[], &["4"]);
         w.say("td", &["DISPLAY6"], &[]);
         assert!(w.at("td", 4.0).park.is_empty(), "本机正读出在显示本机：先别摘");
         let p = w.at("td", 7.1);
@@ -680,6 +711,8 @@ mod tests {
         assert!(p.user);
         assert_eq!(p.park, set(&["4"]));
         assert_eq!(p.monitor_of("td", "DISPLAY6").unwrap().owner, Owner::Sure("td".into()));
+        w.say("td", &["DISPLAY6"], &[]);
+        assert_eq!(w.at("mac", 30.0).park, set(&["4"]));
         assert_eq!(w.at("mac", 60.0).park, set(&["4"]), "没有新的操作就一直照用户的");
         // 之后显示器报切走了（TD 读出不在显示 TD）：这是更晚的操作 → 归 Mac
         w.say("td", &[], &["DISPLAY6"]);
@@ -805,6 +838,7 @@ mod tests {
         let mut w = World::new();
         w.td.retain(|s| s.id != "DISPLAY5");
         w.away = set(&["lex/DISPLAY2"]);
+        w.say("lex", &["DISPLAY2"], &[]);
         w.at("mac", 0.0);
         w.away = set(&["mac/5"]);
         w.at("mac", 10.0);
@@ -836,6 +870,38 @@ mod tests {
         let m = p.monitor_of("lex", "DISPLAY2").unwrap();
         assert_eq!((m.owner.clone(), m.why), (Owner::Sure("lex".into()), "appeared"));
         assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+    }
+
+    /// 12-17 build.211 真机：LexZeon 在 Windows 里点「扩展」，ASUS 出现；接回后第一次读到的是「17 在显示 Mac」
+    /// （显示器还在 Mac 那一路），被当成 Mac 的 readsAway 操作，晚于出现，归回 Mac 又摘掉。
+    /// 刚能读的第一次读数只是现状，不是操作：出现的那次操作算数，归 LexZeon
+    #[test]
+    fn first_reading_after_appearing_is_not_an_operation() {
+        let mut w = World::new();
+        w.td.retain(|s| s.id != "DISPLAY5");
+        let asus = w.lex.iter().find(|s| s.id == "DISPLAY2").cloned().unwrap();
+        w.away = set(&["lex/DISPLAY2"]);
+        w.lex.retain(|s| s.id != "DISPLAY2");
+        w.at("lex", 0.0);
+        w.at("lex", 5.0);
+        w.lex.push(asus.clone());
+        w.at("lex", 6.0);
+        w.say("lex", &[], &["DISPLAY2"]);
+        w.at("lex", 7.5);
+        let p = w.at("lex", 8.1);
+        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+        for t in [8.6, 9.0, 12.0, 20.0] {
+            let p = w.at("lex", t);
+            assert!(p.park.is_empty(), "{t}: 第一次读数不把它判回 Mac");
+            assert_eq!(p.monitor_of("lex", "DISPLAY2").unwrap().owner.dev(), Some("lex"));
+        }
+        // 之后真的有人按键切回 Mac：LexZeon 读数从「在显示我」变成「不在」，这是操作
+        w.say("lex", &["DISPLAY2"], &[]);
+        w.at("lex", 21.0);
+        w.say("lex", &[], &["DISPLAY2"]);
+        w.at("lex", 30.0);
+        let p = w.at("lex", 31.1);
+        assert_eq!(p.monitor_of("lex", "DISPLAY2").unwrap().owner.dev(), Some("mac"));
     }
 
     /// 显示器扫输入时 HDMI 会一闪而过：不算操作

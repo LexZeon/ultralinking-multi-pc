@@ -522,10 +522,20 @@ impl Engine {
             if !switched && here {
                 continue;
             }
+            // 共享屏归属没定或要摘、正摘着的不碰
+            let held = self.plan.lock().unwrap().mine.iter().any(|(i, w, _)| *i == id && *w != crate::shared::Want::Use);
+            if held || self.parked.list.lock().unwrap().iter().any(|d| d.id == id) {
+                continue;
+            }
             let p = self.cfg.platform.clone();
             let dir = self.cfg.dir.clone();
+            let parking = self.parked.busy.clone();
             std::thread::spawn(move || {
                 if !switched && p.ddc_input(&id).is_some() {
+                    return;
+                }
+                // 排队这一会儿屏可能被摘了：还启用着、没在摘接才做
+                if parking.load(std::sync::atomic::Ordering::Acquire) || !p.displays().iter().any(|d| d.id == id) {
                     return;
                 }
                 log::info!("共享显示器 {name}（{id}）{}：重新协商一次", if switched { "刚切到本机" } else { "归本机、启用着，却不回话" });
@@ -645,7 +655,8 @@ impl Engine {
         let mut away_now = plan.park.clone();
         away_now.extend(self.parked.aliases().into_iter().filter(|(_, old)| plan.park.contains(old)).map(|(new, _)| new));
         if write {
-            self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &plan.auto, &claimed, plan.user, &self.ev_tx);
+            let hold: HashSet<String> = plan.mine.iter().filter(|(_, w, _)| *w != crate::shared::Want::Use).map(|(id, _, _)| id.clone()).collect();
+            self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &plan.auto, &claimed, &hold, plan.user, &self.ev_tx);
         }
         let paused = self.parked.flap.lock().unwrap().paused();
         if paused {
@@ -1102,7 +1113,8 @@ impl Parked {
     /// claimed：本机没标、但别的电脑上同一块显示器被标成「给别的电脑用」的屏 —— 意思是它该给本机用了
     /// user：这次是用户刚改了「给谁用」（照办，不受防来回摘接限制）
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn sync(&self, platform: &Arc<dyn Platform>, real: &[Display], dir: &std::path::Path, away: &HashSet<String>, auto: &HashSet<String>, claimed: &HashSet<String>, user: bool, ev: &UnboundedSender<Ev>) {
+    /// hold：共享屏里这次还没定给本机用的（刚出现在等、归属没定）：接回可以，但先不切显示器输入
+    pub(super) fn sync(&self, platform: &Arc<dyn Platform>, real: &[Display], dir: &std::path::Path, away: &HashSet<String>, auto: &HashSet<String>, claimed: &HashSet<String>, hold: &HashSet<String>, user: bool, ev: &UnboundedSender<Ev>) {
         use std::sync::atomic::Ordering;
         if !platform.can_detach() || self.busy.load(Ordering::Acquire) {
             return;
@@ -1150,6 +1162,7 @@ impl Parked {
             *a = auto.iter().filter(|id| away.contains(*id)).cloned().collect();
             q
         };
+        let hold = hold.clone();
         let (list, busy, p, dir, ev, inputs) = (self.list.clone(), self.busy.clone(), platform.clone(), dir.to_path_buf(), ev.clone(), self.inputs.clone());
         let shared = self.shared_links.lock().unwrap().clone();
         let alias = self.aliases();
@@ -1178,7 +1191,12 @@ impl Parked {
                     .collect();
             }
             // 给回本机的屏：切回本机那一路输入
+            // 归属还没定给本机的（比如系统里刚出现、还在等）不切：先切了显示器，读数就跟着变，自己把归属搅乱
             for id in restored.iter().chain(new_claims.iter()).filter(|id| !quiet.contains(*id)) {
+                if hold.contains(id) {
+                    log::info!("给回本机的屏 {id}：归属还没定给本机，先不切显示器输入");
+                    continue;
+                }
                 // 不知道本机这一路的编码就不切（不反复读显示器去学：会打断显示器菜单）；面板提示按显示器的输入键
                 if switch_here(&*p, id, inp.entry(id.clone()).or_default(), shared.contains(id)) == Some(true) {
                     let _ = ev.send(Ev::Cmd(Cmd::SwitchedHere(id.clone())));
