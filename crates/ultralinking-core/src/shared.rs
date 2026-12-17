@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 pub const STEADY: Duration = Duration::from_secs(3);
 /// 读出「不在显示我」要连着报这么久才算（切走比切来可靠：只读出别的输入就够，按键切换后 1–2 秒内跟上）
 pub const AWAY_STEADY: Duration = Duration::from_secs(1);
+/// 面板刚改了「给谁用」：本软件正在把显示器切过去（接回、切输入、重新协商），这段时间里跟它相反的读数是显示器还没跟上，不算一次操作；过了还这么读才算
+pub const SETTLE: Duration = Duration::from_secs(10);
 /// 本机系统里自己出现的共享屏要连着在这么久才算一次操作（12-17 真机：显示器扫输入时会 1.5 秒内出现又没了）
 pub const APPEAR_STEADY: Duration = Duration::from_secs(2);
 /// 标给别人、却刚出现在本机的屏：先等这么久的读数再决定摘不摘（免得摘掉一块正在看的屏）
@@ -153,6 +155,8 @@ pub struct Tracker {
     appearing: HashMap<String, Instant>,
     /// 型号键 → 本机系统里它自己出现并稳定下来的时刻（下一步算成一次操作）
     appeared: HashMap<String, Instant>,
+    /// 型号键 → 用户这次改选择之前归哪台（切过去的途中显示器还会照它读）
+    before: HashMap<String, String>,
 }
 
 fn key(name: &str) -> String {
@@ -282,11 +286,22 @@ impl Tracker {
                     Some(d) => self.last.insert(k.clone(), (now, d.clone(), "userSet")),
                     None => self.last.remove(&k),
                 };
+                match prev.dev() {
+                    Some(d) => self.before.insert(k.clone(), d.to_string()),
+                    None => self.before.remove(&k),
+                };
             }
+            // 读数还照着改选择之前的那台（显示器还没跟上本软件的切换）：等切完（SETTLE）还这么读才算。
+            // 读数在选择之前就这样了的，本来就不算（下面 at > lt 挡掉）；指向第三台的读数是新的操作，不用等
+            let was = self.before.get(&k).cloned();
+            let settled = |at: Instant, dev: &str, last: &HashMap<String, (Instant, String, &'static str)>| match last.get(&k) {
+                Some((lt, ld, "userSet")) if ld != dev && at > *lt && was.as_deref() == Some(dev) => at.max(*lt + SETTLE),
+                _ => at,
+            };
             // 显示器自己报的：某台连着读出「在显示我」够 STEADY，就是一次「切到它」的操作（时刻 = 稳定下来那一刻）
             for (dev, id) in &m.copies {
                 if let Some(t) = self.here_since.get(&format!("{dev}/{id}")) {
-                    let at = *t + STEADY;
+                    let at = settled(*t + STEADY, dev, &self.last);
                     if now < at {
                         recheck(at, &mut plan);
                     } else if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
@@ -311,7 +326,10 @@ impl Tracker {
                 }
             }
             if let (Some(at), [dev]) = (away_at, not_away.as_slice()) {
-                if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
+                let at = settled(at, dev, &self.last);
+                if now < at {
+                    recheck(at, &mut plan);
+                } else if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
                     self.last.insert(k.clone(), (at, dev.to_string(), "readsAway"));
                     if *dev == inp.me {
                         plan.claim.push(m.name.clone());
@@ -658,6 +676,55 @@ mod tests {
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("lex".into()));
         assert!(p.claim.is_empty(), "Mac 一直读着同一个结果，不是新的操作");
         assert_eq!(w.at("mac", 60.0).monitor_of("mac", "5").unwrap().owner, Owner::Sure("lex".into()));
+    }
+
+    /// 12-17 build.207 自测：面板从「仅 Mac」改成「仅 LexZeon」，LexZeon 接回后头几秒还读出不在显示自己（显示器还没切过来），
+    /// Mac 就当成「切到 Mac 了」抢回去，1 秒后又回 LexZeon。现在：跟面板刚做的选择相反的读数，等本软件切完（SETTLE）还这么读才算
+    #[test]
+    fn reading_while_switching_is_not_an_operation() {
+        let mut w = World::new();
+        w.td.retain(|s| s.id != "DISPLAY5");
+        w.away = set(&["lex/DISPLAY2"]);
+        w.at("mac", 0.0);
+        assert_eq!(w.at("mac", 1.0).monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
+        w.away = set(&["mac/5"]);
+        w.at("mac", 10.0);
+        // LexZeon 接回，读出还不在显示自己 6.5 秒，然后在显示自己
+        w.say("lex", &[], &["DISPLAY2"]);
+        for t in [10.7, 11.7, 12.0, 14.0, 17.0] {
+            let p = w.at("mac", t);
+            assert!(p.claim.is_empty(), "{t}: 还在切");
+            assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("lex".into()), "{t}");
+        }
+        w.say("lex", &["DISPLAY2"], &[]);
+        for t in [17.2, 20.3, 30.0] {
+            let p = w.at("mac", t);
+            assert!(p.claim.is_empty(), "{t}");
+            assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("lex".into()), "{t}");
+        }
+        // 之后用户按按键切回 Mac：LexZeon 一直读出不在显示自己 → 照样算 Mac 的
+        w.say("lex", &[], &["DISPLAY2"]);
+        w.at("mac", 40.0);
+        let p = w.at("mac", 41.1);
+        assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
+        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+    }
+
+    /// 面板刚选完马上又按了显示器按键切走：切完的时间过了还这么读，就算那次按键
+    #[test]
+    fn button_right_after_panel_still_counts() {
+        let mut w = World::new();
+        w.td.retain(|s| s.id != "DISPLAY5");
+        w.away = set(&["lex/DISPLAY2"]);
+        w.at("mac", 0.0);
+        w.away = set(&["mac/5"]);
+        w.at("mac", 10.0);
+        w.say("lex", &[], &["DISPLAY2"]);
+        w.at("mac", 12.0);
+        assert!(w.at("mac", 19.9).claim.is_empty());
+        let p = w.at("mac", 20.1);
+        assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
+        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
     }
 
     /// 12-17 真机：ASUS 选的是 Mac，用户按按键切到 LexZeon（HDMI2）：LexZeon 的 Windows 里 ASUS 出现了，
