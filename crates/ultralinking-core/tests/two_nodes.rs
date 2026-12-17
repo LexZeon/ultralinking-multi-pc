@@ -738,7 +738,7 @@ async fn away_display_switches_monitor_input() {
     // 3. 以后一键：标走就切到另一台，给回来就切回本机
     a.h.set_layout(layout(vec![format!("{id}/2")]));
     until("切到另一台并摘掉", || a.v.displays().len() == 1).await;
-    assert_eq!(now(), Some(0x0F));
+    assert_eq!(now(), Some(0x0F), "{}", std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap_or_default());
     a.h.set_layout(layout(vec![]));
     until("恢复", || a.v.displays().len() == 2).await;
     until("切回本机", || now() == Some(0x11)).await;

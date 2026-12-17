@@ -565,24 +565,25 @@ impl Engine {
         }
     }
 
-    /// 排列里把这几块共享显示器改成「仅本机」：pinned 记本机，别的电脑那份标走（那台只剩这一块屏时不标），本机那份取消标走。
-    /// 和面板选「仅本机」写的一样。没有变化返回 None
+    /// 排列里把这几块共享显示器改成「仅那台」：pinned 记那台，别的电脑那份标走（那台只剩这一块屏时不标），那台那份取消标走。
+    /// 和面板选「仅那台」写的一样。没有变化返回 None
     pub(super) fn claim_layout(&self, plan: &crate::shared::Plan) -> Option<serde_json::Value> {
-        let mut v = self.layout.clone();
+        // 还没有排列（没摆过）：归属记录照样要有地方写
+        let mut v = if self.layout.is_object() { self.layout.clone() } else { serde_json::json!({}) };
         let o = v.as_object_mut()?;
         let mut away: Vec<String> = crate::geometry::away_list(&self.layout);
         let before = away.clone();
         let mut pinned = o.get("pinned").and_then(|p| p.as_object()).cloned().unwrap_or_default();
         let pinned_before = pinned.clone();
         let infos = self.device_infos();
-        for name in &plan.claim {
+        for (name, owner) in &plan.claim {
             let Some(m) = plan.monitors.iter().find(|m| &m.name == name) else { continue };
             let k: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
             pinned.retain(|key, _| !crate::geometry::same_monitor(key, name));
-            pinned.insert(k, self.me.id.clone().into());
+            pinned.insert(k, owner.clone().into());
             for (d, i) in &m.copies {
                 let tag = format!("{d}/{i}");
-                if *d == self.me.id {
+                if d == owner {
                     away.retain(|x| *x != tag);
                 } else if !away.contains(&tag) {
                     let others = infos.iter().find(|x| x.id == *d).map(|x| x.displays.iter().filter(|s| s.id != *i && !away.contains(&format!("{d}/{}", s.id))).count()).unwrap_or(0);
@@ -606,6 +607,8 @@ impl Engine {
         let away = crate::geometry::away_displays(&self.layout, &self.me.id);
         let claimed = self.claimed_displays(&away);
         let user_away: HashSet<String> = crate::geometry::away_list(&self.layout).into_iter().collect();
+        let pinned: HashMap<String, String> =
+            self.layout.get("pinned").and_then(|p| p.as_object()).map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|d| (k.clone(), d.to_string()))).collect()).unwrap_or_default();
         let infos = self.device_infos();
         let devs: Vec<crate::shared::Dev> =
             infos.iter().map(|d| crate::shared::Dev { id: &d.id, online: d.id == self.me.id || self.sessions.contains_key(&d.id), displays: &d.displays }).collect();
@@ -620,6 +623,7 @@ impl Engine {
             devs,
             reports: &self.showing,
             user_away: &user_away,
+            pinned: &pinned,
             active: &active,
             parked: &parked,
             idle: &idle,
@@ -630,7 +634,7 @@ impl Engine {
         // 本机认出的操作（显示器报在显示本机 / 系统里它自己出现了）：改成「仅本机」写进排列，同步给别的电脑
         if !plan.claim.is_empty() {
             if let Some(v) = self.claim_layout(&plan) {
-                log::info!("认出操作：共享显示器归本机 {:?}", plan.claim);
+                log::info!("认出操作：共享显示器改归 {:?}", plan.claim);
                 display_log(&self.cfg.dir, serde_json::json!({ "kind": "claim", "monitors": plan.claim }));
                 let _ = self.ev_tx.send(Ev::Cmd(Cmd::SetLayout(v)));
             }
@@ -1268,10 +1272,17 @@ impl Parked {
             }
             Parked::save(&dir, &keep);
             *list.lock().unwrap() = keep;
+            // 只写回这次改了的那几块：摘接途中主循环可能刚从读数学到了别的（12-17 测试偶发：接回途中学到的「本机这一路」被旧副本盖掉，
+            // 下次标走时把本机这一路当成了别的电脑那一路）
             if inp != before {
-                save_inputs(&dir, &inp);
+                let mut cur = inputs.lock().unwrap();
+                for (id, e) in &inp {
+                    if before.get(id) != Some(e) {
+                        cur.insert(id.clone(), *e);
+                    }
+                }
+                save_inputs(&dir, &cur);
             }
-            *inputs.lock().unwrap() = inp;
             busy.store(false, Ordering::Release);
             let _ = ev.send(Ev::Cmd(Cmd::ParkDone { failed: (!ok).then_some(want) }));
         });

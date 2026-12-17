@@ -48,6 +48,8 @@ pub struct Input<'a> {
     pub reports: &'a HashMap<String, Report>,
     /// 排列里标成「给别的电脑用」的屏（"电脑/屏"）
     pub user_away: &'a HashSet<String>,
+    /// 排列里的指定（型号键 → 电脑）：标走的屏只剩一份时就是那份；分不出时（那台只有这一块屏、没标走）看这里
+    pub pinned: &'a HashMap<String, String>,
     /// 本机系统现在启用着的屏
     pub active: &'a HashSet<String>,
     /// 本机已经摘掉的屏
@@ -115,8 +117,8 @@ pub struct Plan {
     pub recheck: Option<Instant>,
     /// 本机每块共享屏的决定和原因（诊断）
     pub mine: Vec<(String, Want, &'static str)>,
-    /// 本机认出的操作（显示器报在显示本机 / 本机系统里它自己出现了）：这几块显示器（型号名）改成「仅本机」写进排列
-    pub claim: Vec<String>,
+    /// 本机认出的操作（显示器报在显示某台 / 本机系统里它自己出现了）：（型号名, 给哪台）。写进排列（唯一的归属记录）「仅那台」
+    pub claim: Vec<(String, String)>,
 }
 
 impl Plan {
@@ -146,6 +148,7 @@ pub struct Tracker {
     /// 本机屏第一次出现（启用着）的时刻
     seen: HashMap<String, Instant>,
     user_prev: Option<HashSet<String>>,
+    pinned_prev: Option<HashMap<String, String>>,
     /// 已经为它启用过的显示器（同一次归属只启用一次）
     woken: HashSet<String>,
     /// 型号键 → 最后一次操作（时刻、给了哪台、哪来的：userSet 面板 / readsHere 显示器报的 / appeared 系统里出现的）。谁后是谁的
@@ -308,6 +311,8 @@ impl Tracker {
         };
         plan.user = changed.iter().any(|k| k.starts_with(&format!("{}/", inp.me)));
         self.user_prev = Some(inp.user_away.clone());
+        let pinned_of = |p: &HashMap<String, String>, name: &str| p.iter().find(|(k, _)| same_monitor(k, name)).map(|(_, d)| d.clone());
+        let pinned_prev = self.pinned_prev.replace(inp.pinned.clone());
 
         self.seen.retain(|id, _| inp.active.contains(id));
         for id in inp.active {
@@ -321,13 +326,25 @@ impl Tracker {
             let prev = self.owners.get(&k).cloned().unwrap_or(Owner::Unknown);
             // 用户在面板（或别的电脑认出操作后）改的「给谁用」：没标走的只剩一份 → 归那份
             let left: Vec<&(String, String)> = m.copies.iter().filter(|(d, i)| !inp.user_away.contains(&format!("{d}/{i}"))).collect();
+            let pinned_dev = pinned_of(inp.pinned, &m.name).filter(|d| m.copies.iter().any(|(cd, ci)| cd == d && !inp.user_away.contains(&format!("{cd}/{ci}"))));
             let pin = match left.as_slice() {
                 [(d, _)] => Some(d.clone()),
-                _ => None,
+                _ => pinned_dev,
             };
-            if m.copies.iter().any(|(d, i)| changed.contains(&format!("{d}/{i}"))) {
+            let pin_changed = pinned_prev.as_ref().is_some_and(|p| pinned_of(p, &m.name) != pinned_of(inp.pinned, &m.name));
+            if pin_changed && pin.as_deref() == Some(inp.me) {
+                plan.user = true;
+            }
+            if pin_changed || m.copies.iter().any(|(d, i)| changed.contains(&format!("{d}/{i}"))) {
                 match &pin {
-                    Some(d) => self.last.insert(k.clone(), (now, d.clone(), "userSet")),
+                    Some(d) => {
+                        // 记录改成了刚认出的那次操作（本机或别的电脑写进去的）：原因照旧，时刻从记录改的这一刻算
+                        let why = match self.last.get(&k) {
+                            Some((at, ld, w)) if ld == d && now.duration_since(*at) < Duration::from_secs(30) => *w,
+                            _ => "userSet",
+                        };
+                        self.last.insert(k.clone(), (now, d.clone(), why))
+                    }
                     None => self.last.remove(&k),
                 };
                 match prev.dev() {
@@ -353,8 +370,8 @@ impl Tracker {
                         recheck(at, &mut plan);
                     } else if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
                         self.last.insert(k.clone(), (at, dev.clone(), "readsHere"));
-                        if dev == inp.me {
-                            plan.claim.push(m.name.clone());
+                        if pin.as_deref() != Some(dev.as_str()) {
+                            plan.claim.push((m.name.clone(), dev.clone()));
                         }
                     }
                 }
@@ -383,8 +400,8 @@ impl Tracker {
                     recheck(at, &mut plan);
                 } else if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
                     self.last.insert(k.clone(), (at, dev.to_string(), "readsAway"));
-                    if *dev == inp.me {
-                        plan.claim.push(m.name.clone());
+                    if pin.as_deref() != Some(dev.as_str()) {
+                        plan.claim.push((m.name.clone(), dev.to_string()));
                     }
                 }
             }
@@ -392,16 +409,22 @@ impl Tracker {
             if let Some(at) = self.appeared.remove(&k) {
                 if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
                     self.last.insert(k.clone(), (at, inp.me.to_string(), "appeared"));
-                    plan.claim.push(m.name.clone());
+                    if pin.as_deref() != Some(inp.me) {
+                        plan.claim.push((m.name.clone(), inp.me.to_string()));
+                    }
                 }
             }
-            // 谁后操作是谁的；一次操作都没见过就照用户的选择；都没有就不知道（不动现状）
-            let (owner, why) = match self.last.get(&k) {
-                Some((_, d, why)) => (Owner::Sure(d.clone()), *why),
-                None => match pin {
-                    Some(d) => (Owner::Sure(d), "pinned"),
-                    None => (Owner::Unknown, "unknown"),
-                },
+            // 归属只认一份记录：排列里的指定（带版本号，三台同步，谁后写听谁）。本机认出的操作只能去改这份记录（claim），
+            // 记录改了大家一起换；各台不再各算各的（12-17：Mac Studio 和 LexZeon 各算出相反的归属，鼠标来回弹）
+            let (owner, why) = match pin {
+                Some(d) => {
+                    let why = match self.last.get(&k) {
+                        Some((_, ld, w)) if *ld == d => *w,
+                        _ => "pinned",
+                    };
+                    (Owner::Sure(d), why)
+                }
+                None => (Owner::Unknown, "unknown"),
             };
             self.owners.insert(k.clone(), owner.clone());
             if owner.dev() != prev.dev() {
@@ -470,7 +493,9 @@ impl Tracker {
             };
             if park {
                 plan.park.insert(id.clone());
-                if !user_says_away {
+                // 显示器自己 / 系统里的操作让它归了别人（显示器已经切走了）：摘的时候不去切显示器输入
+                let by_monitor = matches!(m.why, "readsHere" | "readsAway" | "appeared");
+                if !user_says_away || by_monitor {
                     plan.auto.insert(id.clone());
                 }
             }
@@ -505,6 +530,8 @@ mod tests {
         Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x: 0, y: 0, physical_mm: [600, 340], scale: 1.0 }
     }
 
+    /// 三台电脑各有自己的 Tracker 和摘着的屏；排列（away，唯一的归属记录）大家共用：
+    /// 哪台认出操作写进排列（claim），别的电脑马上看到（同一时刻再算一遍）
     struct World {
         mac: Vec<Display>,
         td: Vec<Display>,
@@ -512,13 +539,24 @@ mod tests {
         online: HashSet<&'static str>,
         reports: HashMap<String, Report>,
         away: HashSet<String>,
-        parked: HashSet<String>,
+        pinned: HashMap<String, String>,
+        parked: HashMap<&'static str, HashSet<String>>,
+        /// TD 上接着没启用的屏（型号名）
         idle: Vec<String>,
         t0: Instant,
-        tr: Tracker,
-        me: Option<&'static str>,
+        trs: HashMap<&'static str, Tracker>,
         /// 本软件不能摘屏的电脑
         cannot: HashSet<&'static str>,
+        /// 不检查「三台归属一致」（只给专门测旧行为的用）
+        no_check: bool,
+    }
+
+    const DEVS: [&str; 3] = ["mac", "td", "lex"];
+
+    impl Plan {
+        fn claimed(&self) -> Vec<String> {
+            self.claim.iter().map(|(n, _)| n.clone()).collect()
+        }
     }
 
     impl World {
@@ -530,12 +568,13 @@ mod tests {
                 online: HashSet::from(["mac", "td", "lex"]),
                 reports: HashMap::new(),
                 away: HashSet::new(),
-                parked: HashSet::new(),
+                pinned: HashMap::new(),
+                parked: HashMap::new(),
                 idle: vec![],
                 t0: Instant::now(),
-                tr: Tracker::default(),
-                me: None,
+                trs: HashMap::new(),
                 cannot: HashSet::new(),
+                no_check: false,
             }
         }
 
@@ -543,37 +582,90 @@ mod tests {
             self.reports.insert(dev.into(), Report { here: here.iter().map(|s| s.to_string()).collect(), away: away.iter().map(|s| s.to_string()).collect() });
         }
 
-        /// 以 me 的身份在 t 秒时算一次
-        fn at(&mut self, me: &'static str, secs: f32) -> Plan {
-            // 同一个 Tracker 换成另一台的身份来算：本机屏的「出现」从头看，按一开始就在
-            if self.me.is_some_and(|m| m != me) {
-                self.tr.active_prev = None;
-                self.tr.seen.clear();
-                let ids: Vec<String> = [("mac", &self.mac), ("td", &self.td), ("lex", &self.lex)].iter().find(|(id, _)| *id == me).unwrap().1.iter().map(|s| s.id.clone()).collect();
-                for id in ids {
-                    self.tr.seen.insert(id, self.t0);
-                }
-            }
-            self.me = Some(me);
+        /// 那台电脑的系统里摘掉的屏又启用了（用户在系统里启用 / 显示器切过来系统自己启用）
+        fn unpark(&mut self, dev: &'static str) {
+            self.parked.entry(dev).or_default().clear();
+        }
+
+        fn step(&mut self, me: &'static str, now: Instant) -> Plan {
             let all = [("mac", &self.mac), ("td", &self.td), ("lex", &self.lex)];
             let devs: Vec<Dev> = all.iter().map(|(id, ds)| Dev { id, online: self.online.contains(id), displays: ds.as_slice() }).collect();
             let mine = all.iter().find(|(id, _)| *id == me).unwrap().1;
-            let active: HashSet<String> = mine.iter().map(|s| s.id.clone()).filter(|i| !self.parked.contains(i)).collect();
+            let parked = self.parked.get(me).cloned().unwrap_or_default();
+            let active: HashSet<String> = mine.iter().map(|s| s.id.clone()).filter(|i| !parked.contains(i)).collect();
+            let idle: Vec<String> = if me == "td" { self.idle.clone() } else { vec![] };
             let inp = Input {
                 me,
                 devs,
                 reports: &self.reports,
                 user_away: &self.away,
+                pinned: &self.pinned,
                 active: &active,
-                parked: &self.parked,
-                idle: &self.idle,
+                parked: &parked,
+                idle: &idle,
                 can_act: !self.cannot.contains(me),
                 collab: true,
-                now: self.t0 + Duration::from_secs_f32(secs),
+                now,
             };
-            let p = self.tr.step(&inp);
+            let p = self.trs.entry(me).or_default().step(&inp);
             // 不能摘屏的电脑上什么也没摘（计划里的 park 只是照用户标记的说法）
-            self.parked = if self.cannot.contains(me) { HashSet::new() } else { p.park.clone() };
+            self.parked.insert(me, if self.cannot.contains(me) { HashSet::new() } else { p.park.clone() });
+            p
+        }
+
+        /// 认出的操作写进排列（和 Engine::claim_layout 一样：那台那份取消标走，别的标走）
+        fn apply(&mut self, p: &Plan) {
+            for (name, owner) in &p.claim {
+                let Some(m) = p.monitors.iter().find(|m| &m.name == name) else { continue };
+                self.pinned.insert(key(name), owner.clone());
+                for (d, i) in &m.copies {
+                    let tag = format!("{d}/{i}");
+                    if d == owner {
+                        self.away.remove(&tag);
+                    } else {
+                        self.away.insert(tag);
+                    }
+                }
+            }
+        }
+
+        /// 在 t 秒时三台都算一次（me 先算），认出的操作写进排列后再算到没有新操作；返回 me 的结果（claim = me 这次认出的）。
+        /// 每次都检查：每块显示器三台算出的归属一样（同一时刻最多一个拥有者）
+        fn at(&mut self, me: &'static str, secs: f32) -> Plan {
+            let now = self.t0 + Duration::from_secs_f32(secs);
+            let order: Vec<&'static str> = std::iter::once(me).chain(DEVS.into_iter().filter(|d| *d != me)).collect();
+            let mut claim: Vec<(String, String)> = Vec::new();
+            let mut last: HashMap<&'static str, Plan> = HashMap::new();
+            for round in 0..4 {
+                let mut any = false;
+                for dev in &order {
+                    if *dev != me && !self.online.contains(dev) {
+                        continue;
+                    }
+                    let p = self.step(dev, now);
+                    if !p.claim.is_empty() {
+                        any = true;
+                        self.apply(&p);
+                        if *dev == me {
+                            claim.extend(p.claim.iter().cloned());
+                        }
+                    }
+                    last.insert(dev, p);
+                }
+                if !any {
+                    break;
+                }
+                assert!(round < 3, "{secs}: 写排列停不下来");
+            }
+            if !self.no_check {
+                let owners = |p: &Plan| p.monitors.iter().filter(|m| !m.copies.iter().any(|(_, i)| i.starts_with("idle:"))).map(|m| (m.name.clone(), m.owner.clone())).collect::<Vec<_>>();
+                let mine = owners(&last[me]);
+                for (dev, p) in &last {
+                    assert_eq!(owners(p), mine, "{secs}: {dev} 和 {me} 算出的归属不一样");
+                }
+            }
+            let mut p = last.remove(me).unwrap();
+            p.claim = claim;
             p
         }
     }
@@ -639,7 +731,7 @@ mod tests {
         assert!(p.park.is_empty());
         let m = p.monitor_of("td", "DISPLAY6").unwrap();
         assert_eq!((m.owner.clone(), m.why), (Owner::Sure("td".into()), "readsAway"));
-        assert_eq!(p.claim, vec!["AW2726DL".to_string()], "TD 认出操作：写进排列「仅 TD」");
+        assert_eq!(p.claimed(), vec!["AW2726DL".to_string()], "TD 认出操作：写进排列「仅 TD」");
         // 接回来以后 TD 一时读不出：保持
         w.say("mac", &[], &[]);
         assert!(w.at("td", 7.0).park.is_empty());
@@ -655,7 +747,7 @@ mod tests {
         let mut w = World::new();
         w.say("td", &[], &["DISPLAY5"]);
         for me in ["lex", "mac", "td"] {
-            w.parked.clear();
+            w.unpark("td");
             let p = w.at(me, 10.0);
             assert!(p.park.is_empty(), "{me} 不该摘");
         }
@@ -670,7 +762,7 @@ mod tests {
         w.at("td", 0.0);
         w.at("td", 3.5);
         // 显示器切到 TD：Mac 读出切走，TD 那份接回后读出在显示本机
-        w.parked.clear();
+        w.unpark("td");
         w.say("mac", &[], &["4"]);
         w.say("td", &["DISPLAY6"], &[]);
         assert!(w.at("td", 4.0).park.is_empty(), "本机正读出在显示本机：先别摘");
@@ -691,12 +783,12 @@ mod tests {
         assert_eq!(p.park, set(&["DISPLAY6"]));
         assert_eq!(p.monitor_of("td", "DISPLAY6").unwrap().why, "pinned");
         // 用户按显示器按钮切回 TD，Windows 自己启用、TD 读出在显示自己：后来的操作，归 TD
-        w.parked.clear();
+        w.unpark("td");
         w.say("td", &["DISPLAY6"], &[]);
         assert!(w.at("td", 30.0).park.is_empty());
         let p = w.at("td", 33.1);
         assert!(p.park.is_empty());
-        assert_eq!(p.claim, vec!["AW2726DL".to_string()]);
+        assert_eq!(p.claimed(), vec!["AW2726DL".to_string()]);
     }
 
     #[test]
@@ -707,6 +799,7 @@ mod tests {
         assert_eq!(w.at("td", 4.0).park, set(&["DISPLAY6"]));
         // 用户把外星人指定给 TD（Mac 那份标走）：马上照办，哪怕 Mac 还读着在显示自己（软件去切显示器输入）
         w.away.insert("mac/4".into());
+        w.away.remove("td/DISPLAY6");
         let p = w.at("mac", 5.0);
         assert!(p.user);
         assert_eq!(p.park, set(&["4"]));
@@ -736,7 +829,7 @@ mod tests {
         w.at("mac", 10.0);
         let p = w.at("mac", 13.1);
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
-        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+        assert_eq!(p.claimed(), vec!["ASUS PA279".to_string()]);
         // 再之后面板选「仅 LexZeon」→ 归 LexZeon，哪怕 Mac 还读着在显示自己
         w.away = set(&["mac/5", "td/DISPLAY5"]);
         let p = w.at("mac", 20.0);
@@ -774,7 +867,7 @@ mod tests {
         w.at("mac", 50.0);
         let p = w.at("mac", 51.1);
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
-        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+        assert_eq!(p.claimed(), vec!["ASUS PA279".to_string()]);
     }
 
     /// 12-17 build.210：选「仅 Mac」后 LexZeon 摘了 ASUS；换输入时 Mac 上那份断开 1.5 秒，共享屏分组跟着没了，
@@ -829,7 +922,7 @@ mod tests {
         w.at("mac", 80.0);
         let p = w.at("mac", 83.1);
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
-        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+        assert_eq!(p.claimed(), vec!["ASUS PA279".to_string()]);
     }
 
     /// 面板刚选完马上又按了显示器按键切走：切完的时间过了还这么读，就算那次按键
@@ -847,7 +940,7 @@ mod tests {
         assert!(w.at("mac", 29.9).claim.is_empty());
         let p = w.at("mac", 30.1);
         assert_eq!(p.monitor_of("mac", "5").unwrap().owner, Owner::Sure("mac".into()));
-        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+        assert_eq!(p.claimed(), vec!["ASUS PA279".to_string()]);
     }
 
     /// 12-17 真机：ASUS 选的是 Mac，用户按按键切到 LexZeon（HDMI2）：LexZeon 的 Windows 里 ASUS 出现了，
@@ -869,7 +962,7 @@ mod tests {
         assert!(p.park.is_empty());
         let m = p.monitor_of("lex", "DISPLAY2").unwrap();
         assert_eq!((m.owner.clone(), m.why), (Owner::Sure("lex".into()), "appeared"));
-        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+        assert_eq!(p.claimed(), vec!["ASUS PA279".to_string()]);
     }
 
     /// 12-17 build.211 真机：LexZeon 在 Windows 里点「扩展」，ASUS 出现；接回后第一次读到的是「17 在显示 Mac」
@@ -889,7 +982,7 @@ mod tests {
         w.say("lex", &[], &["DISPLAY2"]);
         w.at("lex", 7.5);
         let p = w.at("lex", 8.1);
-        assert_eq!(p.claim, vec!["ASUS PA279".to_string()]);
+        assert_eq!(p.claimed(), vec!["ASUS PA279".to_string()]);
         for t in [8.6, 9.0, 12.0, 20.0] {
             let p = w.at("lex", t);
             assert!(p.park.is_empty(), "{t}: 第一次读数不把它判回 Mac");
@@ -902,6 +995,53 @@ mod tests {
         w.at("lex", 30.0);
         let p = w.at("lex", 31.1);
         assert_eq!(p.monitor_of("lex", "DISPLAY2").unwrap().owner.dev(), Some("mac"));
+    }
+
+    /// 12-17 20:02 真机：面板把 ASUS 给 LexZeon，LexZeon 接回后第一次读到「还在显示 Mac」，自己判给 Mac 又摘掉；
+    /// Mac Studio 照排列判给 LexZeon。两台归属相反 9 分钟，鼠标在两台间来回弹。
+    /// 现在：归属只认排列这一份记录，三台任何时刻一致（World::at 每次都检查）
+    #[test]
+    fn panel_choice_is_the_same_on_every_computer() {
+        let mut w = World::new();
+        w.cannot.insert("mac");
+        w.td.retain(|s| s.id != "DISPLAY5");
+        w.away = set(&["lex/DISPLAY2"]);
+        w.at("lex", 0.0);
+        assert_eq!(w.at("lex", 4.0).park, set(&["DISPLAY2"]));
+        // 面板选「仅 LexZeon」
+        w.away = set(&["mac/5"]);
+        let p = w.at("lex", 10.0);
+        assert!(p.park.is_empty(), "接回");
+        // 接回后显示器还在 Mac 那一路（本软件正去切）：读到不在显示本机
+        w.say("lex", &[], &["DISPLAY2"]);
+        for t in [10.5, 11.6, 13.0, 20.0, 31.0, 45.0] {
+            let p = w.at("lex", t);
+            assert!(p.park.is_empty(), "{t}: 不判回 Mac");
+            assert_eq!(p.monitor_of("mac", "5").unwrap().owner.dev(), Some("lex"));
+            assert_eq!(w.at("mac", t).monitor_of("mac", "5").unwrap().owner.dev(), Some("lex"), "{t}: Mac Studio 也认 LexZeon");
+        }
+        // 切过来了
+        w.say("lex", &["DISPLAY2"], &[]);
+        assert!(w.at("lex", 46.0).park.is_empty());
+        assert!(w.at("lex", 50.0).claim.is_empty(), "本来就归它，不用再写");
+    }
+
+    /// 两台同时认出相反的操作（Mac 读出外星人切回 Mac、TD 系统里它刚出现）：写进排列谁后听谁，三台最后一致
+    #[test]
+    fn simultaneous_operations_settle_on_one_owner() {
+        let mut w = World::new();
+        w.say("mac", &[], &["4"]);
+        w.say("td", &["DISPLAY6"], &[]);
+        w.at("td", 0.0);
+        let p = w.at("td", 4.0);
+        assert_eq!(p.monitor_of("td", "DISPLAY6").unwrap().owner.dev(), Some("td"));
+        // 同一刻：Mac 读出切回自己，TD 读出不在自己
+        w.say("mac", &["4"], &[]);
+        w.say("td", &[], &["DISPLAY6"]);
+        w.at("mac", 10.0);
+        let p = w.at("mac", 13.1);
+        assert_eq!(p.monitor_of("mac", "4").unwrap().owner.dev(), Some("mac"));
+        assert_eq!(w.at("td", 13.2).park, set(&["DISPLAY6"]));
     }
 
     /// 显示器扫输入时 HDMI 会一闪而过：不算操作
@@ -959,15 +1099,11 @@ mod tests {
     #[test]
     fn mac_cannot_detach_only_routes() {
         let mut w = World::new();
+        w.cannot.insert("mac");
         w.say("td", &["DISPLAY6"], &[]);
         w.at("mac", 0.0);
-        let all = [("mac", &w.mac), ("td", &w.td), ("lex", &w.lex)];
-        let devs: Vec<Dev> = all.iter().map(|(id, ds)| Dev { id, online: true, displays: ds.as_slice() }).collect();
-        let active = set(&["1", "4", "5"]);
-        let empty = HashSet::new();
-        let inp = Input { me: "mac", devs, reports: &w.reports, user_away: &empty, active: &active, parked: &empty, idle: &[], can_act: false, collab: true, now: w.t0 + Duration::from_secs(4) };
-        let p = w.tr.step(&inp);
-        assert!(p.park.is_empty());
+        let p = w.at("mac", 4.0);
+        assert!(p.mine.iter().all(|(_, w, why)| *w == Want::Leave && *why == "cannotAct"), "Mac 摘不了屏，什么都不动");
         assert!(p.away("mac", "4"), "光标不进 Mac 那份");
         assert!(p.shows("td", "DISPLAY6"), "叠着的几份里交给 TD 那份");
     }

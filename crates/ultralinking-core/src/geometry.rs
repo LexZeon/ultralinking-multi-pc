@@ -499,6 +499,9 @@ impl World {
             match side { Side::Left | Side::Right => b.ny, _ => b.nx } as i32,
             match side { Side::Left | Side::Right => b.ny + b.nh - 1, _ => b.nx + b.nw - 1 } as i32,
         );
+        // 落点要在那一侧往回的那段边里（换算取整会差一个像素：12-17 TD→外星人落在 y=129，回 TD 的边从 130 开始，推回去过不去）
+        let (zlo, zhi) = (b.zone_bound(side, lo), b.zone_bound(side, hi) - 1);
+        let n = if zlo <= zhi { n.clamp(zlo, zhi) } else { n };
         let opposite = match side {
             Side::Right => Side::Left,
             Side::Left => Side::Right,
@@ -708,6 +711,54 @@ mod tests {
         // Mac 这份 ASUS 标给了 TD（away）：外星人右边就交给 TD 那份
         let w = shared_world(json!(["td/DISPLAY6", "mac/5"]));
         assert_eq!(w.cross("mac", "3", Side::Right, 2559, 500, &all).map(|l| (l.dev, l.display)), Some(("td".into(), "DISPLAY5".into())));
+    }
+
+    /// 真机 12-17 20:10 的排列：TD 笔记本 | Mac Studio 外星人 | ASUS（Mac Studio、LexZeon 两份叠着）| LexZeon 笔记本。
+    /// 不管 ASUS 归谁：从任何一条边出去，落点都在能用的屏上，原路推回去一定回到出发的那台（不会回不来、不会来回弹）
+    #[test]
+    fn every_crossing_can_come_back() {
+        let d = |id: &str, name: &str, w: u32, h: u32, x: i32, y: i32| Display { id: id.into(), name: name.into(), width: w, height: h, x, y, physical_mm: [0, 0], scale: 1.0 };
+        let devs = vec![
+            DeviceInfo { id: "td".into(), name: "TRUE_DRAGON".into(), os: "windows".into(), displays: vec![d("DISPLAY1", "Display 1", 1920, 1200, 0, 0)] },
+            DeviceInfo { id: "mac".into(), name: "Mac Studio".into(), os: "macos".into(), displays: vec![d("4", "AW2726DL", 1280, 720, 0, 0), d("5", "ASUS PA279", 846, 1504, 1280, -353)] },
+            DeviceInfo { id: "lex".into(), name: "LEXZEON".into(), os: "windows".into(), displays: vec![d("DISPLAY2", "ATNA60HC04-0", 3840, 2400, 0, 0), d("DISPLAY1", "ASUS PA279", 2160, 3840, -2160, -715)] },
+        ];
+        let all = |_: &str| true;
+        for owner in ["lex", "mac"] {
+            let layout = json!({"version":3,"devices":[{"id":"lex","x":0,"y":0},{"id":"mac","x":-3728,"y":-250},{"id":"td","x":-5104,"y":-10}],
+                "displays":[
+                    {"id":"lex/DISPLAY2","x":0,"y":0,"w":1360,"h":850},{"id":"lex/DISPLAY1","x":-1364,"y":-797,"w":1364,"h":2425},
+                    {"id":"mac/4","x":-3728,"y":-250,"w":2364,"h":1330},{"id":"mac/5","x":-1364,"y":-797,"w":1364,"h":2425},
+                    {"id":"td/DISPLAY1","x":-5104,"y":-10,"w":1376,"h":860}],
+                "away": if owner == "lex" { json!(["mac/5"]) } else { json!(["lex/DISPLAY1"]) }});
+            let mut w = World::new(&layout, &devs);
+            // 和 Engine::world 一样：共享屏照归属
+            for r in w.rects.iter_mut().filter(|r| r.display == "5" || (r.dev == "lex" && r.display == "DISPLAY1")) {
+                r.away = r.dev != owner;
+                r.shows = r.dev == owner;
+            }
+            let mut crossings = 0;
+            for me in ["td", "mac", "lex"] {
+                let zones = w.zones(me, &all);
+                for z in &zones {
+                    let back = match z.side { Side::Left => Side::Right, Side::Right => Side::Left, Side::Top => Side::Bottom, Side::Bottom => Side::Top };
+                    for along in (z.from..z.to).step_by(((z.to - z.from) / 8).max(1) as usize) {
+                        let (x, y) = match z.side { Side::Left | Side::Right => (z.at, along), _ => (along, z.at) };
+                        let l = w.cross(me, &z.display, z.side, x, y, &all).unwrap_or_else(|| panic!("ASUS 归 {owner}：{me}/{} {:?} ({x},{y}) 有边却过不去", z.display, z.side));
+                        let land = w.rects.iter().find(|r| r.dev == l.dev && r.display == l.display).unwrap();
+                        assert!(!land.away && !land.dark, "ASUS 归 {owner}：{me}/{} 出去落在不能用的屏 {l:?}", z.display);
+                        assert_ne!(l.dev, me);
+                        let r = w.cross(&l.dev, &l.display, back, l.x, l.y, &all);
+                        assert_eq!(r.as_ref().map(|r| r.dev.as_str()), Some(me), "ASUS 归 {owner}：{me}/{} ({x},{y}) 去了 {l:?}，原路回不来：{r:?}", z.display);
+                        crossings += 1;
+                    }
+                }
+            }
+            assert!(crossings > 20, "{crossings}");
+            // 外星人往右：ASUS 归 LexZeon 就交给 LexZeon；归 Mac Studio 就是 Mac 自己的 ASUS（不交出）
+            let to = w.cross("mac", "4", Side::Right, 1279, 300, &all).map(|l| l.dev);
+            assert_eq!(to.as_deref(), if owner == "lex" { Some("lex") } else { None });
+        }
     }
 
     #[test]
