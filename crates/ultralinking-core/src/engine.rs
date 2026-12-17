@@ -1091,6 +1091,19 @@ fn preset_code(dir: &std::path::Path) -> Option<String> {
 }
 
 
+/// 排列里的共享屏归属（pinned / away）变了：记下是谁改的（local = 本机面板、命令行或本机认出的操作；否则是发来的那台的 id）。
+/// 别的电脑认出操作改了归属，在本机只看到排列变了，不记这一行就查不出是哪台改的
+fn log_layout_change(dir: &std::path::Path, old: &serde_json::Value, new: &serde_json::Value, by: &str, rev: u64) {
+    let pick = |v: &serde_json::Value| (v.get("pinned").cloned().unwrap_or_default(), crate::geometry::away_list(v));
+    let (op, oa) = pick(old);
+    let (np, na) = pick(new);
+    if op == np && oa == na {
+        return;
+    }
+    log::info!("排列归属变了（{by}，rev {rev}）：pinned {np}，away {na:?}");
+    display_log(dir, serde_json::json!({ "kind": "layout", "by": by, "rev": rev, "pinned": np, "away": na }));
+}
+
 /// 屏幕变化记录（display-log.jsonl，在数据文件夹里，常开）：每次系统里的屏变了、本软件摘 / 接 / 启用屏、
 /// 哪台电脑读出哪块显示器在显示谁，各记一行，带 UTC 毫秒时间。超过 1MB 换成 .old 再重写，最多占 2MB
 fn display_log(dir: &std::path::Path, mut v: serde_json::Value) {
@@ -2406,7 +2419,8 @@ impl Engine {
                 if let Some(o) = v.as_object_mut() {
                     o.insert("rev".into(), self.rev.into());
                 }
-                self.layout = v;
+                let old = std::mem::replace(&mut self.layout, v);
+                log_layout_change(&self.cfg.dir, &old, &self.layout, "local", self.rev);
                 self.store.save_layout(&self.layout);
                 let json = self.layout.to_string();
                 for &cid in self.sessions.values() {
@@ -3056,6 +3070,7 @@ impl Engine {
                 if rev > self.rev {
                     if let Ok(v) = serde_json::from_str(&json) {
                         let old = std::mem::replace(&mut self.layout, v);
+                        log_layout_change(&self.cfg.dir, &old, &self.layout, &peer, rev);
                         self.rev = rev;
                         self.store.save_layout(&self.layout);
                         self.keep_missing(&old);

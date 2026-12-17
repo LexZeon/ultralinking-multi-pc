@@ -245,14 +245,34 @@ pub fn relink(id: &str) -> bool {
         if EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur) == 0 {
             return false;
         }
-        let mut low = cur;
-        if cur.dmPelsWidth > 1920 {
-            low.dmPelsWidth = 1920;
-            low.dmPelsHeight = 1080;
-        } else {
-            low.dmPelsWidth = 1280;
-            low.dmPelsHeight = 720;
+        // 降一档：从显示器自己报的模式里挑，方向（横 / 竖）不变，比现在小，越接近 1080p 越好。
+        // 12-17：竖着用的 ASUS（2160x3840）按横的 1920x1080 降，Windows 回 -2（不支持），重新协商等于没做
+        let portrait = cur.dmPelsHeight > cur.dmPelsWidth;
+        let area = |w: u32, h: u32| w as u64 * h as u64;
+        let target = area(1920, 1080);
+        let mut best: Option<(u32, u32)> = None;
+        let mut i = 0u32;
+        loop {
+            let mut m: DEVMODEW = std::mem::zeroed();
+            m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(name.as_ptr(), i, &mut m) == 0 || i > 2000 {
+                break;
+            }
+            i += 1;
+            let (w, h) = (m.dmPelsWidth, m.dmPelsHeight);
+            if (h > w) != portrait || area(w, h) >= area(cur.dmPelsWidth, cur.dmPelsHeight) {
+                continue;
+            }
+            let score = |w: u32, h: u32| area(w, h).abs_diff(target);
+            if best.is_none_or(|(bw, bh)| score(w, h) < score(bw, bh)) {
+                best = Some((w, h));
+            }
         }
+        let (lw, lh) = best.unwrap_or(if cur.dmPelsWidth.max(cur.dmPelsHeight) > 1920 { (1920, 1080) } else { (1280, 720) });
+        let (lw, lh) = if portrait && best.is_none() { (lh, lw) } else { (lw, lh) };
+        let mut low = cur;
+        low.dmPelsWidth = lw;
+        low.dmPelsHeight = lh;
         low.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
         let mut back = cur;
         back.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
