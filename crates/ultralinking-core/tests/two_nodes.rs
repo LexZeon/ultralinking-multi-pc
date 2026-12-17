@@ -2167,3 +2167,41 @@ async fn three_computers_share_one_monitor_same_interface_is_not_proof() {
     m.h.shutdown();
     t.h.shutdown();
 }
+
+/// 规则 3「信号」：T 的 DP 那一路在显示器不在 T 时会从系统里消失。学会以后，
+/// T 的系统里一出现这块屏 = 显示器在显示 T；L 那份（假连接，读不出 DDC）就摘掉，光标不进黑屏
+#[tokio::test(flavor = "multi_thread")]
+async fn link_that_drops_when_not_shown_is_proof() {
+    let named = |id: &str, name: &str, x: i32| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let l = node("L", tmpdir("sig-l"), vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY2", "ASUS PA279", 1920)]).await;
+    let m = node_os("M", tmpdir("sig-m"), vec![named("1", "Built-in Retina Display", 0), named("5", "ASUS PA279", 1512)], "macos").await;
+    let t = node("T", tmpdir("sig-t"), vec![named("DISPLAY1", "Display 1", 0)]).await;
+    use ultralinking_core::monitor::Link;
+    l.v.links.lock().unwrap().insert("DISPLAY2".into(), Link::Hdmi);
+    m.v.links.lock().unwrap().insert("5".into(), Link::Hdmi);
+    t.v.links.lock().unwrap().insert("DISPLAY5".into(), Link::Dp);
+    pair(&l, &m).await;
+    pair(&l, &t).await;
+    let tid = t.h.status().id;
+    until("M 和 T 互相认识并连上", || m.h.devices().iter().any(|d| d.id == tid && d.online)).await;
+    l.h.set_collab(true);
+    let with = vec![named("DISPLAY1", "Display 1", 0), named("DISPLAY5", "ASUS PA279", 1920)];
+    let without = vec![named("DISPLAY1", "Display 1", 0)];
+    // 还没学会：光有 T 那份出现不算证据，L 那份不动
+    t.v.set_displays(with.clone());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(l.v.displays().len(), 2, "只出现过一次，还不知道 T 那一路会断");
+    // 切走：T 那份消失（T 一直在线）→ 学会这一路「不在显示就断开」
+    t.v.set_displays(without.clone());
+    until("L 学到 T 那一路会断", || std::fs::read_to_string(l.dir.join("monitor-drops.json")).is_ok_and(|s| s.contains("asuspa279"))).await;
+    assert_eq!(l.v.displays().len(), 2, "T 没有它：显示器不在 T，但在 L 还是 M 不知道，L 那份不动");
+    // 再切到 T：T 的系统里又有了 → 显示器在显示 T，L 那份摘掉
+    t.v.set_displays(with.clone());
+    until("L 摘掉假连接的那份", || l.v.displays().len() == 1).await;
+    // 切走：T 又没了 → L 那份接回
+    t.v.set_displays(without);
+    until("L 接回", || l.v.displays().len() == 2).await;
+    l.h.shutdown();
+    m.h.shutdown();
+    t.h.shutdown();
+}

@@ -1289,13 +1289,31 @@ function renderShared() {
     const note = document.createElement("p");
     note.className = "hint mon-note";
     const owner = g.copies.map((c) => c.dev.owners?.[c.s.id]).find(Boolean);
-    if (pin) note.textContent = t("monitorPinned", { name: nameOf(pin) });
+    const whys = g.copies.map((c) => c.dev.why?.[c.s.id]).filter(Boolean);
+    let fix = null;
+    if (pin && whys.includes("pinAbsent")) {
+      // 选的那台此刻没接到它（显示器按按钮切走了）：上次的选择不作数，问现在在显示哪台
+      note.textContent = t("monitorPinGone", { name: nameOf(pin) });
+      note.classList.add("ask");
+    } else if (pin && owner && owner !== pin) {
+      // 指定给 A，显示器却在显示 B：一键改成 B
+      note.textContent = t("monitorPinOther", { name: nameOf(pin), other: nameOf(owner) });
+      note.classList.add("ask");
+      fix = owner;
+    } else if (pin) note.textContent = t("monitorPinned", { name: nameOf(pin) });
     else if (owner) note.textContent = t("monitorSeen", { name: nameOf(owner) });
     else {
       note.textContent = t("monitorUnknown");
       note.classList.add("ask");
     }
     row.append(head, note);
+    if (fix) {
+      const b = document.createElement("button");
+      b.className = "mon-fix";
+      b.textContent = t("monitorUseOther", { name: nameOf(fix) });
+      b.addEventListener("click", () => setPin(g, fix));
+      row.append(b);
+    }
     box.append(row);
   }
 }
@@ -1933,7 +1951,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.dark ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.why ?? {}, d.dark ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

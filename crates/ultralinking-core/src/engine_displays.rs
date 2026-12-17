@@ -13,6 +13,9 @@ impl Engine {
                 if let Some(o) = m.owner.dev() {
                     r.away = o != r.dev;
                     r.shows = o == r.dev;
+                } else if m.why == "pinAbsent" {
+                    // 用户的标记被信号推翻了：不照标记跳过（面板在问用户）
+                    r.away = false;
                 }
             }
             r.dark = self.is_dark(&plan, &r.dev, &r.display);
@@ -458,7 +461,9 @@ impl Engine {
         let parked: HashSet<String> = self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
         let can_act = self.collab && self.cfg.platform.can_detach();
         let idle: Vec<String> = if can_act { self.idle.iter().map(|m| m.name.clone()).collect() } else { Vec::new() };
-        let plan = self.shared_mon.lock().unwrap().step(&crate::shared::Input {
+        let mut tracker = self.shared_mon.lock().unwrap();
+        let drops_before = tracker.drops();
+        let plan = tracker.step(&crate::shared::Input {
             me: &self.me.id,
             devs,
             reports: &self.showing,
@@ -469,6 +474,15 @@ impl Engine {
             can_act,
             now: Instant::now(),
         });
+        let drops = tracker.drops();
+        drop(tracker);
+        if drops != drops_before {
+            log::info!("学到不在显示就断开的连接：{drops:?}");
+            display_log(&self.cfg.dir, serde_json::json!({ "kind": "drops", "drops": drops }));
+            if let Ok(b) = serde_json::to_vec(&drops) {
+                write_atomic(&self.cfg.dir.join("monitor-drops.json"), &b);
+            }
+        }
         if let Some(t) = plan.recheck {
             let mut r = self.zones_recheck.lock().unwrap();
             if r.is_none_or(|x| t < x) {

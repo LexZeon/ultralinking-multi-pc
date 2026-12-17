@@ -141,6 +141,16 @@ pub struct Tracker {
     declared: HashMap<String, (String, Vec<(bool, bool)>)>,
     /// 已经为它启用过的显示器（同一次归属只启用一次）
     woken: HashSet<String>,
+    /// 共享显示器（型号键）→ 上次哪些在线的电脑系统里有它
+    present_prev: HashMap<String, HashSet<String>>,
+    /// "电脑|型号键"：这台电脑接这块显示器的那一路，显示器不在显示它时系统里就没有它（DP 常这样，切走就当拔掉了）。
+    /// 亲眼见过它在线时消失又出现才记。这样的一份在系统里出现了 = 显示器在显示它（信号），不在 = 不在显示它
+    drops: HashSet<String>,
+    /// "电脑|型号键" → (见过它在线时出现, 见过它在线时消失)：两样都见过才记进 drops
+    flips: HashMap<String, (bool, bool)>,
+    /// 型号键：上次确知在显示的那台，它那一路刚从系统里消失（显示器切走了）。没新证据前别的电脑摘着的那份接回来
+    moved_off: HashSet<String>,
+    online_prev: HashSet<String>,
 }
 
 fn key(name: &str) -> String {
@@ -180,6 +190,50 @@ pub fn group(devs: &[Dev], idle: &[String], me: &str) -> Vec<Monitor> {
 }
 
 impl Tracker {
+    /// 学到的「切走就消失」的那几路（存盘用）
+    pub fn drops(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.drops.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn set_drops(&mut self, v: impl IntoIterator<Item = String>) {
+        self.drops = v.into_iter().collect();
+    }
+
+    /// 看各台系统里有没有这块显示器：在线时消失又出现过的那一路记进 drops
+    fn learn_presence(&mut self, inp: &Input, monitors: &[Monitor]) {
+        let mut known: HashSet<String> = self.present_prev.keys().cloned().collect();
+        known.extend(monitors.iter().map(|m| key(&m.name)));
+        for k in known {
+            let now: HashSet<String> = inp
+                .devs
+                .iter()
+                .filter(|d| d.online && d.displays.iter().filter(|s| key(&s.name) == k || same_monitor(&s.name, &k)).count() == 1)
+                .map(|d| d.id.to_string())
+                .collect();
+            if let Some(prev) = self.present_prev.get(&k) {
+                for d in prev.symmetric_difference(&now) {
+                    // 两次都在线才算（掉线、刚连上不算）；出现、消失都亲眼见过才算（只出现一次可能是刚插上线）
+                    if inp.devs.iter().any(|x| x.id == d && x.online) && self.online_prev.contains(d) {
+                        let dk = format!("{d}|{k}");
+                        let f = self.flips.entry(dk.clone()).or_default();
+                        if now.contains(d) {
+                            f.0 = true;
+                        } else {
+                            f.1 = true;
+                        }
+                        if f.0 && f.1 {
+                            self.drops.insert(dk);
+                        }
+                    }
+                }
+            }
+            self.present_prev.insert(k, now);
+        }
+        self.online_prev = inp.devs.iter().filter(|d| d.online).map(|d| d.id.to_string()).collect();
+    }
+
     /// 这次没能启用（防来回摘接停着）：下次还要启用
     pub fn unwake(&mut self, names: &[String]) {
         self.woken.retain(|k| !names.iter().any(|n| key(n) == *k));
@@ -219,6 +273,22 @@ impl Tracker {
 
         let online = |dev: &str| inp.devs.iter().any(|d| d.id == dev && d.online);
         let mut monitors = group(&inp.devs, inp.idle, inp.me);
+        self.learn_presence(inp, &monitors);
+        // 信号：切走就消失的那一路，在线的电脑里系统有它的（有它 = 在显示它）、没它的（= 不在显示它）
+        let drops = self.drops.clone();
+        let signal = |m: &Monitor| -> (Vec<String>, Vec<String>) {
+            let k = key(&m.name);
+            let mut has = Vec::new();
+            let mut lacks = Vec::new();
+            for d in inp.devs.iter().filter(|d| d.online && drops.contains(&format!("{}|{k}", d.id))) {
+                if m.copies.iter().any(|(c, i)| c == d.id && !i.starts_with("idle:")) {
+                    has.push(d.id.to_string());
+                } else {
+                    lacks.push(d.id.to_string());
+                }
+            }
+            (has, lacks)
+        };
         let snap = |m: &Monitor| m.copies.iter().map(|(d, i)| (reported(d, i, true), reported(d, i, false))).collect::<Vec<_>>();
         for m in monitors.iter_mut() {
             let k = key(&m.name);
@@ -265,6 +335,7 @@ impl Tracker {
                 }
             }
             let away_by_self = |dev: &str| m.copies.iter().any(|(d, i)| d == dev && !reported(d, i, true) && reported(d, i, false));
+            let (sig_has, sig_lacks) = signal(m);
             let (owner, why) = if steady.len() == 1 {
                 (Owner::Sure(steady[0].to_string()), "readsHere")
             } else if steady.len() > 1 {
@@ -274,18 +345,43 @@ impl Tracker {
                 }
             } else {
                 match &prev {
+                    // 读不出输入时看信号：切走就消失的那一路，只有一台的系统里有它 → 在显示那台
+                    _ if sig_has.len() == 1 && m.copies.iter().any(|(d, _)| *d == sig_has[0]) => (Owner::Sure(sig_has[0].clone()), "signal"),
                     // 确知的归属跟着证据走：它那份还读得出「在显示我」才算数（偶尔不回话由读的那边先留着上次的结论）；
                     // 证据没了（读出切走了，或者读数变得说不清）就重新判
                     Owner::Sure(p) if online(p) && !away_by_self(p) && m.copies.iter().any(|(d, i)| d == p && reported(d, i, true)) => (prev.clone(), "keep"),
                     _ => {
                         // 推断：在线的其他各份都读出不在显示自己，只剩一份
                         let left: Vec<&(String, String)> = m.copies.iter().filter(|(d, i)| !(online(d) && reported(d, i, false))).collect();
-                        let anyone_away = m.copies.iter().any(|(d, i)| online(d) && reported(d, i, false));
+                        // 切走就消失的那一路此刻没了：也是「不在显示它」的证据
+                        let anyone_away = m.copies.iter().any(|(d, i)| online(d) && reported(d, i, false)) || !sig_lacks.is_empty();
                         match left.as_slice() {
                             [(d, _)] if anyone_away && online(d) => (Owner::Likely(d.clone()), "othersAway"),
                             _ => (Owner::Unknown, "unknown"),
                         }
                     }
+                }
+            };
+            // 信号说切走了：上次在显示的那台，它那一路此刻消失了
+            let (owner, why) = match (&owner, &prev) {
+                // 用户上次的选择被信号推翻：选的那台此刻没有它，留下的几份又都标着「给别人」→ 不照标记，面板问用户
+                (Owner::Unknown, _)
+                    if !sig_lacks.is_empty()
+                        && m.copies.iter().all(|(d, i)| i.starts_with("idle:") || inp.user_away.contains(&format!("{d}/{i}"))) =>
+                {
+                    if matches!(&prev, Owner::Sure(p) if sig_lacks.contains(p)) {
+                        self.moved_off.insert(k.clone());
+                    }
+                    (Owner::Unknown, "pinAbsent")
+                }
+                (Owner::Unknown, Owner::Sure(p)) if sig_lacks.contains(p) => {
+                    self.moved_off.insert(k.clone());
+                    (Owner::Unknown, "signalGone")
+                }
+                (Owner::Unknown, _) if self.moved_off.contains(&k) => (Owner::Unknown, "signalGone"),
+                _ => {
+                    self.moved_off.remove(&k);
+                    (owner, why)
                 }
             };
             self.owners.insert(k.clone(), owner.clone());
@@ -296,6 +392,7 @@ impl Tracker {
             m.why = why;
         }
         self.owners.retain(|k, _| monitors.iter().any(|m| key(&m.name) == *k));
+        self.moved_off.retain(|k| monitors.iter().any(|m| key(&m.name) == *k));
         self.declared.retain(|k, _| monitors.iter().any(|m| key(&m.name) == *k));
 
         // 本机每块屏怎么办
@@ -320,7 +417,7 @@ impl Tracker {
                 match &m.owner {
                     Owner::Sure(o) | Owner::Likely(o) if o == inp.me => (Want::Use, "showsMe"),
                     Owner::Sure(_) => (Want::Park, "showsOther"),
-                    _ if user_says_away => {
+                    _ if user_says_away && m.why != "pinAbsent" => {
                         let fresh = !inp.parked.contains(id) && self.seen.get(id).is_some_and(|t| now.duration_since(*t) < FRESH_WAIT);
                         if fresh {
                             recheck(self.seen[id] + FRESH_WAIT, &mut plan);
@@ -338,7 +435,8 @@ impl Tracker {
                 // 不知道：没能力动的照用户标记（和以前一样），能动的维持现状
                 Want::Leave => {
                     if inp.can_act {
-                        inp.parked.contains(id)
+                        // 摘的理由（显示器在显示那台）已经不成立：接回来，回到没判断前的样子
+                        inp.parked.contains(id) && m.why != "signalGone" && m.why != "pinAbsent"
                     } else {
                         user_says_away
                     }
@@ -561,6 +659,83 @@ mod tests {
         let p = w.at("mac", 61.0);
         assert!(p.park.is_empty());
         assert_eq!(p.monitor_of("mac", "4").unwrap().owner, Owner::Likely("mac".into()));
+    }
+
+    /// 12-17 真机：ASUS 切到 TD（TD 走 DP：切走时 Windows 里就没有它，切过来才出现）。LexZeon、Mac 走 HDMI，
+    /// 线一直「接着」，读不出输入（LexZeon 以为自己连着，其实黑屏）。TD 的系统里出现了 ASUS = 在显示 TD：
+    /// LexZeon 那份摘掉（假连接算没在显示），Mac 那份光标不进；切走后 TD 那份消失，不再算 TD 的
+    #[test]
+    fn signal_from_a_link_that_drops_when_not_shown() {
+        let mut w = World::new();
+        let asus_td = w.td.iter().find(|s| s.id == "DISPLAY5").cloned().unwrap();
+        // 一开始 ASUS 不在 TD（TD 系统里没有它）
+        w.td.retain(|s| s.id != "DISPLAY5");
+        assert_eq!(w.at("lex", 0.0).monitor_of("lex", "DISPLAY2").unwrap().owner, Owner::Unknown);
+        // 用户按按钮切到 TD：TD 的 Windows 里出现了 ASUS（第一次见到，还不知道这一路切走就消失）
+        w.td.push(asus_td.clone());
+        let p = w.at("lex", 1.0);
+        assert!(w.tr.drops().is_empty(), "只出现过一次可能是刚插上线，不算");
+        assert!(p.park.is_empty());
+        // 切走：TD 那份又没了 → 学到 TD 这一路「切走就消失」
+        w.td.retain(|s| s.id != "DISPLAY5");
+        w.at("lex", 2.0);
+        // 再切到 TD：出现 = 在显示 TD
+        w.td.push(asus_td.clone());
+        let p = w.at("lex", 3.0);
+        let m = p.monitor_of("lex", "DISPLAY2").unwrap();
+        assert_eq!((m.owner.clone(), m.why), (Owner::Sure("td".into()), "signal"));
+        assert_eq!(p.park, set(&["DISPLAY2"]), "LexZeon 的假连接要摘掉");
+        assert!(p.away("mac", "5"), "Mac 那份光标不进");
+        // 学到的能存盘再读回
+        let saved = w.tr.drops();
+        assert_eq!(saved, vec!["td|asuspa279".to_string()]);
+        // 切走：TD 那份消失 → 不再算 TD 的；Mac、LexZeon 都读不出 → 不知道（问用户 / 照用户上次的选择）
+        w.td.retain(|s| s.id != "DISPLAY5");
+        let p = w.at("lex", 4.0);
+        assert!(p.monitor_of("lex", "DISPLAY2").unwrap().owner.dev() != Some("td"));
+        w.parked = set(&["DISPLAY2"]);
+        let p = w.at("lex", 5.0);
+        assert!(p.park.is_empty(), "摘的理由没了：LexZeon 那份接回来，回到判断前的样子");
+        // 掉线 / 重连时的出现消失不算学到
+        let mut t = Tracker::default();
+        t.set_drops(saved);
+        assert_eq!(t.drops(), vec!["td|asuspa279".to_string()]);
+    }
+
+    /// 用户上次选了「仅 TD」（Mac、LexZeon 那份标着给别人），可 TD 那一路此刻没有它（显示器按按钮切到别处了）：
+    /// 证据推翻了上次的选择 → 不照标记摘 / 跳过，面板问用户
+    #[test]
+    fn pin_proven_wrong_by_signal_is_not_followed() {
+        let mut w = World::new();
+        w.tr.set_drops(["td|asuspa279".to_string()]);
+        w.away = set(&["mac/5", "lex/DISPLAY2"]);
+        // TD 有它：和标记一致，LexZeon 摘
+        let p = w.at("lex", 0.0);
+        assert_eq!(p.park, set(&["DISPLAY2"]));
+        w.parked = set(&["DISPLAY2"]);
+        // 按显示器按钮切走：TD 那份消失
+        let asus_td = w.td.iter().find(|s| s.id == "DISPLAY5").cloned().unwrap();
+        w.td.retain(|s| s.id != "DISPLAY5");
+        let p = w.at("lex", 1.0);
+        assert!(p.park.is_empty(), "TD 没有它了：标记被推翻，LexZeon 那份接回");
+        let m = p.monitor_of("lex", "DISPLAY2").unwrap();
+        assert_eq!((m.owner.clone(), m.why), (Owner::Unknown, "pinAbsent"));
+        // 切回 TD：又照标记
+        w.parked.clear();
+        w.td.push(asus_td);
+        let p = w.at("lex", 2.0);
+        assert_eq!(p.park, set(&["DISPLAY2"]));
+    }
+
+    #[test]
+    fn going_offline_is_not_a_dropping_link() {
+        let mut w = World::new();
+        w.at("lex", 0.0);
+        w.online.remove("td");
+        w.at("lex", 1.0);
+        w.online.insert("td");
+        w.at("lex", 2.0);
+        assert!(w.tr.drops().is_empty(), "{:?}", w.tr.drops());
     }
 
     #[test]

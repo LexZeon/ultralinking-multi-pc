@@ -9,6 +9,17 @@
 | 光标从哪条边能去哪台 | `geometry.rs` 的 `World::routes` / `zones` | 钩子（`Hub::set_zones`） |
 | 哪台暂时不在（锁屏、睡眠、离线、没授权） | `engine_skip.rs` 的 `absent` | 路线、键鼠交接 |
 
+## 共享显示器：和用户对齐的 6 条（2026-12-17）
+
+1. 一块显示器在排列里只占一个位置，不管接了几台电脑。换主人位置不动。
+2. 它在显示哪台就归哪台：光标进去就进那台。只跳过这块屏，绝不跳过整台电脑。
+3. 怎么判断，依次：显示器自己报的输入（DDC）> 信号（哪台的系统里有它）> 用户上次的选择 > 认不准就在面板问一次并记住。
+4. 软件操作显示器：面板「仅 X」= 切显示器输入、挂到 X、从别的电脑摘掉。
+5. 显示器操作软件：按显示器按钮切输入，软件 1–2 秒内看出来，重排、光标路线跟着变。
+6. 假连接（电脑以为接着、屏其实黑着）= 没在显示：光标不进；面板提示「选了给 A，可它在显示 B」并能一键改。
+
+「信号」怎么来：有的连接（TD 的 DP 常这样）显示器切走就从系统里消失。亲眼见过某台在线时这一份**出现、消失都有过**，才记进 `monitor-drops.json`（"电脑|型号"）。之后它在 = 在显示那台（`why: signal`），不在 = 不在显示那台（只剩一份时据此推断）。上次确知在显示的那台的这一份消失了 → 不知道（`signalGone`），别的电脑为它摘着的那份接回来。用户选的那台此刻没有它、留下的几份又都标着给别人 → 选择被推翻（`pinAbsent`），不照标记摘 / 跳过，面板问。
+
 ## 共享显示器的规则（shared.rs）
 
 1. 同一块显示器 = 各台上同型号的那一块（每台只一块这个型号才算）。
@@ -22,7 +33,7 @@
 
 ## 诊断
 
-- `ultralinking status` → `monitors.shared`：每块共享屏归谁、为什么（`readsHere` / `keep` / `userSet` / `othersAway` / `unknown`），本机每块屏的决定和原因。
+- `ultralinking status` → `monitors.shared`：每块共享屏归谁、为什么（`readsHere` / `signal` / `keep` / `userSet` / `othersAway` / `signalGone` / `pinAbsent` / `unknown`），本机每块屏的决定和原因。
 - `ultralinking status` → `handoffs`：最近 30 次键鼠归属变化和原因（`edge`、`hotkey…`、`localMouseMoved`、`peerLost`、`hookLost`……）。
 - 数据文件夹里的 `display-log.jsonl`（`kind: owner` 是归属变化）和 `ultralinking.log`（`键鼠归属：` 开头的行）。
 

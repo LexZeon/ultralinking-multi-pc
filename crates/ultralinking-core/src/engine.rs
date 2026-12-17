@@ -208,6 +208,9 @@ pub struct DeviceView {
     /// 共享显示器的这一份此刻归哪台电脑（屏 id → 电脑 id），归属知道了才有。引擎唯一的判断（shared.rs），面板照着显示
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub owners: HashMap<String, String>,
+    /// 共享显示器的这一份是怎么判断的（屏 id → 理由，如 readsHere / signal / unknown / pinAbsent）：面板据此提示和问用户
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub why: HashMap<String, String>,
     /// 显示器关着 / 待机 / 没信号的屏 id（读显示器得知）：光标像拔掉一样跳过，开回来自动恢复
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dark: Vec<String>,
@@ -1168,6 +1171,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let prefs = read_json("prefs.json").filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
     let forgotten: HashMap<String, u64> = read_json("forgotten.json").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let trusted = store.peers().into_iter().map(|p| (p.id.clone(), p)).collect();
+    // 学到的「不在显示就从系统里消失」的连接（共享屏的信号证据），重启后照用
+    let mut shared_mon = crate::shared::Tracker::default();
+    shared_mon.set_drops(read_json("monitor-drops.json").and_then(|v| serde_json::from_value::<Vec<String>>(v).ok()).unwrap_or_default());
 
     let shared = Arc::new(Mutex::new(Shared::default()));
     let injector = Injector::new(cfg.platform.clone());
@@ -1205,7 +1211,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         dark: HashMap::new(),
         look_at: None,
         peer_links: HashMap::new(),
-        shared_mon: Mutex::default(),
+        shared_mon: Mutex::new(shared_mon),
         plan: Mutex::default(),
         zones_recheck: Mutex::default(),
         hub_real: real0.clone(),
@@ -1763,6 +1769,7 @@ impl Engine {
             perms: self.my_perms.clone(),
             elsewhere: Vec::new(),
             owners: HashMap::new(),
+            why: HashMap::new(),
             dark: Vec::new(),
             hotkey: None,
             idle: self.idle_views(),
@@ -1790,6 +1797,7 @@ impl Engine {
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
                 elsewhere: Vec::new(),
                 owners: HashMap::new(),
+                why: HashMap::new(),
             dark: Vec::new(),
                 hotkey: None,
                 idle: Vec::new(),
@@ -1805,6 +1813,7 @@ impl Engine {
             d.elsewhere = d.displays.iter().filter(|s| away.contains(&format!("{prefix}{}", s.id))).map(|s| s.id.clone()).collect();
             let plan = self.plan.lock().unwrap();
             d.owners = d.displays.iter().filter_map(|s| Some((s.id.clone(), plan.monitor_of(&d.id, &s.id)?.owner.dev()?.to_string()))).collect();
+            d.why = d.displays.iter().filter_map(|s| Some((s.id.clone(), plan.monitor_of(&d.id, &s.id)?.why.to_string()))).collect();
             d.dark = d.displays.iter().filter(|s| self.is_dark(&plan, &d.id, &s.id)).map(|s| s.id.clone()).collect();
         }
         let mut found: Vec<FoundView> = self
