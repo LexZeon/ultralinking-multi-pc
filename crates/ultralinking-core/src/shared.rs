@@ -551,6 +551,8 @@ mod tests {
         cannot: HashSet<&'static str>,
         /// 不检查「三台归属一致」（只给专门测旧行为的用）
         no_check: bool,
+        /// 能摘屏、但系统里屏自己出现不算操作的电脑（Mac：转接头接法）
+        no_appear: HashSet<&'static str>,
     }
 
     const DEVS: [&str; 3] = ["mac", "td", "lex"];
@@ -577,6 +579,7 @@ mod tests {
                 trs: HashMap::new(),
                 cannot: HashSet::new(),
                 no_check: false,
+                no_appear: HashSet::new(),
             }
         }
 
@@ -606,7 +609,7 @@ mod tests {
                 parked: &parked,
                 idle: &idle,
                 can_act: !self.cannot.contains(me),
-                appear_ops: !self.cannot.contains(me),
+                appear_ops: !self.cannot.contains(me) && !self.no_appear.contains(me),
                 collab: true,
                 now,
             };
@@ -1045,6 +1048,25 @@ mod tests {
         let p = w.at("mac", 13.1);
         assert_eq!(p.monitor_of("mac", "4").unwrap().owner.dev(), Some("mac"));
         assert_eq!(w.at("td", 13.2).park, set(&["DISPLAY6"]));
+    }
+
+    /// Mac Studio 现在也能摘屏（12-17）：ASUS 归 LexZeon 时 Mac 摘掉自己那份；
+    /// 显示器换输入时转接头那份断一下又接上、出现在 Mac 系统里，仍然不算操作（不抢回来）
+    #[test]
+    fn mac_parks_now_but_its_hotplug_is_still_not_an_operation() {
+        let mut w = World::new();
+        w.no_appear.insert("mac");
+        w.td.retain(|s| s.id != "DISPLAY5");
+        w.away = set(&["mac/5"]);
+        w.at("mac", 0.0);
+        assert_eq!(w.at("mac", 4.0).park, set(&["5"]), "归 LexZeon：Mac 摘掉自己那份");
+        // 用户在 Mac 的系统设置里又启用了它 / 转接头线路抖了一下：系统里出现了
+        w.unpark("mac");
+        for t in [6.0, 8.5, 12.0] {
+            let p = w.at("mac", t);
+            assert!(p.claim.is_empty(), "{t}: 出现不算操作");
+            assert_eq!(p.monitor_of("mac", "5").unwrap().owner.dev(), Some("lex"));
+        }
     }
 
     /// 显示器扫输入时 HDMI 会一闪而过：不算操作

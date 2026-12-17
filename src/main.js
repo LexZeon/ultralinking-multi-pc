@@ -1256,7 +1256,7 @@ function setPin(g, dev) {
     for (const c of g.copies) away.delete(c.id);
   }
   render();
-  const off = dev ? g.copies.filter((c) => c.dev.id !== dev && c.dev.os === "windows") : [];
+  const off = dev ? g.copies.filter((c) => c.dev.id !== dev && (c.dev.os === "windows" || c.dev.os === "macos")) : [];
   if (off.length) showToast(t("awayWin", { name: off.map((c) => c.dev.name).join("、") }), 5000);
 }
 
@@ -1371,7 +1371,7 @@ function toggleAway(id, on = !away.has(id)) {
   } else away.delete(id);
   render();
   const d = devices[devIndex(rects.find((x) => x.id === id)?.dev)];
-  if (on && d?.os === "windows") showToast(t("awayWin", { name: d.name }), 5000);
+  if (on && (d?.os === "windows" || d?.os === "macos")) showToast(t("awayWin", { name: d.name }), 5000);
 }
 
 // 把没挨着的电脑就近贴到本机这一群的边上（和第一次排列用的同一套规则）
