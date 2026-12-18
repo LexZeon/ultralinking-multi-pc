@@ -796,6 +796,7 @@ impl Engine {
             idle: &idle,
             seen: &self.seen_names(),
             peer_idle: &self.peer_idle,
+            peer_inputs: &self.peer_inputs,
             can_act,
             appear_ops: self.cfg.platform.appear_is_operation(),
             collab: write && self.collab,

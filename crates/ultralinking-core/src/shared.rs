@@ -29,6 +29,9 @@ pub const APPEAR_STEADY: Duration = Duration::from_secs(2);
 /// 标给别人、却刚出现在本机的屏：先等这么久的读数再决定摘不摘（免得摘掉一块正在看的屏）
 pub const FRESH_WAIT: Duration = Duration::from_secs(3);
 /// 屏断开不到这么久又接上 = 抖了一下（显示器换输入、开菜单、待机时线路会断一下），不是有人在系统里启用它
+/// 面板把屏给了另一台、那台自己也开着这块屏：先等它把显示器切过去（读出在显示它），本机再停用，最多等这么久。
+/// 先停用的话显示器那一路突然没信号，会黑一下、自己找别的输入，新主人这时读写不了显示器，又要等它稳住才切得过去（12-18 外星人还给 Mac 黑了好几下）
+pub const HANDOVER: Duration = Duration::from_secs(5);
 pub const BLIP: Duration = Duration::from_secs(5);
 /// 一块共享屏这么久没再见到，才忘掉「最后一次是谁操作的」（短暂看不到时照样记着）
 pub const FORGET: Duration = Duration::from_secs(24 * 3600);
@@ -61,6 +64,8 @@ pub struct Input<'a> {
     pub seen: &'a [String],
     /// 别的电脑接着但没启用、或以前接过的显示器（它们发来的 Msg::Idle）：同一块显示器也接在那台上，算它的一份（屏 id "idle:型号"）
     pub peer_idle: &'a HashMap<String, Vec<String>>,
+    /// 别的电脑报的「切到我用哪个编码」（Msg::MyInputs，电脑 → 型号键 → 编码）：报了就是它自己读写得了这块显示器、能自己切过去
+    pub peer_inputs: &'a HashMap<String, HashMap<String, u16>>,
     /// 本机能摘屏、协同开着
     pub can_act: bool,
     /// 本机系统里屏自己出现算一次操作（Platform::appear_is_operation）
@@ -266,6 +271,21 @@ impl Tracker {
         for id in done {
             self.appearing.remove(&id);
         }
+    }
+
+    /// 面板刚把这块屏给了 owner、本机这份还开着、owner 那份也开着而且还没读出在显示它：等到什么时候（见 HANDOVER）
+    fn handing_over(&self, inp: &Input, m: &Monitor, owner: &str, id: &str) -> Option<Instant> {
+        // 新主人自己切得过去（它报过切到它用哪个编码）才等；切不了的（读写不了这块显示器）要本机替它切，不等
+        if m.why != "userSet" || !inp.active.contains(id) || inp.parked.contains(id) || !inp.peer_inputs.get(owner).is_some_and(|p| p.contains_key(&key(&m.name))) {
+            return None;
+        }
+        let (at, _, _) = self.last.get(&key(&m.name)).filter(|(_, d, w)| d == owner && *w == "userSet")?;
+        let dev = inp.devs.iter().find(|d| d.id == owner && d.online)?;
+        let (_, copy) = m.copies.iter().find(|(d, i)| d == owner && dev.displays.iter().any(|s| &s.id == i))?;
+        if inp.reports.get(owner).is_some_and(|r| r.here.contains(copy)) {
+            return None;
+        }
+        Some(*at + HANDOVER)
     }
 
     /// 这次没能启用（防来回摘接停着）：下次还要启用
@@ -485,6 +505,10 @@ impl Tracker {
                     Owner::Sure(o) | Owner::Likely(o) if o == inp.me => (Want::Use, "mine"),
                     // 本机正读出在显示本机（还没稳定）：先别摘，摘了就读不到了
                     Owner::Sure(_) | Owner::Likely(_) if self.here_since.get(&format!("{}/{id}", inp.me)).is_some_and(|t| now < *t + STEADY) => (Want::Leave, "iReadHere"),
+                    Owner::Sure(o) if self.handing_over(inp, m, o, id).is_some_and(|until| now < until) => {
+                        recheck(self.handing_over(inp, m, o, id).unwrap(), &mut plan);
+                        (Want::Leave, "handover")
+                    }
                     Owner::Sure(_) | Owner::Likely(_) => {
                         // 刚出现的先别摘：可能正是用户切到本机（等它稳定下来算一次操作）
                         let fresh = (self.appearing.contains_key(id) || !inp.parked.contains(id)) && self.seen.get(id).is_some_and(|t| now.duration_since(*t) < FRESH_WAIT);
@@ -581,6 +605,8 @@ mod tests {
         no_check: bool,
         /// 能摘屏、但系统里屏自己出现不算操作的电脑（Mac：转接头接法）
         no_appear: HashSet<&'static str>,
+        /// 各台报的切到它用的编码（Msg::MyInputs）
+        peer_inputs: HashMap<String, HashMap<String, u16>>,
     }
 
     const DEVS: [&str; 3] = ["mac", "td", "lex"];
@@ -608,6 +634,7 @@ mod tests {
                 cannot: HashSet::new(),
                 no_check: false,
                 no_appear: HashSet::new(),
+                peer_inputs: HashMap::new(),
             }
         }
 
@@ -640,6 +667,7 @@ mod tests {
                 idle: &idle,
                 seen: &[],
                 peer_idle: &peer_idle,
+                peer_inputs: &self.peer_inputs,
                 can_act: !self.cannot.contains(me),
                 appear_ops: !self.cannot.contains(me) && !self.no_appear.contains(me),
                 collab: true,
@@ -783,6 +811,7 @@ mod tests {
             idle: &[],
             seen: &["AW2726DL".into()],
             peer_idle: &empty,
+            peer_inputs: &HashMap::new(),
             can_act: true,
             appear_ops: true,
             collab: true,
@@ -1126,6 +1155,39 @@ mod tests {
         assert!(w.at("td", 26.0).claim.is_empty());
         assert!(w.at("td", 31.0).claim.is_empty());
         assert!(w.at("td", 40.0).claim.is_empty());
+    }
+
+    /// 面板把屏还给另一台、那台也开着这块屏：本机先别停用，等那台读出在显示它（或等满 HANDOVER）再停用，
+    /// 显示器只黑一次（12-18 外星人还给 Mac：TD 先停用，显示器没信号黑了，Mac 2 秒读不了显示器才切回来）
+    #[test]
+    fn handing_back_waits_for_the_new_owner_to_switch() {
+        let start = |mac_can_switch: bool| {
+            let mut w = World::new();
+            if mac_can_switch {
+                w.peer_inputs.insert("mac".into(), HashMap::from([("aw2726dl".to_string(), 0x0Fu16)]));
+            }
+            w.away = set(&["mac/4"]);
+            w.at("td", 0.0);
+            w.at("td", 10.0);
+            // 面板还给 Mac
+            w.away = set(&["td/DISPLAY6"]);
+            w
+        };
+        let mut w = start(true);
+        let p = w.at("td", 11.0);
+        assert!(!p.park.contains("DISPLAY6"), "先等 Mac 切过去");
+        assert!(p.recheck.is_some());
+        // Mac 读出在显示它了：马上停用
+        w.say("mac", &["4"], &[]);
+        assert!(w.at("td", 12.0).park.contains("DISPLAY6"));
+        // Mac 一直没读出：等满 HANDOVER 也停用
+        let mut w = start(true);
+        w.at("td", 10.1);
+        assert!(!w.at("td", 14.9).park.contains("DISPLAY6"));
+        assert!(w.at("td", 15.2).park.contains("DISPLAY6"));
+        // Mac 自己切不了（没报过编码）：不等，本机马上停用并替它切
+        let mut w = start(false);
+        assert!(w.at("td", 10.1).park.contains("DISPLAY6"));
     }
 
     /// 12-17 build.211 真机：LexZeon 在 Windows 里点「扩展」，ASUS 出现；接回后第一次读到的是「17 在显示 Mac」
