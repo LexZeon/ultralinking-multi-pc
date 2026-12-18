@@ -314,7 +314,7 @@ fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| "notRunning".to_string())?;
     // 截屏要等对方出图，最多 8 秒；其余命令很快
-    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd == "logs" { 30 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd == "logs" || cmd.starts_with("agent") { 30 } else { 5 }))).ok();
     let req = json!({ "token": token, "cmd": cmd, "args": args });
     s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();

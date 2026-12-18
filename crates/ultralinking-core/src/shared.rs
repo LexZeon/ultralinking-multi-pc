@@ -416,8 +416,18 @@ impl Tracker {
                 }
             }
             // 系统的：本机系统里这块屏自己出现、稳定了（不是本软件接回 / 启用的）= 显示器切到了本机，或用户在系统设置里启用了它
-            if let Some(at) = self.appeared.remove(&k) {
-                if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
+            if let Some(at0) = self.appeared.remove(&k) {
+                // 面板刚把它给了别人、本机这份却出现了：多半是显示器在切换中（新主人那一路还没信号，显示器自己找回了本机这一路），
+                // 不是有人操作。和读数一样等本软件切完（SETTLE）：到时候还开着才算；被摘了就作罢（12-18 True_Dragon：
+                // 用户 05:48:50 在面板给 Mac，4 秒后外星人又在 TD 出现，被当成操作抢回 TD，闪黑 → TD → 再闪黑）
+                let at = settled(at0, inp.me, &self.last);
+                let still_on = m.copies.iter().any(|(d, i)| d == inp.me && inp.active.contains(i));
+                if now < at {
+                    if still_on {
+                        self.appeared.insert(k.clone(), at0);
+                        recheck(at, &mut plan);
+                    }
+                } else if self.last.get(&k).is_none_or(|(lt, _, _)| at > *lt) {
                     self.last.insert(k.clone(), (at, inp.me.to_string(), "appeared"));
                     if pin.as_deref() != Some(inp.me) {
                         plan.claim.push((m.name.clone(), inp.me.to_string()));
@@ -1081,6 +1091,41 @@ mod tests {
         let m = p.monitor_of("lex", "DISPLAY2").unwrap();
         assert_eq!((m.owner.clone(), m.why), (Owner::Sure("lex".into()), "appeared"));
         assert_eq!(p.claimed(), vec!["ASUS PA279".to_string()]);
+    }
+
+    /// 12-18 True_Dragon 真机：用户在面板把外星人给 Mac（Mac 睡着、那一路没信号），4 秒后外星人在 TD 的 Windows 里又出现
+    /// （显示器自己找回了 TD 那一路），被当成操作抢回 TD；用户再给 Mac → 摘 → 黑，来回闪。
+    /// 现在：面板刚给了别人、本机这份才出现的，等 SETTLE 还开着才算；先照面板摘掉，摘了就作罢
+    #[test]
+    fn reappearing_right_after_giving_away_is_not_an_operation() {
+        let mut w = World::new();
+        let aw = w.td.iter().find(|s| s.id == "DISPLAY6").cloned().unwrap();
+        w.away = set(&["mac/4"]);
+        w.at("td", 0.0);
+        // 显示器切走了：TD 系统里成了「接着没启用」
+        w.td.retain(|s| s.id != "DISPLAY6");
+        w.idle = vec!["AW2726DL".into()];
+        w.at("td", 2.0);
+        // 面板给 Mac
+        w.away = set(&["td/DISPLAY6", "td/idle:AW2726DL"]);
+        w.at("td", 10.0);
+        // 4 秒后又在 TD 出现
+        w.idle.clear();
+        w.td.push(aw.clone());
+        w.at("td", 14.0);
+        let mut parked_it = false;
+        for t in [16.1, 18.0, 20.0, 25.0] {
+            let p = w.at("td", t);
+            assert!(p.claim.is_empty(), "{t} 秒不能算成操作抢回");
+            parked_it |= p.park.contains("DISPLAY6");
+        }
+        assert!(parked_it, "照面板摘掉");
+        // 摘了：过了 SETTLE 也不算
+        w.td.retain(|s| s.id != "DISPLAY6");
+        w.parked.entry("td").or_default().insert("DISPLAY6".into());
+        assert!(w.at("td", 26.0).claim.is_empty());
+        assert!(w.at("td", 31.0).claim.is_empty());
+        assert!(w.at("td", 40.0).claim.is_empty());
     }
 
     /// 12-17 build.211 真机：LexZeon 在 Windows 里点「扩展」，ASUS 出现；接回后第一次读到的是「17 在显示 Mac」

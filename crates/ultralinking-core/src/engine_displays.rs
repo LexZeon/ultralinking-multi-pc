@@ -609,6 +609,7 @@ impl Engine {
         let mut target = HashMap::new();
         let mut hints = HashMap::new();
         let mut others = HashMap::new();
+        let mut blocked = HashSet::new();
         let mut learned = false;
         let readings = self.mon.readings.lock().unwrap();
         let mut codes = self.parked.codes.lock().unwrap();
@@ -624,6 +625,13 @@ impl Engine {
             let mut o: Vec<u16> = codes.get(id).map(|m| m.iter().filter(|(d, _)| *d != owner).map(|(_, c)| *c).collect()).unwrap_or_default();
             o.extend(self.peer_inputs.iter().filter(|(d, _)| *d != owner).filter_map(|(_, p)| p.get(&k).copied()));
             others.insert(id.clone(), o);
+            // 还有第三台也接着这块屏、却不知道它那一路的编码：试的时候可能切到它那一路，它会当成有人把屏切给了它。这种不试
+            let unknown_third = m.copies.iter().any(|(d, _)| {
+                d != &self.me.id && d != owner && !codes.get(id).is_some_and(|c| c.contains_key(d)) && !self.peer_inputs.get(d).is_some_and(|p| p.contains_key(&k))
+            });
+            if unknown_third {
+                blocked.insert(id.clone());
+            }
             let owner_reads_here = m.copies.iter().any(|(d, i)| d == owner && self.showing.get(d).is_some_and(|r| r.here.contains(i)));
             if let Some(r) = readings.get(id).filter(|r| owner_reads_here && r.verdict == Some(false) && r.code.is_some()) {
                 // 接口类型用读的时候记下的（主循环里不去问系统：Mac 上要等读屏线程的锁）
@@ -646,6 +654,7 @@ impl Engine {
         *self.parked.target.lock().unwrap() = target;
         *self.parked.hints.lock().unwrap() = hints;
         *self.parked.probe.others.lock().unwrap() = others;
+        *self.parked.probe.blocked.lock().unwrap() = blocked;
     }
 
     /// 每块显示器切到本机用哪个输入编码（本机自己读出来的，按型号记）：
@@ -1179,6 +1188,8 @@ pub(super) struct Parked {
     /// 给了别的电脑、却是本机最后一块开着的屏（系统不让全停：Mac Studio 只剩外星人）：显示器切过去、屏留着开着，
     /// 光标不进。记下来，同一块不反复处理
     pub(super) kept_on: Mutex<Option<String>>,
+    /// 屏编号 → 型号名（monitor-ids.json）：编号变了（Mac 重启后外星人 4 → 1）时，按型号把旧编号下记的东西挪过来
+    pub(super) names: Mutex<HashMap<String, String>>,
     /// 试出「切到那台用哪个编码」要用的：各型号支持的输入源（ddc-caps.json）、别的电脑报过的型号、已知属于别的电脑的编码、试过的
     pub(super) probe: Arc<Probe>,
 }
@@ -1193,6 +1204,8 @@ pub(super) struct Probe {
     pub(super) others: Mutex<HashMap<String, Vec<u16>>>,
     /// 试过的（屏 id, 给的那台）：没试出来就等用户按一次显示器的键，别每次都试
     pub(super) tried: Mutex<HashSet<(String, String)>>,
+    /// 屏 id：还有第三台接着、它那一路的编码不知道（试可能切到它那一路），不试
+    pub(super) blocked: Mutex<HashSet<String>>,
     pub(super) dir: Option<std::path::PathBuf>,
 }
 
@@ -1201,6 +1214,10 @@ impl Probe {
     /// 那台报出「在显示我」（Msg::MyInputs 里出现这型号）就是它；都不是就切回本机这一路。每 6 秒一个，最多 4 个
     #[allow(clippy::too_many_arguments)]
     fn find(&self, p: &dyn Platform, id: &str, name: &str, mine: Option<u16>, owner: &str, codes: &Mutex<HashMap<String, HashMap<String, u16>>>, ev: &UnboundedSender<Ev>) -> Option<u16> {
+        if self.blocked.lock().unwrap().contains(id) {
+            log::info!("{name} 还接着别的电脑、那一路编码不知道：不试，按一次显示器的输入键切到 {owner}，之后就记住了");
+            return None;
+        }
         if !self.tried.lock().unwrap().insert((id.to_string(), owner.to_string())) {
             return None;
         }
@@ -1355,6 +1372,58 @@ impl Parked {
         self.busy.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// 系统给屏的编号会变（Mac 重启后外星人从 4 变成 1；Windows 也会对调 DISPLAY 号）。输入编码记在编号下：
+    /// 一块屏的新编号下什么都没记、同型号只有它一块是这样，而旧编号已经不在了（不在系统里也不在摘着的屏里）、
+    /// 同型号也只有这一个旧编号，就把旧编号下记的挪过来。拿不准（同型号几块一起换号）就不挪，等重新学
+    pub(super) fn rekey(&self, dir: &std::path::Path, real: &[Display]) {
+        let parked: HashSet<String> = self.list.lock().unwrap().iter().map(|d| d.id.clone()).collect();
+        let alias = self.aliases();
+        let mut names = self.names.lock().unwrap();
+        let mut inputs = self.inputs.lock().unwrap();
+        let mut codes = self.codes.lock().unwrap();
+        let live = |id: &str| real.iter().any(|d| d.id == id) || parked.contains(id) || alias.values().any(|o| o == id);
+        let mut moved = false;
+        for d in real {
+            let has = |id: &str| inputs.contains_key(id) || codes.contains_key(id);
+            if alias.contains_key(&d.id) || has(&d.id) {
+                continue;
+            }
+            let fresh = real.iter().filter(|r| r.name == d.name && !has(&r.id)).count();
+            let stale: Vec<String> = names.iter().filter(|(id, n)| **n == d.name && !live(id) && has(id)).map(|(id, _)| id.clone()).collect();
+            if fresh == 1 && stale.len() == 1 {
+                let old = &stale[0];
+                log::info!("{} 的编号从 {old} 变成了 {}：记下的输入编码跟过来", d.name, d.id);
+                display_log(dir, serde_json::json!({ "kind": "rekey", "name": d.name, "from": old, "to": d.id }));
+                if let Some(e) = inputs.remove(old) {
+                    inputs.insert(d.id.clone(), e);
+                }
+                if let Some(e) = codes.remove(old) {
+                    codes.insert(d.id.clone(), e);
+                }
+                names.remove(old);
+                moved = true;
+            }
+        }
+        let mut named = false;
+        for d in real {
+            if names.get(&d.id) != Some(&d.name) {
+                names.insert(d.id.clone(), d.name.clone());
+                named = true;
+            }
+        }
+        if moved {
+            save_inputs(dir, &inputs);
+            if let Ok(b) = serde_json::to_vec(&*codes) {
+                write_atomic(&dir.join("monitor-codes.json"), &b);
+            }
+        }
+        if moved || named {
+            if let Ok(b) = serde_json::to_vec(&*names) {
+                write_atomic(&dir.join("monitor-ids.json"), &b);
+            }
+        }
+    }
+
     pub(super) fn load(dir: &std::path::Path) -> Parked {
         let read = |f: &str| std::fs::read(dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -1371,7 +1440,7 @@ impl Parked {
             save_inputs(dir, &inputs);
         }
         let codes: HashMap<String, HashMap<String, u16>> = read("monitor-codes.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), hints: Mutex::default(), kept_on: Mutex::default(), probe: Arc::new(Probe { caps: Mutex::new(read("ddc-caps.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), dir: Some(dir.to_path_buf()), ..Default::default() }), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), hints: Mutex::default(), kept_on: Mutex::default(), names: Mutex::new(read("monitor-ids.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), probe: Arc::new(Probe { caps: Mutex::new(read("ddc-caps.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), dir: Some(dir.to_path_buf()), ..Default::default() }), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
     }
 
     pub(super) fn save(dir: &std::path::Path, list: &[Display]) {
@@ -1412,6 +1481,7 @@ impl Parked {
         if !platform.can_detach() || self.busy.load(Ordering::Acquire) {
             return;
         }
+        self.rekey(dir, real);
         let mut want: Vec<String> = away.iter().cloned().collect();
         want.sort();
         let mut claim: Vec<String> = claimed.iter().cloned().collect();
@@ -1892,4 +1962,41 @@ pub(super) fn my_input_code(link: Option<crate::monitor::Link>, code: u16, verdi
 
 pub(super) fn monitor_key(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod rekey_tests {
+    use super::*;
+
+    fn d(id: &str, name: &str) -> Display {
+        Display { id: id.into(), name: name.into(), width: 1920, height: 1080, x: 0, y: 0, physical_mm: [0, 0], scale: 1.0 }
+    }
+
+    /// 编号变了，记下的输入编码跟着型号走；同型号两块一起换号拿不准就不挪
+    #[test]
+    fn learned_inputs_follow_a_renumbered_screen() {
+        let dir = std::env::temp_dir().join(format!("ulpc-rekey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Parked::load(&dir);
+        p.rekey(&dir, &[d("4", "AW"), d("7", "Twin"), d("8", "Twin")]);
+        p.inputs.lock().unwrap().insert("4".into(), Inputs { here: Some(0x0F0F), away: None, sure: true });
+        p.codes.lock().unwrap().insert("4".into(), HashMap::from([("td".to_string(), 0x11u16)]));
+        for id in ["7", "8"] {
+            p.inputs.lock().unwrap().insert(id.into(), Inputs { here: Some(0x0F), away: None, sure: true });
+        }
+        // 重启后：外星人 4 → 1，两块 Twin 7/8 → 2/3
+        let real = [d("1", "AW"), d("2", "Twin"), d("3", "Twin")];
+        p.rekey(&dir, &real);
+        let inp = p.inputs.lock().unwrap();
+        assert_eq!(inp.get("1").and_then(|e| e.here), Some(0x0F0F));
+        assert!(!inp.contains_key("4"));
+        assert_eq!(p.codes.lock().unwrap().get("1").and_then(|m| m.get("td")).copied(), Some(0x11));
+        assert!(!inp.contains_key("2") && !inp.contains_key("3"), "同型号几块一起换号不挪");
+        drop(inp);
+        // 重新读出来还在（存了盘）
+        let q = Parked::load(&dir);
+        assert!(q.inputs.lock().unwrap().contains_key("1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

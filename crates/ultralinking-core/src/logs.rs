@@ -60,11 +60,10 @@ pub fn collect(dir: &Path, since_ms: u64) -> Vec<(String, String)> {
     }
     let mut total: usize = v.iter().map(|(_, t)| t.len()).sum();
     // 先丢旧的那两份（.1.log / .old.jsonl），再从当前日志开头丢
-    for i in 0..v.len() {
+    for (name, text) in v.iter_mut() {
         if total <= MAX_BYTES {
             break;
         }
-        let (name, text) = &mut v[i];
         if !(name.ends_with(".log") || name.ends_with(".jsonl")) {
             continue;
         }
