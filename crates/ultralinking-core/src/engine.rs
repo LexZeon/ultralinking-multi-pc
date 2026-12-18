@@ -371,6 +371,9 @@ enum Cmd {
     Probe { peer: String, ms: u64, watch: bool, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     ProbeTick,
     ProbeEnd,
+    Logs { since_ms: u64, out: std::path::PathBuf, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
+    LogsEnd(u64),
+    LogsSend { peer: String, req: u64, files: Vec<(String, String)> },
     /// 总览：把文件放到那台电脑那块屏的 (nx, ny) 处
     DropFiles { dev: String, display: String, nx: f32, ny: f32, paths: Vec<PathBuf>, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     CancelXfer(u64),
@@ -562,6 +565,12 @@ impl Handle {
     pub fn probe(&self, peer: &str, ms: u64, watch: bool) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.cmd(Cmd::Probe { peer: peer.into(), ms, watch, reply: tx });
+        rx
+    }
+    /// `ultralinking logs`：本机和每台连着的电脑 since_ms 以后的日志，存到 out/<电脑>/
+    pub fn logs(&self, since_ms: u64, out: std::path::PathBuf) -> tokio::sync::oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::Logs { since_ms, out, reply: tx });
         rx
     }
     /// AI 助手的请求（授权、截屏、键鼠、剪贴板）。回复是 JSON：{"ok":true,...} 或 {"ok":false,"error","hint"}
@@ -958,6 +967,9 @@ struct Engine {
     agent: agent_impl::AgentState,
     /// `ultralinking probe`：正在测的那台和每条路收到的往返时间
     probe: Option<ProbeRun>,
+    /// `ultralinking logs`：正在收的（请求号 → 还没回的电脑、已存的）
+    logs: HashMap<u64, LogsRun>,
+    logs_seq: u64,
     /// 局域网 UDP 快速通道（绑不上端口时没有，只走 TCP）
     udp: Option<(Arc<tokio::net::UdpSocket>, u16)>,
     udp_tokens: UdpTokens,
@@ -973,6 +985,13 @@ struct Engine {
     /// 保持唤醒、一起锁屏
     power: power_impl::PowerState,
     skip: skip_impl::SkipState,
+}
+
+struct LogsRun {
+    out: std::path::PathBuf,
+    pending: HashSet<String>,
+    got: Vec<serde_json::Value>,
+    reply: tokio::sync::oneshot::Sender<serde_json::Value>,
 }
 
 struct ProbeRun {
@@ -1310,6 +1329,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         view_armed: None,
         watched_names: Vec::new(),
         probe: None,
+        logs: HashMap::new(),
+        logs_seq: 0,
         udp: None,
         udp_tokens: Arc::default(),
         wifi: None,
@@ -1612,6 +1633,64 @@ impl Engine {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let _ = ev.send(Ev::Cmd(Cmd::ProbeEnd));
         });
+    }
+
+    fn logs_start(&mut self, since_ms: u64, out: std::path::PathBuf, reply: tokio::sync::oneshot::Sender<serde_json::Value>) {
+        self.logs_seq += 1;
+        let req = self.logs_seq;
+        let mut got = Vec::new();
+        let mine = crate::logs::collect(&self.cfg.dir, since_ms);
+        got.push(Self::logs_entry(&out, &self.me.name, &self.me.id, &mine));
+        let mut pending = HashSet::new();
+        let peers: Vec<(String, u16)> = self.sessions.iter().filter_map(|(p, c)| self.conns.get(c).map(|c| (p.clone(), c.version))).collect();
+        for (p, v) in peers {
+            if v >= crate::proto::VERSION_LOGS {
+                if self.send(&p, Msg::LogsReq { req, since_ms }) {
+                    pending.insert(p);
+                }
+            } else {
+                got.push(serde_json::json!({ "id": p, "name": self.name_of(&p), "ok": false, "error": "oldVersion" }));
+            }
+        }
+        self.logs.insert(req, LogsRun { out, pending, got, reply });
+        let tx = self.ev_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let _ = tx.send(Ev::Cmd(Cmd::LogsEnd(req)));
+        });
+        self.logs_check(req);
+    }
+
+    fn logs_entry(out: &std::path::Path, name: &str, id: &str, files: &[(String, String)]) -> serde_json::Value {
+        match crate::logs::save(out, name, id, files) {
+            Ok(saved) => serde_json::json!({ "id": id, "name": name, "ok": true, "files": saved, "bytes": files.iter().map(|(_, t)| t.len()).sum::<usize>() }),
+            Err(e) => serde_json::json!({ "id": id, "name": name, "ok": false, "error": e.to_string() }),
+        }
+    }
+
+    fn logs_got(&mut self, peer: &str, req: u64, files: Vec<(String, String)>) {
+        let name = self.name_of(peer);
+        let Some(r) = self.logs.get_mut(&req) else { return };
+        if !r.pending.remove(peer) {
+            return;
+        }
+        let e = Self::logs_entry(&r.out, &name, peer, &files);
+        r.got.push(e);
+        self.logs_check(req);
+    }
+
+    fn logs_check(&mut self, req: u64) {
+        if self.logs.get(&req).is_some_and(|r| r.pending.is_empty()) {
+            self.logs_end(req);
+        }
+    }
+
+    fn logs_end(&mut self, req: u64) {
+        let Some(mut r) = self.logs.remove(&req) else { return };
+        for p in r.pending.iter() {
+            r.got.push(serde_json::json!({ "id": p, "name": self.name_of(p), "ok": false, "error": "timeout" }));
+        }
+        let _ = r.reply.send(serde_json::json!({ "ok": true, "out": r.out.to_string_lossy(), "computers": r.got }));
     }
 
     fn probe_tick(&mut self) {
@@ -2422,6 +2501,11 @@ impl Engine {
                 let _ = reply.send(self.transfers());
             }
             Cmd::ProbeEnd => self.probe_end(),
+            Cmd::Logs { since_ms, out, reply } => self.logs_start(since_ms, out, reply),
+            Cmd::LogsEnd(req) => self.logs_end(req),
+            Cmd::LogsSend { peer, req, files } => {
+                self.send(&peer, Msg::Logs { req, files });
+            }
             Cmd::Lock(on) => self.set_lock(on.unwrap_or(!self.locked)),
             Cmd::DwellCheck => self.dwell_check(),
             Cmd::SkipTick => self.skip_tick(),
@@ -3125,6 +3209,17 @@ impl Engine {
                     self.refresh_zones();
                 }
             }
+            Msg::LogsReq { req, since_ms } => {
+                let dir = self.cfg.dir.clone();
+                let tx = self.ev_tx.clone();
+                let p = peer.clone();
+                // 读文件放到别的线程，主循环不等磁盘
+                std::thread::spawn(move || {
+                    let files = crate::logs::collect(&dir, since_ms);
+                    let _ = tx.send(Ev::Cmd(Cmd::LogsSend { peer: p, req, files }));
+                });
+            }
+            Msg::Logs { req, files } => self.logs_got(&peer, req, files),
             Msg::WakeNow(name) => {
                 log::info!("{} 把 {name} 切到了可能是本机的那一路：再启用一次", self.name_of(&peer));
                 self.shared_mon.lock().unwrap().unwake(std::slice::from_ref(&name));

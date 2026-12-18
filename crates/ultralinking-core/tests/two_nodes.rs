@@ -2433,3 +2433,23 @@ async fn unknown_input_is_found_by_trying_the_monitors_inputs() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// ultralinking logs：一条命令把本机和连着的电脑的日志存到一处；只传清单里的文件
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logs_are_collected_from_every_connected_computer() {
+    let a = node("A", tmpdir("logs-a"), vec![disp("A1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("logs-b"), vec![disp("B1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    let bid = b.h.status().id;
+    until("连上", || online(&a, &bid)).await;
+    std::fs::write(b.dir.join("ultralinking.log"), "1000 INFO x old\n9999999999999 INFO x new\n").unwrap();
+    std::fs::write(b.dir.join("identity.json"), "secret").unwrap();
+    let out = a.dir.join("collected");
+    let v = tokio::time::timeout(Duration::from_secs(20), a.h.logs(5000, out.clone())).await.unwrap().unwrap();
+    let cs = v["computers"].as_array().unwrap();
+    assert_eq!(cs.len(), 2, "{v}");
+    assert!(cs.iter().all(|c| c["ok"] == true), "{v}");
+    let bd = out.join(ultralinking_core::logs::folder_name("B", &bid));
+    assert_eq!(std::fs::read_to_string(bd.join("ultralinking.log")).unwrap(), "9999999999999 INFO x new\n");
+    assert!(!bd.join("identity.json").exists());
+}

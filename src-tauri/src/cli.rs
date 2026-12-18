@@ -352,6 +352,12 @@ pub fn main(args: &[String]) -> i32 {
             let watch = rest.contains(&"--watch");
             live("probe", serde_json::json!({ "id": id, "seconds": secs, "watch": watch }))
         }
+        ["logs", rest @ ..] => {
+            // ultralinking logs [分钟] [--out 文件夹]：本机和每台连着的电脑最近的日志存到一处
+            let minutes = rest.iter().find_map(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let out = rest.iter().position(|s| *s == "--out").and_then(|i| rest.get(i + 1)).map(|p| abs(p)).unwrap_or_default();
+            live("logs", serde_json::json!({ "minutes": minutes, "out": out }))
+        }
         ["bt-race", on @ ("on" | "off")] => live("btRace", serde_json::json!({ "on": *on == "on" })),
         ["pair", "preset", code, rest @ ..] => {
             let Some(dir) = config_dir() else { return 1 };

@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 22;
+pub const VERSION: u16 = 23;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -50,6 +50,8 @@ pub const VERSION_IDLE: u16 = 20;
 pub const VERSION_INPUTS: u16 = 21;
 /// 起：Msg::WakeNow（显示器刚被切到你那一路，再启用一次试试）
 pub const VERSION_WAKE_NOW: u16 = 22;
+/// 起：Msg::LogsReq / Msg::Logs（ultralinking logs 把各台的日志拉到一处）
+pub const VERSION_LOGS: u16 = 23;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -228,6 +230,12 @@ pub enum Msg {
     // —— 版本 22 ——
     /// 我刚把这块显示器（型号名）切到一路可能是你的输入：你那份接着没启用的话，再启用一次试试
     WakeNow(String),
+
+    // —— 版本 23 ——
+    /// 把你 since_ms（UTC 毫秒）以后的日志发给我（ultralinking logs）
+    LogsReq { req: u64, since_ms: u64 },
+    /// 回 LogsReq：（文件名, 内容），只有 crate::logs::FILES 里那几个
+    Logs { req: u64, files: Vec<(String, String)> },
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道
