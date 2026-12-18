@@ -322,6 +322,8 @@ enum Cmd {
     TestBtDial(tokio::io::DuplexStream, String),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
+    /// 要给出去的屏是本机最后一块开着的：留着开着（光标不进），告诉用户
+    KeptOn,
     /// 本机读显示器输入源的结果变了（见 monitor.rs）
     Showing(crate::monitor::Report),
     /// 读输入源的线程看到本机屏的接口类型（变了才发）
@@ -854,6 +856,10 @@ struct Engine {
     peer_links: HashMap<String, HashMap<String, crate::monitor::Link>>,
     /// 别的电脑接着但没启用的显示器（它们发来的 Msg::Idle）。掉线了也留着：显示器还接在那台上
     peer_idle: HashMap<String, Vec<String>>,
+    /// 每块显示器切到本机用的输入编码（型号键 → 编码，本机读出来的，存 monitor-mine.json）
+    my_inputs: HashMap<String, u16>,
+    /// 别的电脑发来的同样的东西（Msg::MyInputs）：电脑 → 型号键 → 编码
+    peer_inputs: HashMap<String, HashMap<String, u16>>,
     /// 本机当过共享屏的显示器（型号名 → 最后一次在本机系统里看到的时刻，毫秒）。存 monitor-seen.json。
     /// 显示器切到别的输入时，有的接口（DP）连这块屏都看不到：靠它记得这块屏也接在本机上（30 天没见过就忘）
     seen_mon: Mutex<HashMap<String, u64>>,
@@ -1252,6 +1258,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         look_at: None,
         peer_links: HashMap::new(),
         peer_idle: HashMap::new(),
+        my_inputs: std::fs::read(cfg.dir.join("monitor-mine.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+        peer_inputs: HashMap::new(),
         seen_mon: Mutex::new(load_seen_monitors(&cfg.dir)),
         shared_mon: Mutex::new(shared_mon),
         plan: Mutex::default(),
@@ -2312,6 +2320,7 @@ impl Engine {
             self.refresh_zones();
         }
         self.relink_due(now);
+        self.update_my_inputs();
         if self.park_retry.is_some_and(|(t, _)| now >= t) {
             if let Some((_, n)) = self.park_retry {
                 self.park_retry = Some((now + Duration::from_secs(3600 * 24 * 365), n));
@@ -2570,6 +2579,7 @@ impl Engine {
                 self.notify(Notice::IdleEnabled { ok: r.is_ok() });
                 self.refresh_displays_from("event");
             }
+            Cmd::KeptOn => self.notify(Notice::ParkFailed),
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
                 // 失败了 5 秒、20 秒、60 秒后各再试一次；成功了就清零
@@ -2922,6 +2932,9 @@ impl Engine {
         if conn.version >= crate::proto::VERSION_IDLE {
             let _ = conn.tx.send(self.idle_msg());
         }
+        if conn.version >= crate::proto::VERSION_INPUTS && !self.my_inputs.is_empty() {
+            let _ = conn.tx.send(self.my_inputs_msg());
+        }
         if conn.version >= crate::proto::VERSION_DARK_WHY {
             if let Some(d) = self.dark.get(&self.me.id).filter(|d| !d.is_empty()) {
                 let _ = conn.tx.send(displays_impl::dark_msg(d));
@@ -3094,6 +3107,14 @@ impl Engine {
                     }
                     self.refresh_zones();
                     self.notify(Notice::Devices);
+                }
+            }
+            Msg::MyInputs(v) => {
+                let m: HashMap<String, u16> = v.into_iter().map(|(n, c)| (monitor_key(&n), c)).collect();
+                if self.peer_inputs.get(&peer) != Some(&m) {
+                    log::info!("{} 的显示器输入编码：{m:?}", self.name_of(&peer));
+                    self.peer_inputs.insert(peer.clone(), m);
+                    self.refresh_zones();
                 }
             }
             Msg::Look => self.on_look(),

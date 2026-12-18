@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_PAUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CopyIcon, PostThreadMessageW, UnhookWindowsHookEx, WM_APP, CreateCursor, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
+    CallNextHookEx, CopyIcon, PostThreadMessageW, UnhookWindowsHookEx, WM_APP, CreateCursor, DispatchMessageW, GetMessageW, GetPhysicalCursorPos, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
     TranslateMessage, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_SETCURSORS, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
@@ -49,9 +49,12 @@ fn unpack(v: i64) -> (i32, i32) {
     ((v >> 32) as i32, v as i32)
 }
 
+/// 光标的实际像素位置（和钩子报的 pt、显示器列表同一套坐标）。
+/// 不用 GetCursorPos：12-17 True_Dragon 实测，钩子回调里 GetCursorPos 可能给按缩放换算过的坐标
+/// （ASUS 250%、笔记本 125% 时 x 只有实际的 0.8 倍左右），和 pt 一减算出的移动方向、来自哪块屏就错了
 fn cursor_pos() -> (i32, i32) {
     let mut p = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut p) };
+    unsafe { GetPhysicalCursorPos(&mut p) };
     (p.x, p.y)
 }
 

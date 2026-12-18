@@ -607,6 +607,7 @@ impl Engine {
     /// 再把这次要给别人的屏记下给了哪台（摘之前切到那台那一路）
     fn learn_codes(&self, plan: &crate::shared::Plan) {
         let mut target = HashMap::new();
+        let mut hints = HashMap::new();
         let mut learned = false;
         let readings = self.mon.readings.lock().unwrap();
         let mut codes = self.parked.codes.lock().unwrap();
@@ -614,6 +615,9 @@ impl Engine {
             let Some((_, id)) = m.copies.iter().find(|(d, _)| *d == self.me.id) else { continue };
             let Some(owner) = m.owner.dev().filter(|o| *o != self.me.id) else { continue };
             target.insert(id.clone(), owner.to_string());
+            if let Some(c) = self.peer_inputs.get(owner).and_then(|p| p.get(&monitor_key(&m.name))) {
+                hints.insert(id.clone(), *c);
+            }
             let owner_reads_here = m.copies.iter().any(|(d, i)| d == owner && self.showing.get(d).is_some_and(|r| r.here.contains(i)));
             if let Some(r) = readings.get(id).filter(|r| owner_reads_here && r.verdict == Some(false) && r.code.is_some()) {
                 // 接口类型用读的时候记下的（主循环里不去问系统：Mac 上要等读屏线程的锁）
@@ -634,6 +638,54 @@ impl Engine {
             }
         }
         *self.parked.target.lock().unwrap() = target;
+        *self.parked.hints.lock().unwrap() = hints;
+    }
+
+    /// 每块显示器切到本机用哪个输入编码（本机自己读出来的，按型号记）：
+    /// 读数高字节是「问它的那一路」（就是本机接它的口）→ 用它；读出确实在显示本机 → 用读到的值。
+    /// 变了存下来（monitor-mine.json，屏没启用时也记得）并告诉别的电脑
+    pub(super) fn update_my_inputs(&mut self) {
+        let mut found: Vec<(String, u16)> = Vec::new();
+        {
+            let readings = self.mon.readings.lock().unwrap();
+            for d in &self.me.displays {
+                let Some(r) = readings.get(&d.id) else { continue };
+                let Some(code) = r.code else { continue };
+                let link = match r.link.as_deref() {
+                    Some("hdmi") => Some(crate::monitor::Link::Hdmi),
+                    Some("dp") => Some(crate::monitor::Link::Dp),
+                    _ => None,
+                };
+                if let Some(c) = my_input_code(link, code, r.verdict) {
+                    found.push((monitor_key(&d.name), c));
+                }
+            }
+        }
+        let mut changed = false;
+        for (k, c) in found {
+            if self.my_inputs.insert(k, c) != Some(c) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        log::info!("显示器切到本机用的输入编码：{:?}", self.my_inputs);
+        if let Ok(b) = serde_json::to_vec(&self.my_inputs) {
+            write_atomic(&self.cfg.dir.join("monitor-mine.json"), &b);
+        }
+        let m = self.my_inputs_msg();
+        for &cid in self.sessions.values() {
+            if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_INPUTS) {
+                let _ = c.tx.send(m.clone());
+            }
+        }
+    }
+
+    pub(super) fn my_inputs_msg(&self) -> Msg {
+        let mut v: Vec<(String, u16)> = self.my_inputs.iter().map(|(k, c)| (k.clone(), *c)).collect();
+        v.sort();
+        Msg::MyInputs(v)
     }
 
     /// 本机读出了这几块屏的输入源（在显示本机或别人）：记下这型号在本机回过话
@@ -923,6 +975,9 @@ impl Engine {
             display_log(&self.cfg.dir, serde_json::json!({ "kind": "displays", "by": by, "before": displays_brief(&self.hub_real), "after": displays_brief(&real), "parked": self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect::<Vec<_>>() }));
             self.hub_real = real.clone();
             self.kick_monitor_watch();
+            // 钩子判断光标在哪块屏、顶哪条边用的是系统现在真有的屏：系统一变就跟上（以前只在排列里的屏单变了才更新）
+            self.hub.set_displays(real.clone());
+            self.refresh_zones();
         }
         if d != self.me.displays && !real.is_empty() {
             display_log(&self.cfg.dir, serde_json::json!({ "kind": "displays", "by": by, "before": displays_brief(&self.hub_real), "after": displays_brief(&real), "parked": self.parked.list.lock().unwrap().iter().map(|d| d.id.clone()).collect::<Vec<_>>() }));
@@ -1110,8 +1165,13 @@ pub(super) struct Parked {
     pub(super) codes: Arc<Mutex<HashMap<String, HashMap<String, u16>>>>,
     /// 这次要摘的屏给了哪台（摘之前切到那台那一路）
     pub(super) target: Mutex<HashMap<String, String>>,
+    /// 给了的那台自己说的「切到它用哪个编码」（Msg::MyInputs）：本机没见过那台用它时用这个
+    pub(super) hints: Mutex<HashMap<String, u16>>,
     /// 最近自动改桌面（摘 / 接 / 启用）的记录，status.monitors.history 里看；也用来防来回摘接
     pub(super) flap: Arc<Mutex<Flap>>,
+    /// 给了别的电脑、却是本机最后一块开着的屏（系统不让全停：Mac Studio 只剩外星人）：显示器切过去、屏留着开着，
+    /// 光标不进。记下来，同一块不反复处理
+    pub(super) kept_on: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -1225,7 +1285,7 @@ impl Parked {
             save_inputs(dir, &inputs);
         }
         let codes: HashMap<String, HashMap<String, u16>> = read("monitor-codes.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), hints: Mutex::default(), kept_on: Mutex::default(), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
     }
 
     pub(super) fn save(dir: &std::path::Path, list: &[Display]) {
@@ -1278,7 +1338,30 @@ impl Parked {
         };
         let failed_before = self.failed.lock().unwrap().as_ref() == Some(&want);
         let parked = self.list.lock().unwrap().clone();
-        let detach: Vec<Display> = if failed_before { vec![] } else { real.iter().filter(|d| away.contains(&d.id)).cloned().collect() };
+        let mut detach: Vec<Display> = if failed_before { vec![] } else { real.iter().filter(|d| away.contains(&d.id)).cloned().collect() };
+        // 要给出去的正是本机开着的全部屏：系统不让全停（停了就什么都看不到）。留一块开着、显示器照样切过去，光标不进它
+        let keep_on: Option<String> = {
+            let mut k = self.kept_on.lock().unwrap();
+            if k.as_ref().is_some_and(|id| !away.contains(id) || !real.iter().any(|d| d.id == *id)) {
+                *k = None;
+            }
+            if !detach.is_empty() && detach.len() == real.len() {
+                let id = k.clone().filter(|id| detach.iter().any(|d| d.id == *id)).unwrap_or_else(|| detach[0].id.clone());
+                if k.as_deref() == Some(id.as_str()) {
+                    // 已经处理过（切过显示器了）：不再动它
+                    detach.retain(|d| d.id != id);
+                    None
+                } else {
+                    log::info!("要给别的电脑的屏 {id} 是本机最后一块开着的屏：系统不让停用，留着开着、光标不进，只把显示器切过去");
+                    display_log(dir, serde_json::json!({ "kind": "keepOn", "id": id }));
+                    let _ = ev.send(Ev::Cmd(Cmd::KeptOn));
+                    *k = Some(id.clone());
+                    Some(id)
+                }
+            } else {
+                None
+            }
+        };
         // 上次接回没出现的：系统里的屏没变化（显示器还没切过来）就别反复试（每次都让 Windows 重排一遍）；用户亲手改的照试
         let skip: HashSet<String> = {
             let u = self.unshown.lock().unwrap();
@@ -1299,8 +1382,9 @@ impl Parked {
             let mut a: Vec<&String> = auto.iter().collect();
             a.sort();
             let why = serde_json::json!({ "away": want, "auto": a, "user": user });
-            if !detach.is_empty() {
-                f.record_why("park", detach.iter().map(|d| d.id.clone()).collect(), why.clone());
+            let parking: Vec<String> = detach.iter().map(|d| d.id.clone()).filter(|id| Some(id) != keep_on.as_ref()).collect();
+            if !parking.is_empty() {
+                f.record_why("park", parking, why.clone());
             }
             if !restored.is_empty() {
                 f.record_why("restore", restored.clone(), why);
@@ -1322,7 +1406,8 @@ impl Parked {
         let alias = self.aliases();
         let to_code: HashMap<String, u16> = {
             let codes = self.codes.lock().unwrap();
-            self.target.lock().unwrap().iter().filter_map(|(id, dev)| codes.get(id).and_then(|m| m.get(dev)).map(|c| (id.clone(), *c))).collect()
+            let hints = self.hints.lock().unwrap();
+            self.target.lock().unwrap().iter().filter_map(|(id, dev)| codes.get(id).and_then(|m| m.get(dev)).or_else(|| hints.get(id)).map(|c| (id.clone(), *c))).collect()
         };
         std::thread::spawn(move || {
             let mut inp = inputs.lock().unwrap().clone();
@@ -1379,8 +1464,9 @@ impl Parked {
             }
             // 新标走的屏：显示器还在本机这一路就切到别的电脑那一路；已经切过去了就记住那一路的编码
             for d in &detach {
+                let stays_on = keep_on.as_deref() == Some(d.id.as_str());
                 if quiet.contains(&d.id) {
-                    if !keep.iter().any(|k| k.id == d.id) {
+                    if !stays_on && !keep.iter().any(|k| k.id == d.id) {
                         keep.push(d.clone());
                     }
                     continue;
@@ -1429,7 +1515,7 @@ impl Parked {
                     },
                     None => {}
                 }
-                if !alias.contains_key(&d.id) && !keep.iter().any(|k| k.id == d.id) {
+                if !stays_on && !alias.contains_key(&d.id) && !keep.iter().any(|k| k.id == d.id) {
                     keep.push(d.clone());
                 }
             }
@@ -1700,6 +1786,17 @@ mod darkness_tests {
     }
 }
 
-fn monitor_key(name: &str) -> String {
+/// 从一次读数看出「切到本机用哪个编码」：高字节是本机接它的那一路（AW2726DL 这类）就是它；
+/// 确知在显示本机（verdict）就是读到的那一路。看不出来返回 None
+pub(super) fn my_input_code(link: Option<crate::monitor::Link>, code: u16, verdict: Option<bool>) -> Option<u16> {
+    use crate::monitor::link_of_code;
+    let (hi, lo) = (code >> 8, code & 0xFF);
+    if hi != 0 && link.is_some() && link_of_code(hi) == link && link_of_code(lo).is_some() {
+        return Some(hi);
+    }
+    (verdict == Some(true)).then(|| crate::monitor::active_code(link, code)).filter(|c| link_of_code(*c).is_some())
+}
+
+pub(super) fn monitor_key(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase()
 }

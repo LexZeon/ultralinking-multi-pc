@@ -431,6 +431,26 @@ impl Engine {
         self.notify(Notice::Focus { dev: Some(peer), name: Some(name) });
     }
 
+    /// 本机这块屏（已经给了别的电脑）现在显示的是哪台、那台上对应的屏和位置（按屏内比例换算）。
+    /// 那台不在线、那份没启用（系统里没有）就没有
+    pub(super) fn stranded_landing(&self, display: &str, x: i32, y: i32) -> Option<(String, String, i32, i32)> {
+        let plan = self.plan.lock().unwrap();
+        let m = plan.monitor_of(&self.me.id, display)?;
+        let owner = m.owner.dev().filter(|o| *o != self.me.id)?.to_string();
+        let to = m.copies.iter().find(|(d, i)| *d == owner && !i.starts_with("idle:"))?.1.clone();
+        drop(plan);
+        if !self.sessions.contains_key(&owner) {
+            return None;
+        }
+        let mine = self.me.displays.iter().find(|d| d.id == display)?;
+        let theirs = self.trusted.get(&owner)?.displays.iter().find(|d| d.id == to)?;
+        let fx = ((x - mine.x) as f64 / mine.width.max(1) as f64).clamp(0.0, 1.0);
+        let fy = ((y - mine.y) as f64 / mine.height.max(1) as f64).clamp(0.0, 1.0);
+        let lx = theirs.x + (fx * (theirs.width.max(1) - 1) as f64).round() as i32;
+        let ly = theirs.y + (fy * (theirs.height.max(1) - 1) as f64).round() as i32;
+        Some((owner, to, lx, ly))
+    }
+
     // —— 本机采集到的键鼠 ——
     pub(super) fn on_input(&mut self, c: Captured) {
         self.power_input();
@@ -442,8 +462,23 @@ impl Engine {
                 }
                 match self.world().cross(&self.me.id, &display, side, x, y, &|d| self.available(d)) {
                     Some(l) => {
+                        // 记下顶的是哪块屏的哪条边（查「光标为什么跑去那台」时不用猜）
+                        log::info!("顶到 {display} 的{}边（{x}, {y}）→ {} 的 {}", match side { crate::geometry::Side::Left => "左", crate::geometry::Side::Right => "右", crate::geometry::Side::Top => "上", crate::geometry::Side::Bottom => "下" }, self.name_of(&l.dev), l.display);
                         self.enter_remote(l.dev, l.display, l.x, l.y, (x, y), "edge");
                         self.drag_crossed_local();
+                    }
+                    None => self.hub.release(None),
+                }
+            }
+            Captured::Stranded { display, x, y } => {
+                if !self.collab {
+                    self.hub.release(None);
+                    return;
+                }
+                match self.stranded_landing(&display, x, y) {
+                    Some((dev, to, lx, ly)) => {
+                        log::info!("本机的屏都给了别的电脑：键鼠交给 {}（{display} 现在显示它的 {to}）", self.name_of(&dev));
+                        self.enter_remote(dev, to, lx, ly, (x, y), "stranded");
                     }
                     None => self.hub.release(None),
                 }

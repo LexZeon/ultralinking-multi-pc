@@ -505,7 +505,10 @@ impl Tracker {
                 plan.park.insert(id.clone());
                 // 显示器自己 / 系统里的操作让它归了别人（显示器已经切走了）：摘的时候不去切显示器输入
                 let by_monitor = matches!(m.why, "readsHere" | "readsAway" | "appeared");
-                if !user_says_away || by_monitor {
+                // 用户在面板里给了别人（在哪台电脑上点的都算）：要把显示器切过去。本机这份没标走也一样
+                // （12-17：外星人是 Mac 唯一一块屏，排列里不标走它，结果被当成自动的，谁都没去切输入）
+                let by_user = matches!(m.why, "userSet" | "pinned");
+                if by_monitor || (!user_says_away && !by_user) {
                     plan.auto.insert(id.clone());
                 }
             }
@@ -905,6 +908,26 @@ mod tests {
         let p = w.at("mac", 62.1);
         assert!(p.park.is_empty());
         assert_eq!(p.monitor_of("mac", "4").unwrap().owner, Owner::Sure("mac".into()));
+    }
+
+    /// 给出去的是那台电脑唯一一块屏（12-17 Mac Studio 只剩外星人）：排列里不标走它（系统不让停用最后一块），
+    /// 但这是用户在面板里给的，照样要把显示器切过去（不能当成显示器自己切走的）
+    #[test]
+    fn giving_away_the_only_screen_still_switches_the_monitor() {
+        let mut w = World::new();
+        w.mac = vec![d("4", "AW2726DL")];
+        w.td = vec![d("DISPLAY1", "Display 1")];
+        w.idle = vec!["AW2726DL".into()];
+        w.say("mac", &["4"], &[]);
+        w.at("mac", 0.0);
+        w.at("mac", 4.0);
+        // 用户在 TD 的面板上把外星人给 TD：指定给 TD，Mac 那份不标走（不然 Mac 就没有屏了）
+        w.pinned.insert("aw2726dl".into(), "td".into());
+        w.away.remove("td/idle:AW2726DL");
+        let p = w.at("mac", 5.0);
+        assert_eq!(p.monitor_of("mac", "4").unwrap().owner, Owner::Sure("td".into()));
+        assert!(p.park.contains("4"));
+        assert!(!p.auto.contains("4"), "用户给的：要去切显示器输入");
     }
 
     /// 用户的规则（12-17）：一块显示器一台电脑，谁后操作是谁的（面板、显示器自己、电脑系统）

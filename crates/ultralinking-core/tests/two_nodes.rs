@@ -685,10 +685,12 @@ async fn away_display_is_detached_and_restored() {
     a.h.set_layout(layout(vec![]));
     until("恢复", || a.v.displays().len() == 2).await;
     until("记录清掉", || !a.dir.join("parked.json").exists()).await;
-    // 两块都标：不能把最后一块屏也摘掉
+    // 两块都标：系统不让全停，留一块开着（光标不进），其余照摘，并告诉用户
     a.h.set_layout(layout(vec![format!("{id}/1"), format!("{id}/2")]));
-    until("提示失败", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ParkFailed))).await;
-    assert_eq!(a.v.displays().len(), 2);
+    until("提示留了一块", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ParkFailed))).await;
+    until("留一块开着", || a.v.displays().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(a.v.displays().len(), 1, "最后一块不能也摘掉");
     a.h.shutdown();
 }
 
@@ -2350,6 +2352,40 @@ async fn idle_copy_on_another_computer_is_shared_everywhere() {
     until("Mac 知道 W 上也接着外星人", || m.h.devices().iter().any(|d| d.id == wid && d.known.iter().any(|n| n == "AW2726DL"))).await;
     let shared = |n: &Node| n.h.status().monitors.map(|v| v["shared"]["monitors"].as_array().map(|a| a.iter().filter(|m| m["name"] == "AW2726DL").map(|m| m["copies"].as_array().map(|c| c.len()).unwrap_or(0)).sum::<usize>()).unwrap_or(0)).unwrap_or(0);
     until("两台都把外星人当成两份的共享屏", || shared(&w) == 2 && shared(&m) == 2).await;
+    w.h.shutdown();
+    m.h.shutdown();
+}
+
+/// 把一台电脑唯一开着的那块屏给别的电脑（12-17 Mac Studio 只剩外星人，给 True_Dragon）：
+/// 系统不让全停，屏留着开着；但显示器要切到那台的输入（那台自己说过用哪个编码），那台随后启用它。不能反复去摘
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_away_the_only_screen_switches_the_monitor_over() {
+    let named = |id: &str, name: &str| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x: 0, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let wdir = tmpdir("only-w");
+    std::fs::create_dir_all(&wdir).unwrap();
+    // W 以前读出过：外星人切到 W 用 HDMI（0x11）
+    std::fs::write(wdir.join("monitor-mine.json"), br#"{"aw2726dl":17}"#).unwrap();
+    let w = node_idle("W", wdir, vec![named("DISPLAY1", "Display 1")], "AW2726DL").await;
+    let m = node_os("M", tmpdir("only-m"), vec![named("4", "AW2726DL")], "macos").await;
+    use ultralinking_core::monitor::Link;
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    w.v.links.lock().unwrap().insert("X".into(), Link::Hdmi);
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    until("Mac 知道 W 上也接着外星人", || m.h.devices().iter().any(|d| d.id == wid && d.known.iter().any(|n| n == "AW2726DL"))).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // 用户在 W 的面板上把外星人给 W：Mac 那份不标走（那是 Mac 唯一的屏）
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":2560,"y":0}],
+        "away":[], "pinned":{"aw2726dl": wid}}));
+    until("Mac 把显示器切到 W 那一路", || m.v.inputs.lock().unwrap().get("4") == Some(&0x11)).await;
+    until("W 启用外星人", || w.v.displays().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(m.v.displays().len(), 1, "Mac 唯一的屏不能停用");
+    let parks = m.h.status().monitors.map(|v| v["auto"]["history"].as_array().map(|a| a.iter().filter(|h| h["what"] == "park").count()).unwrap_or(0)).unwrap_or(0);
+    assert_eq!(parks, 0, "不该反复去摘 Mac 唯一的屏");
     w.h.shutdown();
     m.h.shutdown();
 }
