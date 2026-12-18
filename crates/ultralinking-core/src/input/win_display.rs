@@ -219,14 +219,80 @@ fn with_physical<T>(id: &str, f: impl FnOnce(windows_sys::Win32::Foundation::HAN
 
 /// 显示器现在用的输入源（MCCS 编码，比如 0x0F DP1、0x11 HDMI1；有的型号用自己的编码）
 pub fn get_input(id: &str) -> Option<u16> {
+    get_vcp(id, VCP_INPUT)
+}
+
+pub fn get_vcp(id: &str, vcp: u8) -> Option<u16> {
     with_physical(id, |h| unsafe {
         let (mut cur, mut max) = (0u32, 0u32);
-        (GetVCPFeatureAndVCPFeatureReply(h, VCP_INPUT, std::ptr::null_mut(), &mut cur, &mut max) != 0).then_some(cur as u16)
+        (GetVCPFeatureAndVCPFeatureReply(h, vcp, std::ptr::null_mut(), &mut cur, &mut max) != 0).then_some(cur as u16)
+    })
+}
+
+/// 显示器的 DDC/CI 能力字符串（里面 vcp(… 60(0F 11 12) …) 是它的输入源）
+pub fn capabilities(id: &str) -> Option<String> {
+    use windows_sys::Win32::Devices::Display::{CapabilitiesRequestAndCapabilitiesReply, GetCapabilitiesStringLength};
+    with_physical(id, |h| unsafe {
+        let mut n = 0u32;
+        if GetCapabilitiesStringLength(h, &mut n) == 0 || n == 0 || n > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        if CapabilitiesRequestAndCapabilitiesReply(h, buf.as_mut_ptr(), n) == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
     })
 }
 
 pub fn set_input(id: &str, code: u16) -> bool {
     with_physical(id, |h| unsafe { (SetVCPFeature(h, VCP_INPUT, code as u32) != 0).then_some(()) }).is_some()
+}
+
+/// 让电脑和这块显示器重新协商一次画面格式：先换到低一档（1920x1080，同刷新率），再换回原来的模式，位置不变。
+/// 12-17 真机：显示器切输入后 HDMI 断了又接上，Windows 照旧按 4K60 送，显示器没接住、一直黑着；手动降一档再升回就亮了。
+/// 只改这一块屏，不写注册表（换回原来的模式）
+pub fn relink(id: &str) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, EnumDisplaySettingsW, DEVMODEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS};
+    let name: Vec<u16> = format!(r"\\.\{id}").encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut cur: DEVMODEW = std::mem::zeroed();
+        cur.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur) == 0 {
+            return false;
+        }
+        // 降一档：只从这块屏自己报的模式里挑（见 monitor::lower_mode），方向、刷新率都不写死
+        let mut modes = Vec::new();
+        let mut i = 0u32;
+        while i < 4000 {
+            let mut m: DEVMODEW = std::mem::zeroed();
+            m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(name.as_ptr(), i, &mut m) == 0 {
+                break;
+            }
+            i += 1;
+            if m.dmBitsPerPel == cur.dmBitsPerPel {
+                modes.push((m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency));
+            }
+        }
+        let Some((lw, lh, lhz)) = crate::monitor::lower_mode((cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency), &modes) else {
+            log::info!("重新协商 {id}：{}x{}@{} 没有同方向、更小的模式可降（共 {} 个模式），不做", cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency, modes.len());
+            return false;
+        };
+        let mut low = cur;
+        low.dmPelsWidth = lw;
+        low.dmPelsHeight = lh;
+        low.dmDisplayFrequency = lhz;
+        low.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
+        let mut back = cur;
+        back.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
+        let a = ChangeDisplaySettingsExW(name.as_ptr(), &low, std::ptr::null_mut(), 0, std::ptr::null());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let b = ChangeDisplaySettingsExW(name.as_ptr(), &back, std::ptr::null_mut(), 0, std::ptr::null());
+        log::info!("重新协商 {id}：降到 {}x{}@{}（{a}），回到 {}x{}@{}（{b}）", low.dmPelsWidth, low.dmPelsHeight, low.dmDisplayFrequency, cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency);
+        a == 0 && b == 0
+    }
 }
 
 // —— 显示器变化的系统通知 ——

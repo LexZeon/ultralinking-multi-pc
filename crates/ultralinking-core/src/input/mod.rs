@@ -20,6 +20,8 @@ mod drag_mac;
 #[cfg(target_os = "macos")]
 mod mac_ddc;
 #[cfg(target_os = "macos")]
+mod mac_display;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod drag_win;
@@ -54,6 +56,9 @@ pub enum Captured {
     ToggleLock,
     /// 连按两下 Ctrl：找光标
     FindCursor,
+    /// 本机开着的屏全都给了别的电脑（系统不让全停，留着一块开着、显示器在显示别人）：本机键鼠一动，
+    /// 就交给现在显示这块屏的那台，光标落在对应的位置。本机已冻结光标
+    Stranded { display: String, x: i32, y: i32 },
 }
 
 /// 光标拖着东西离开本机屏边时，本机系统里有没有一次拖放
@@ -114,9 +119,13 @@ pub trait Platform: Send + Sync + 'static {
     fn edge_blocked(&self) -> bool {
         false
     }
-    /// 能不能把屏从桌面上暂时摘掉（Windows 可以；Mac 没有公开的接口，只挡光标）
+    /// 能不能把屏从桌面上暂时摘掉（Windows：SetDisplayConfig；Mac：系统内部接口 CGSConfigureDisplayEnabled，找不到就只挡光标）
     fn can_detach(&self) -> bool {
         false
+    }
+    /// 系统里一块屏自己出现了，算不算有人把显示器切过来 / 在系统设置里启用了它（Mac 的转接头接法线路常断常接，不算）
+    fn appear_is_operation(&self) -> bool {
+        self.can_detach()
     }
     /// 把这些屏从桌面上摘掉（「给别的电脑用」）。会阻塞一两秒，不要在钩子或引擎线程里调
     fn detach_displays(&self, _ids: &[String]) -> Result<(), String> {
@@ -137,12 +146,29 @@ pub trait Platform: Send + Sync + 'static {
         false
     }
     /// DDC/CI：显示器现在的输入源（VCP 0x60）。慢（几十毫秒），不要在钩子或引擎线程里调
+    /// 显示器的电源状态（DDC/CI VCP 0xD6：1 开着，2 待机，3 挂起，4 关（软），5 关（电源键））。读不到 None
+    /// 让电脑和这块显示器重新协商画面格式（降一档再升回）。显示器切过来后电脑以为在送画面、显示器却黑着时用
+    fn relink_display(&self, _id: &str) -> bool {
+        false
+    }
+    /// 能不能重新协商（Windows 可以；Mac 还没有）
+    fn can_relink(&self) -> bool {
+        false
+    }
+
+    fn ddc_power(&self, _id: &str) -> Option<u16> {
+        None
+    }
     fn ddc_input(&self, _id: &str) -> Option<u16> {
         None
     }
     /// DDC/CI：让显示器切到这个输入源
     fn ddc_set_input(&self, _id: &str, _code: u16) -> bool {
         false
+    }
+    /// DDC/CI 能力字符串（显示器自己报的，里面有它支持哪些输入源）。要读一两秒，按型号读一次就记住
+    fn ddc_capabilities(&self, _id: &str) -> Option<String> {
+        None
     }
     /// 能不能读显示器的输入源（DDC/CI），用来自动识别一块接在两台电脑上的显示器此刻在显示谁
     fn can_read_input(&self) -> bool {
@@ -294,6 +320,8 @@ pub struct Hub {
     displays: RwLock<Vec<Display>>,
     /// 标成「给别的电脑用」的本机屏：系统以为它还接着（显示器切到了别的电脑），光标不该进去
     away: RwLock<HashSet<String>>,
+    /// 本机在排列里被别的电脑隔开的两块屏（见 World::separated）：系统里挨着也不让光标直接过去
+    separated: RwLock<HashSet<(String, String)>>,
     /// 交出控制时所在屏的缩放，用来把原生位移换成逻辑点
     scale: Mutex<f64>,
     held: Mutex<Held>,
@@ -306,6 +334,11 @@ pub struct Hub {
     /// 刚被那台电脑「请回来」（另一只鼠标进了那台）：光标停在屏边上，手一碰又会过去把对方挤走，
     /// 两只鼠标来回抢。被请回来后一小会儿不从屏边交出
     bumped_at: Mutex<Option<std::time::Instant>>,
+    /// 本机光标最近确实在的那块屏（钩子报的位置落在里面时记下；交回本机落点时按落点记）。
+    /// 光标位置落在已知的屏之外时（顶出桌面、或者屏单还没更新），只有这块屏的边算数
+    last_on: Mutex<Option<String>>,
+    /// 上次因为「本机没有能用的屏」交出去的时刻（交不出去时别每动一下都试）
+    stranded_at: Mutex<Option<std::time::Instant>>,
     /// 只把键盘交给别的电脑（鼠标留在本机）：别的电脑上的鼠标刚点过，键盘跟着它走
     kb_follow: AtomicBool,
     /// 本机正拖着别的电脑传来的文件：物理左键松开先拦下交给引擎
@@ -334,12 +367,15 @@ impl Hub {
             zones: RwLock::new(Vec::new()),
             displays: RwLock::new(platform.displays()),
             away: RwLock::new(HashSet::new()),
+            separated: RwLock::new(HashSet::new()),
             scale: Mutex::new(1.0),
             held: Mutex::new(Held::default()),
             esc_watch: AtomicBool::new(false),
             fs_cache: Mutex::new(None),
             displays_at: Mutex::new(None),
             bumped_at: Mutex::new(None),
+            last_on: Mutex::new(None),
+            stranded_at: Mutex::new(None),
             kb_follow: AtomicBool::new(false),
             hold_up: AtomicBool::new(false),
             switch: RwLock::new(SwitchCfg::default()),
@@ -560,6 +596,26 @@ impl Hub {
         self.displays_at.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
     }
 
+    pub fn set_separated(&self, s: HashSet<(String, String)>) {
+        *self.separated.write().unwrap() = s;
+    }
+
+    /// 光标从本机一块屏直接走进了排列里隔着别的电脑的另一块（系统里它们挨着）：挡回原来那块屏的边上
+    fn keep_apart(&self, x: i32, y: i32, dx: f64, dy: f64) -> Option<(i32, i32)> {
+        let sep = self.separated.read().unwrap();
+        if sep.is_empty() {
+            return None;
+        }
+        let ds = self.displays.read().unwrap();
+        let (px, py) = ((x as f64 - dx).round() as i32, (y as f64 - dy).round() as i32);
+        let to = ds.iter().find(|d| d.contains(x, y))?;
+        let from = ds.iter().find(|d| d.contains(px, py))?;
+        if from.id == to.id || !sep.contains(&(from.id.clone(), to.id.clone())) {
+            return None;
+        }
+        Some((x.clamp(from.x, from.x + (from.width as i32 - 1).max(0)), y.clamp(from.y, from.y + (from.height as i32 - 1).max(0))))
+    }
+
     pub fn set_away(&self, a: HashSet<String>) {
         *self.away.write().unwrap() = a;
     }
@@ -568,6 +624,19 @@ impl Hub {
     pub fn usable_displays(&self) -> Vec<Display> {
         let away = self.away.read().unwrap();
         self.displays.read().unwrap().iter().filter(|d| !away.contains(&d.id)).cloned().collect()
+    }
+
+    /// 本机的屏全都标成了「给别的电脑用」、光标就在其中一块上：返回这块屏（键鼠该交给显示它的那台）
+    fn stranded(&self, x: i32, y: i32) -> Option<String> {
+        let away = self.away.read().unwrap();
+        if away.is_empty() {
+            return None;
+        }
+        let ds = self.displays.read().unwrap();
+        if ds.is_empty() || !ds.iter().all(|d| away.contains(&d.id)) {
+            return None;
+        }
+        ds.iter().find(|d| d.contains(x, y)).or(ds.first()).map(|d| d.id.clone())
     }
 
     /// (x, y) 落在「给别的电脑用」的屏上时，挡回光标原来所在的那块屏的边上；不需要挡时返回 None。
@@ -613,6 +682,9 @@ impl Hub {
 
     /// 收回控制。warp：光标回来的位置（本机系统坐标）
     pub fn release(&self, warp: Option<(i32, i32)>) {
+        if let Some((x, y)) = warp {
+            *self.last_on.lock().unwrap() = self.displays.read().unwrap().iter().find(|d| d.contains(x, y)).map(|d| d.id.clone());
+        }
         if self.grabbed.swap(false, Ordering::AcqRel) {
             self.held.lock().unwrap().pass_up.clear();
             self.platform.ungrab(warp);
@@ -672,13 +744,42 @@ impl Hub {
             let s = *self.scale.lock().unwrap();
             return self.forward(Captured::Motion { dx: (dx / s) as f32, dy: (dy / s) as f32 });
         }
+        if let Some(d) = self.stranded(x, y) {
+            let mut at = self.stranded_at.lock().unwrap();
+            if at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(1500)) {
+                *at = Some(std::time::Instant::now());
+                drop(at);
+                if self.begin_grab(x, y, Some(&d)) {
+                    let _ = self.tx.send(Captured::Stranded { display: d, x, y });
+                }
+                return true;
+            }
+            return false;
+        }
         // 进了「给别的电脑用」的屏：当成顶在原来那块屏的边上（那条边通往别的电脑就照常交出去）
-        let confined = self.confine(x, y, dx, dy);
+        let confined = self.confine(x, y, dx, dy).or_else(|| self.keep_apart(x, y, dx, dy));
         let (x, y) = confined.unwrap_or((x, y));
         let zones = self.zones.read().unwrap();
         // 光标已经顶在边上时，系统可能报告一次「没动」的移动（鼠标在动、光标被屏边挡住），也算往外推
         let still = dx == 0.0 && dy == 0.0;
-        let hit = zones.iter().find(|z| {
+        // 一条边只对它自己那块屏算数：光标在那块屏上、上一下还在那块屏（这一下刚越过边）、或者不在任何本机屏里（顶出了桌面）。
+        // 系统里挨着、排列里不挨着的另一块本机屏上的光标，坐标再对得上也不是在顶这条边（12-17 True_Dragon：ASUS 里往右走被当成顶笔记本屏右边）
+        // 光标位置落在已知的屏之外：只算光标最近确实在的那块屏的边（顶出了桌面）；连那块也不知道就哪条边都不算
+        // （12-17：屏单没跟上时，落在 ASUS 上的光标不属于任何屏，曾被当成顶着笔记本屏的右边）
+        let (on, was) = {
+            let ds = self.displays.read().unwrap();
+            let (px, py) = ((x as f64 - dx).round() as i32, (y as f64 - dy).round() as i32);
+            let on = ds.iter().find(|d| d.contains(x, y)).map(|d| d.id.clone());
+            let was = ds.iter().find(|d| d.contains(px, py)).map(|d| d.id.clone());
+            let mut last = self.last_on.lock().unwrap();
+            let was = was.or_else(|| last.clone());
+            if on.is_some() {
+                *last = on.clone();
+            }
+            (on, was)
+        };
+        let own = |z: &Zone| on.as_ref() == Some(&z.display) || was.as_ref() == Some(&z.display);
+        let hit = zones.iter().filter(|z| own(z)).find(|z| {
             let (along, push) = match z.side {
                 Side::Right => (y, x >= z.at && (dx > 0.0 || still)),
                 Side::Left => (y, x <= z.at && (dx < 0.0 || still)),
@@ -1207,6 +1308,97 @@ mod tests {
         v.fullscreen.store(false, Ordering::Relaxed);
         assert!(hub.on_motion(3839, 500, 8.0, 0.0), "另一块屏不是全屏，马上就能过去");
         assert_eq!(edge_reason(EDGE_LAST.load(Ordering::Relaxed)), "handed");
+    }
+
+    /// 12-17 True_Dragon：笔记本屏 DISPLAY1 右边在系统里紧挨着 ASUS（DISPLAY5），排列里中间隔着 Mac。
+    /// DISPLAY1 右边（at 1919）通 Mac 的那条边只对 DISPLAY1 上（或刚越过它的边、不在别的本机屏里）的光标算数：
+    /// 光标已经在 DISPLAY5 里面往右走，不能因为 x >= 1919、y 在 0..1200 就被当成顶着 DISPLAY1 的右边交给 Mac
+    #[test]
+    fn an_edge_only_counts_on_its_own_screen() {
+        let ds = vec![disp("DISPLAY1", 1920, 1200, 0, 0, 1.25), disp("DISPLAY5", 2160, 3840, 1920, -1417, 2.5)];
+        let v = Arc::new(Virtual::new(ds.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_displays(ds);
+        *hub.displays_at.lock().unwrap() = None;
+        hub.set_separated(HashSet::from([("DISPLAY1".to_string(), "DISPLAY5".to_string()), ("DISPLAY5".to_string(), "DISPLAY1".to_string())]));
+        hub.set_zones(vec![
+            Zone { display: "DISPLAY1".into(), side: Side::Right, from: 0, to: 1200, at: 1919, target_dev: "mac".into(), via: vec![] },
+            Zone { display: "DISPLAY5".into(), side: Side::Left, from: -855, to: 1251, at: 1920, target_dev: "mac".into(), via: vec![] },
+        ]);
+        // 在 ASUS 里面往右走：不交出
+        for (x, dx) in [(1921, 1.0), (1930, 6.0), (2500, 6.0), (4000, 6.0)] {
+            assert!(!hub.on_motion(x, 600, dx, 0.0), "在 DISPLAY5 里 x={x} 往右走被交出去了");
+            assert!(!hub.grabbed());
+        }
+        // 刚从 Mac 进到 ASUS 左边缘（x=1920）、继续往右（下一下在 1923）：不交出
+        assert!(!hub.on_motion(1923, 600, 3.0, 0.0));
+        assert!(!hub.grabbed());
+        // ASUS 左边缘往左推：交给 Mac（走 DISPLAY5 自己的边）
+        assert!(hub.on_motion(1920, 600, -4.0, 0.0));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "DISPLAY5".into(), side: Side::Left, x: 1920, y: 600 });
+        hub.release(None);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // 笔记本屏往右推：系统会把光标挪进 ASUS（越过 1~几个像素），照样交给 Mac（走 DISPLAY1 的边）
+        assert!(hub.on_motion(1919, 600, 5.0, 0.0));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "DISPLAY1".into(), side: Side::Right, x: 1919, y: 600 });
+        hub.release(None);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(hub.on_motion(1922, 600, 5.0, 0.0), "上一下还在 DISPLAY1、这一下越过边进了 ASUS：仍是顶着 DISPLAY1 的边");
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "DISPLAY1".into(), side: Side::Right, x: 1919, y: 600 });
+    }
+
+    /// 屏单还没跟上系统（刚启用的 ASUS 不在里面）：交回本机落在 ASUS 上的光标不属于任何已知的屏，
+    /// 往右走不能被当成顶着笔记本屏的右边（12-17 build.219 True_Dragon：15 次都这样交给了 Mac）。
+    /// 光标确实从笔记本屏顶出去（落在已知屏之外、上一下在笔记本屏）照常交出
+    #[test]
+    fn a_screen_missing_from_the_list_is_not_an_edge() {
+        let d1 = vec![disp("DISPLAY1", 1920, 1200, 0, 0, 1.25)];
+        let v = Arc::new(Virtual::new(d1.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_displays(d1);
+        *hub.displays_at.lock().unwrap() = None;
+        hub.set_zones(vec![Zone { display: "DISPLAY1".into(), side: Side::Right, from: 0, to: 1200, at: 1919, target_dev: "mac".into(), via: vec![] }]);
+        // 从 Mac 交回来，落在 ASUS 左边缘（本机屏单里还没有这块屏）
+        assert!(hub.force_grab());
+        hub.release(Some((1920, 400)));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        for (x, dx) in [(1935, 15.0), (1950, 15.0), (2600, 25.0)] {
+            assert!(!hub.on_motion(x, 400, dx, 0.0), "落在屏单外的 ASUS 上往右走（x={x}）被当成笔记本屏的右边交出去了");
+        }
+        assert!(rx.try_recv().is_err());
+        // 光标回到笔记本屏，再往右顶出去：照常交给 Mac
+        assert!(!hub.on_motion(1900, 400, -5.0, 0.0));
+        assert!(hub.on_motion(1925, 400, 25.0, 0.0));
+        assert_eq!(rx.try_recv().unwrap(), Captured::Cross { display: "DISPLAY1".into(), side: Side::Right, x: 1919, y: 400 });
+    }
+
+    /// 本机开着的屏全都给了别的电脑：键鼠一动就交出去（交给显示这块屏的那台，引擎去找）；还有能用的屏就不会
+    #[test]
+    fn no_usable_screen_hands_the_keys_over() {
+        let ds = vec![disp("4", 1280, 720, 0, 0, 2.0)];
+        let v = Arc::new(Virtual::new(ds.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_displays(ds);
+        *hub.displays_at.lock().unwrap() = None;
+        assert!(!hub.on_motion(600, 300, 3.0, 0.0));
+        hub.set_away(HashSet::from(["4".to_string()]));
+        assert!(hub.on_motion(605, 300, 5.0, 0.0));
+        assert!(hub.grabbed());
+        assert_eq!(rx.try_recv().unwrap(), Captured::Stranded { display: "4".into(), x: 605, y: 300 });
+        // 交不出去（引擎收回）：别每动一下都再试
+        hub.release(None);
+        assert!(!hub.on_motion(610, 300, 5.0, 0.0));
+        assert!(rx.try_recv().is_err());
+        // 还有一块能用的屏：照常挡回那块屏（不交出去）
+        let two = vec![disp("4", 1280, 720, 0, 0, 2.0), disp("1", 1280, 720, -1280, 0, 2.0)];
+        hub.set_displays(two);
+        *hub.stranded_at.lock().unwrap() = None;
+        hub.on_motion(620, 300, 5.0, 0.0);
+        assert!(!hub.grabbed());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

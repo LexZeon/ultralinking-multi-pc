@@ -67,6 +67,10 @@ pub struct Rect {
     /// 用户标了「这块屏现在给别的电脑用」（比如显示器切到了另一台电脑的输入）：
     /// 它还占着排列里的位置，但不和任何屏相通，光标也不会进去
     pub away: bool,
+    /// 确知这块屏此刻在显示它这台电脑（读到的输入源、或用户指定给这台）。同一块显示器叠着几份时，光标交给这份
+    pub shows: bool,
+    /// 显示器关着 / 待机 / 没信号：像拔掉了一样，光标穿过它接到同一方向紧挨着的下一块（见 [`World::routes`]）
+    pub dark: bool,
 }
 
 /// 排列 v3 的单位：1 = 0.25 毫米。数值大小和像素差不多，面板的缩放手感不变。
@@ -75,8 +79,12 @@ pub const UNITS_PER_MM: f64 = 4.0;
 /// 一块屏按实际物理大小在排列里占多大（v3 单位）。系统报的物理尺寸不可信时（0、比例对不上），
 /// 按「1 逻辑点 ≈ 0.25 毫米」估计。高度一律按像素比例算，避免物理尺寸取整带来的变形。
 pub fn base_size(d: &Display) -> (i64, i64) {
-    let (pw, ph) = (d.physical_mm[0] as f64, d.physical_mm[1] as f64);
+    let (mut pw, mut ph) = (d.physical_mm[0] as f64, d.physical_mm[1] as f64);
     let ar = d.height.max(1) as f64 / d.width.max(1) as f64;
+    // 竖着用的屏：有的系统按显示器面板（横的）报毫米数。像素是竖的、毫米是横的就对调，别当成不可信
+    if (ph > pw) != (ar > 1.0) && pw != ph {
+        std::mem::swap(&mut pw, &mut ph);
+    }
     let trusted = pw >= 80.0 && ph >= 40.0 && ((ph / pw) / ar - 1.0).abs() < 0.15;
     let w = if trusted { pw * UNITS_PER_MM } else { d.width as f64 / d.scale.max(0.1) };
     (w.round().max(1.0) as i64, (w * ar).round().max(1.0) as i64)
@@ -303,6 +311,8 @@ impl World {
                     nw: s.width.max(1) as i64,
                     nh: s.height.max(1) as i64,
                     away: away.contains(&format!("{}/{}", d.id, s.id)),
+                    shows: false,
+                    dark: false,
                 });
             }
         }
@@ -322,6 +332,48 @@ impl World {
 
     fn rect(&self, dev: &str, display: &str) -> Option<&Rect> {
         self.rects.iter().find(|r| r.dev == dev && r.display == display)
+    }
+
+    /// 本机哪两块屏在排列里被别的电脑的屏隔开了（"屏 id"，两个方向都列）。
+    /// 系统里它们可能紧挨着（比如 True_Dragon 的笔记本屏和 ASUS 在 Windows 里并排），光标会直接从一块走进另一块，
+    /// 跳过排在中间的电脑：钩子照这个把它挡在边上，从边上推出去照常交给中间那台。
+    /// 排列里挨着、或者中间只是空白的，照系统的走（不挡）
+    pub fn separated(&self, me: &str) -> std::collections::HashSet<(String, String)> {
+        let mine: Vec<&Rect> = self.rects.iter().filter(|r| r.dev == me && !r.away).collect();
+        let others: Vec<&Rect> = self.rects.iter().filter(|r| r.dev != me && !r.away).collect();
+        let mut out = std::collections::HashSet::new();
+        for a in &mine {
+            for b in &mine {
+                if std::ptr::eq(*a, *b) {
+                    continue;
+                }
+                // a、b 之间的那条缝（只看左右 / 上下分开的情况，沿边方向取两块重叠或并起来的范围）
+                let gap = if b.x >= a.x + a.w {
+                    Some((a.x + a.w, b.x, a.y.min(b.y), (a.y + a.h).max(b.y + b.h)))
+                } else if a.x >= b.x + b.w {
+                    Some((b.x + b.w, a.x, a.y.min(b.y), (a.y + a.h).max(b.y + b.h)))
+                } else if b.y >= a.y + a.h {
+                    Some((a.x.min(b.x), (a.x + a.w).max(b.x + b.w), a.y + a.h, b.y))
+                } else if a.y >= b.y + b.h {
+                    Some((a.x.min(b.x), (a.x + a.w).max(b.x + b.w), b.y + b.h, a.y))
+                } else {
+                    None
+                };
+                let Some((x0, x1, y0, y1)) = gap else { continue };
+                if x1 <= x0 && y1 <= y0 {
+                    continue;
+                }
+                let between = others.iter().any(|o| {
+                    let ox = (o.x + o.w).min(x1.max(x0 + 1)) > o.x.max(x0);
+                    let oy = (o.y + o.h).min(y1.max(y0 + 1)) > o.y.max(y0);
+                    ox && oy
+                });
+                if between {
+                    out.insert((a.display.clone(), b.display.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// 从 a 的 side 边出去，贴着的屏（不含 a 自己、给别的电脑用的屏、用户断开的连接），以及共享的那一段（排列坐标，沿边方向）
@@ -354,7 +406,16 @@ impl World {
         // 同一块显示器接在本机和别的电脑上（排列里两份叠在一起）：本机那份没给别人用时，光标走本机自己的那份，
         // 不交给别的电脑上的那份（那份多半没在显示那台，光标会被那台夹到别的屏上，看着像跳到了最左边）
         out.retain(|r| !self.mine_too(&a.dev, r.to));
+        // 一块显示器叠着几份都能去：确知它在显示哪台，就只交给那份
+        let known: Vec<&Rect> = out.iter().map(|r| r.to).filter(|t| t.shows).collect();
+        out.retain(|r| r.to.shows || !known.iter().any(|k| self.same_stack(k, r.to)));
         out
+    }
+
+    /// a、b 是同一块显示器在两台电脑上的两份（同型号、排列里叠在一起）
+    fn same_stack(&self, a: &Rect, b: &Rect) -> bool {
+        let overlap = (a.x + a.w).min(b.x + b.w) > a.x.max(b.x) && (a.y + a.h).min(b.y + b.h) > a.y.max(b.y);
+        a.dev != b.dev && overlap && matches!((self.names.get(&a.key()), self.names.get(&b.key())), (Some(x), Some(y)) if same_monitor(x, y))
     }
 
     /// b（别的电脑的屏）是不是本机 dev 也接着、而且本机这份没标给别人用的同一块显示器
@@ -369,13 +430,15 @@ impl World {
         let mut out: Vec<Route> = Vec::new();
         let mut bridged: Vec<Route> = Vec::new();
         for (b, lo, hi) in self.touching(a, side) {
-            if b.dev == a.dev {
+            if b.dev == a.dev && !b.dark {
                 continue;
             }
-            if reachable(&b.dev) {
+            if reachable(&b.dev) && !b.dark {
                 out.push(Route { to: b, lo, hi, via: vec![] });
             } else {
-                self.bridge(a, b, side, reachable, vec![b.dev.clone()], &mut bridged, 0);
+                // 不可用的电脑、或关着的显示器（本机自己的也算）：穿过去接下一块
+                let via = if b.dev == a.dev { vec![] } else { vec![b.dev.clone()] };
+                self.bridge(a, b, side, reachable, via, &mut bridged, 0);
             }
         }
         for r in bridged {
@@ -391,17 +454,17 @@ impl World {
             return;
         }
         for (c, _, _) in self.touching(skip, side) {
-            if c.dev == a.dev {
+            if c.dev == a.dev && !c.dark {
                 continue;
             }
-            if reachable(&c.dev) {
+            if reachable(&c.dev) && !c.dark {
                 let (lo, hi) = span(a, c, side);
                 if hi > lo && !out.iter().any(|o| std::ptr::eq(o.to, c)) {
                     out.push(Route { to: c, lo, hi, via: via.clone() });
                 }
             } else {
                 let mut v = via.clone();
-                if !v.contains(&c.dev) {
+                if !v.contains(&c.dev) && c.dev != a.dev {
                     v.push(c.dev.clone());
                 }
                 self.bridge(a, c, side, reachable, v, out, depth + 1);
@@ -412,7 +475,7 @@ impl World {
     /// 本机所有通往 reachable 里电脑的边。reachable 之外的电脑（离线、锁屏…）不生成，但会像拔掉的显示器一样被跳过：见 [`World::routes`]。
     pub fn zones(&self, me: &str, reachable: &dyn Fn(&str) -> bool) -> Vec<Zone> {
         let mut out = Vec::new();
-        for a in self.rects.iter().filter(|r| r.dev == me) {
+        for a in self.rects.iter().filter(|r| r.dev == me && !r.dark) {
             for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
                 for r in self.routes(a, side, reachable) {
                     let (from, to) = (a.zone_bound(side, r.lo), a.zone_bound(side, r.hi));
@@ -440,6 +503,9 @@ impl World {
             match side { Side::Left | Side::Right => b.ny, _ => b.nx } as i32,
             match side { Side::Left | Side::Right => b.ny + b.nh - 1, _ => b.nx + b.nw - 1 } as i32,
         );
+        // 落点要在那一侧往回的那段边里（换算取整会差一个像素：12-17 TD→外星人落在 y=129，回 TD 的边从 130 开始，推回去过不去）
+        let (zlo, zhi) = (b.zone_bound(side, lo), b.zone_bound(side, hi) - 1);
+        let n = if zlo <= zhi { n.clamp(zlo, zhi) } else { n };
         let opposite = match side {
             Side::Right => Side::Left,
             Side::Left => Side::Right,
@@ -499,6 +565,25 @@ mod tests {
         let layout = json!({"devices":[{"id":"pc","x":0,"y":0},{"id":"mac","x":2560,"y":0}]});
         let w = World::new(&layout, &devices());
         assert!(w.zones("pc", &|d| d != "mac").is_empty());
+    }
+
+    #[test]
+    fn rotated_screen_keeps_its_real_size() {
+        // 竖着用的 27 寸（2160x3840）：系统按面板报横的毫米数，或者已经转好的，都按真实大小算；缩放不同也一样
+        let mut a = disp("asus", 2160, 3840, 0, 0);
+        a.physical_mm = [597, 336];
+        let mut b = a.clone();
+        b.physical_mm = [336, 597];
+        assert_eq!(base_size(&a), base_size(&b));
+        assert_eq!(base_size(&a), (1344, 2389));
+        let mut c = disp("asus", 1080, 1920, 0, 0);
+        c.physical_mm = [597, 336];
+        c.scale = 0.5;
+        assert_eq!(base_size(&c).0, 1344, "像素少一半（缩放 200%）实际大小不变");
+        // 物理尺寸横竖都对不上（坏 EDID）：照旧按像素估
+        let mut d = disp("bad", 2160, 3840, 0, 0);
+        d.physical_mm = [500, 500];
+        assert_eq!(base_size(&d), (2160, 3840));
     }
 
     #[test]
@@ -579,6 +664,49 @@ mod tests {
         World::new(&layout, &devs)
     }
 
+    /// 真机 12-17：True_Dragon 的 ASUS 摆在 Mac 右边（和 Mac 的 ASUS 叠着），笔记本屏在 Mac 左边。
+    /// Windows 里笔记本屏和 ASUS 挨着，光标直接走过去跳过了 Mac：这两块屏算「被隔开」，钩子挡在边上
+    #[test]
+    fn own_screens_with_another_computer_between_are_separated() {
+        let w = shared_world(json!(["td/DISPLAY6", "mac/5"]));
+        let s = w.separated("td");
+        assert!(s.contains(&("DISPLAY1".to_string(), "DISPLAY5".to_string())), "{s:?}");
+        assert!(s.contains(&("DISPLAY5".to_string(), "DISPLAY1".to_string())));
+        // 摘掉的屏不算
+        assert!(!s.iter().any(|(a, b)| a == "DISPLAY6" || b == "DISPLAY6"));
+        // 中间只是空白：不挡（照系统的走）
+        let mut gap = shared_world(json!(["td/DISPLAY6", "mac/5"]));
+        gap.rects.retain(|r| r.dev != "mac");
+        assert!(gap.separated("td").is_empty());
+        // Mac 自己两块屏挨着：不挡
+        assert!(w.separated("mac").is_empty());
+    }
+
+    /// 显示器关了（关机、待机、没信号）：像拔掉一样，光标穿过它接到同一方向紧挨着的下一块；
+    /// 开回来照旧。本机自己那块关了也一样（Mac 外星人往右，ASUS 关着 → 直接到 LexZeon）
+    #[test]
+    fn dark_monitor_is_skipped_like_unplugged() {
+        let all = |_: &str| true;
+        let mut w = shared_world(json!(["td/DISPLAY6", "td/DISPLAY5"]));
+        assert!(w.cross("mac", "3", Side::Right, 2559, 500, &all).is_none(), "ASUS 开着：外星人右边是 Mac 自己的 ASUS");
+        for r in w.rects.iter_mut().filter(|r| r.display == "5" || r.display == "DISPLAY5") {
+            r.dark = true;
+        }
+        let z = w.zones("mac", &all);
+        let to = w.cross("mac", "3", Side::Right, 2559, 300, &all).map(|l| l.dev);
+        assert_eq!(to, Some("lex".into()), "{z:?}");
+        assert!(z.iter().all(|z| z.display != "5"), "关着的屏不会是起点：{z:?}");
+        assert!(z.iter().filter(|z| z.target_dev == "lex").all(|z| z.via.is_empty()), "本机自己的屏关着不算跳过了电脑：{z:?}");
+        // LexZeon 往左：穿过关着的 ASUS 回到 Mac 外星人
+        assert_eq!(w.cross("lex", "DISPLAY1", Side::Left, 0, 300, &all).map(|l| (l.dev, l.display)), Some(("mac".into(), "3".into())), "{:?}", w.zones("lex", &all));
+        // 开回来：照旧
+        for r in w.rects.iter_mut() {
+            r.dark = false;
+        }
+        assert!(w.cross("mac", "3", Side::Right, 2559, 300, &all).is_none());
+        assert_eq!(w.cross("lex", "DISPLAY1", Side::Left, 0, 300, &all).map(|l| (l.dev, l.display)), Some(("mac".into(), "5".into())));
+    }
+
     #[test]
     fn shared_monitor_prefers_own_copy() {
         let w = shared_world(json!(["td/DISPLAY6"]));
@@ -606,6 +734,71 @@ mod tests {
         // Mac 这份 ASUS 标给了 TD（away）：外星人右边就交给 TD 那份
         let w = shared_world(json!(["td/DISPLAY6", "mac/5"]));
         assert_eq!(w.cross("mac", "3", Side::Right, 2559, 500, &all).map(|l| (l.dev, l.display)), Some(("td".into(), "DISPLAY5".into())));
+    }
+
+    /// 真机 12-17 20:10 的排列：TD 笔记本 | Mac Studio 外星人 | ASUS（Mac Studio、LexZeon 两份叠着）| LexZeon 笔记本。
+    /// 不管 ASUS 归谁：从任何一条边出去，落点都在能用的屏上，原路推回去一定回到出发的那台（不会回不来、不会来回弹）
+    #[test]
+    fn every_crossing_can_come_back() {
+        let d = |id: &str, name: &str, w: u32, h: u32, x: i32, y: i32| Display { id: id.into(), name: name.into(), width: w, height: h, x, y, physical_mm: [0, 0], scale: 1.0 };
+        let devs = vec![
+            DeviceInfo { id: "td".into(), name: "TRUE_DRAGON".into(), os: "windows".into(), displays: vec![d("DISPLAY1", "Display 1", 1920, 1200, 0, 0)] },
+            DeviceInfo { id: "mac".into(), name: "Mac Studio".into(), os: "macos".into(), displays: vec![d("4", "AW2726DL", 1280, 720, 0, 0), d("5", "ASUS PA279", 846, 1504, 1280, -353)] },
+            DeviceInfo { id: "lex".into(), name: "LEXZEON".into(), os: "windows".into(), displays: vec![d("DISPLAY2", "ATNA60HC04-0", 3840, 2400, 0, 0), d("DISPLAY1", "ASUS PA279", 2160, 3840, -2160, -715)] },
+        ];
+        let all = |_: &str| true;
+        for owner in ["lex", "mac"] {
+            let layout = json!({"version":3,"devices":[{"id":"lex","x":0,"y":0},{"id":"mac","x":-3728,"y":-250},{"id":"td","x":-5104,"y":-10}],
+                "displays":[
+                    {"id":"lex/DISPLAY2","x":0,"y":0,"w":1360,"h":850},{"id":"lex/DISPLAY1","x":-1364,"y":-797,"w":1364,"h":2425},
+                    {"id":"mac/4","x":-3728,"y":-250,"w":2364,"h":1330},{"id":"mac/5","x":-1364,"y":-797,"w":1364,"h":2425},
+                    {"id":"td/DISPLAY1","x":-5104,"y":-10,"w":1376,"h":860}],
+                "away": if owner == "lex" { json!(["mac/5"]) } else { json!(["lex/DISPLAY1"]) }});
+            let mut w = World::new(&layout, &devs);
+            // 和 Engine::world 一样：共享屏照归属
+            for r in w.rects.iter_mut().filter(|r| r.display == "5" || (r.dev == "lex" && r.display == "DISPLAY1")) {
+                r.away = r.dev != owner;
+                r.shows = r.dev == owner;
+            }
+            let mut crossings = 0;
+            for me in ["td", "mac", "lex"] {
+                let zones = w.zones(me, &all);
+                for z in &zones {
+                    let back = match z.side { Side::Left => Side::Right, Side::Right => Side::Left, Side::Top => Side::Bottom, Side::Bottom => Side::Top };
+                    for along in (z.from..z.to).step_by(((z.to - z.from) / 8).max(1) as usize) {
+                        let (x, y) = match z.side { Side::Left | Side::Right => (z.at, along), _ => (along, z.at) };
+                        let l = w.cross(me, &z.display, z.side, x, y, &all).unwrap_or_else(|| panic!("ASUS 归 {owner}：{me}/{} {:?} ({x},{y}) 有边却过不去", z.display, z.side));
+                        let land = w.rects.iter().find(|r| r.dev == l.dev && r.display == l.display).unwrap();
+                        assert!(!land.away && !land.dark, "ASUS 归 {owner}：{me}/{} 出去落在不能用的屏 {l:?}", z.display);
+                        assert_ne!(l.dev, me);
+                        let r = w.cross(&l.dev, &l.display, back, l.x, l.y, &all);
+                        assert_eq!(r.as_ref().map(|r| r.dev.as_str()), Some(me), "ASUS 归 {owner}：{me}/{} ({x},{y}) 去了 {l:?}，原路回不来：{r:?}", z.display);
+                        crossings += 1;
+                    }
+                }
+            }
+            assert!(crossings > 20, "{crossings}");
+            // 外星人往右：ASUS 归 LexZeon 就交给 LexZeon；归 Mac Studio 就是 Mac 自己的 ASUS（不交出）
+            let to = w.cross("mac", "4", Side::Right, 1279, 300, &all).map(|l| l.dev);
+            assert_eq!(to.as_deref(), if owner == "lex" { Some("lex") } else { None });
+        }
+    }
+
+    #[test]
+    fn stacked_copies_route_to_the_one_showing() {
+        // LexZeon 左边贴着 ASUS（Mac、TD 两份叠着）：确知在显示 TD，就交给 TD；在显示 Mac，就交给 Mac
+        let all = |_: &str| true;
+        for who in ["td", "mac"] {
+            let mut w = shared_world(json!(["td/DISPLAY6"]));
+            for r in w.rects.iter_mut().filter(|r| r.dev == who && (r.display == "DISPLAY5" || r.display == "5")) {
+                r.shows = true;
+            }
+            let z: Vec<String> = w.zones("lex", &all).into_iter().filter(|z| z.side == Side::Left).map(|z| z.target_dev).collect();
+            assert_eq!(z, vec![who.to_string()], "在显示 {who}");
+        }
+        // 不知道在显示谁：两份都在（照旧）
+        let w = shared_world(json!(["td/DISPLAY6"]));
+        assert_eq!(w.zones("lex", &all).into_iter().filter(|z| z.side == Side::Left).count(), 2);
     }
 
     #[test]

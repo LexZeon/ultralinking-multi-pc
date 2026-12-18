@@ -774,7 +774,7 @@ impl Engine {
             self.send(&p, Msg::AgentStop);
             if self.controlled_by.as_deref() == Some(&p) {
                 self.injector.release_all();
-                self.controlled_by = None;
+                self.set_controlled(None, "agentEscape");
                 self.notify(Notice::ControlledBy { dev: None, name: None });
             }
             self.agent_here_changed();

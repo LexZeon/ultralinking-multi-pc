@@ -527,12 +527,37 @@ impl Platform for Mac {
         super::mac_ddc::read_vcp(id, 0x60).map(|(cur, _)| cur)
     }
 
+    fn ddc_power(&self, id: &str) -> Option<u16> {
+        super::mac_ddc::read_vcp(id, 0xD6).map(|(cur, _)| cur)
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         super::mac_ddc::write_vcp(id, 0x60, code)
     }
 
+    fn ddc_capabilities(&self, id: &str) -> Option<String> {
+        super::mac_ddc::capabilities(id)
+    }
+
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         super::mac_ddc::link(id)
+    }
+
+    fn can_detach(&self) -> bool {
+        super::mac_display::available()
+    }
+
+    fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
+        super::mac_display::detach(ids)
+    }
+
+    fn restore_displays(&self) -> Result<(), String> {
+        super::mac_display::restore()
+    }
+
+    fn appear_is_operation(&self) -> bool {
+        // 经转接头接的屏：显示器换输入、开菜单、待机时线路会断一下再接上，接着的时候也不一定在显示 Mac（12-17 ASUS）
+        false
     }
 
     fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {

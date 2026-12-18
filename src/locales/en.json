@@ -139,6 +139,8 @@
   "elsewhereTag": "Showing {name}",
   "elsewhereAny": "Showing another computer",
   "elsewhereTip": "{screen} is switched to another computer's input (read from the monitor), so the pointer stays out of it. Switch it back and it returns within seconds.",
+  "darkTag": "Monitor off · pointer skips it",
+  "darkTip": "{screen} is off, asleep or has no signal (read from the monitor). The pointer skips it as if unplugged and comes back a few seconds after it turns on.",
   "awayOnTip": "{screen} is showing another computer: mark it so {name}'s pointer and windows stay out of it",
   "awayOffTip": "{screen} is back on {name}: restore it",
   "awayLast": "Each computer needs at least one screen.",
@@ -153,6 +155,9 @@
   "monitorPinned": "On the other computers it joins nothing and the pointer stays out.",
   "monitorSeen": "Auto: showing {name} now.",
   "monitorUnknown": "Can't tell what it's showing. Pick a computer.",
+  "monitorPinOther": "Set for {name}, but it is showing {other} now.",
+  "monitorUseOther": "Use it for {name}",
+  "monitorPinUnconfirmed": "Set for {name}. The app can't tell whether the monitor switched over: if you don't see {name} yet, press the monitor's input button to choose {name}'s input.",
   "parkFailed": "Couldn't take this screen off the desktop. The pointer still stays out of it; you can also press Win+P on that computer and pick the other screens.",
   "inputLearn": "Press the input button on {screen} to switch it to this computer. Once it's remembered, switching takes one click.",
   "inputLearned": "Remembered {screen}'s input. Switching now takes one click.",
@@ -315,5 +320,12 @@
   "skip_asleep": "Sleeping · skipped",
   "skip_noControl": "No permission · skipped",
   "linkAway": "{name} can't be used right now, so this edge is idle; it joins again when it's back.",
-  "bridgeTip": "{skipped} is away, so {a} and {b} connect directly, like unplugging a monitor. The arrangement comes back when it returns."
+  "bridgeTip": "{skipped} is away, so {a} and {b} connect directly, like unplugging a monitor. The arrangement comes back when it returns.",
+  "monitorControl": "Monitors",
+  "monitorRead": "Read only",
+  "monitorWrite": "Read & write",
+  "monitorControlTip": "Read only: watch and show only; never switches inputs, removes screens or changes resolution. Read & write: a monitor belongs to whoever used it last. Applies to all computers.",
+  "monitorReadNote": "Monitor control is read only: the app watches but changes nothing. Switch to Read & write to let it act.",
+  "monitorRelink": "Wake screen",
+  "monitorRelinkTip": "If it stays black: drop the resolution one step and back so the monitor locks on again"
 }

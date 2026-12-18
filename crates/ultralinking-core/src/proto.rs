@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 23;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -35,6 +35,23 @@ pub const VERSION_CLIP: u16 = 13;
 pub const VERSION_POWER: u16 = 15;
 /// 从这一版起认 Presence：锁屏、睡眠、没法被操控的电脑告诉别人，光标像拔掉一块显示器那样跳过它
 pub const VERSION_PRESENCE: u16 = 16;
+/// 从这一版起发 Links：本机每块屏用什么接口接的（hdmi/dp/dvi/vga）。同一块显示器接在几台电脑上时，
+/// 几台用同一种接口就分不清输入源编码指的是谁，只按接口类型不能下结论
+pub const VERSION_LINKS: u16 = 17;
+/// 从这一版起认 Dark（本机哪些屏的显示器关着 / 待机：光标像拔掉一样跳过）和 Look（人刚回到键鼠前：各台看一眼显示器）
+pub const VERSION_DARK: u16 = 18;
+/// 从这一版起发 DarkWhy（带原因：显示器读出电源关着 = 整块显示器关了；只是本机这一路不回话 = 只算本机这份）。
+/// 版本 18 的 Dark 不分原因，收到只当本机那份
+pub const VERSION_DARK_WHY: u16 = 19;
+/// 从这一版起发 Idle：本机接着但没启用的显示器（型号名）。别的电脑才知道同一块显示器也接在这台上，
+/// 把它当共享屏（面板能选「仅这台」，归属判断算上这一份）
+pub const VERSION_IDLE: u16 = 20;
+/// 起：Msg::MyInputs（每块显示器切到本机用哪个输入编码）
+pub const VERSION_INPUTS: u16 = 21;
+/// 起：Msg::WakeNow（显示器刚被切到你那一路，再启用一次试试）
+pub const VERSION_WAKE_NOW: u16 = 22;
+/// 起：Msg::LogsReq / Msg::Logs（ultralinking logs 把各台的日志拉到一处）
+pub const VERSION_LOGS: u16 = 23;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -185,6 +202,40 @@ pub enum Msg {
 
     // —— 版本 16：这台暂时不能用（锁屏、要睡了、没法被操控）：光标跳过它，左右两边临时接上 ——
     Presence(Presence),
+
+    // —— 版本 17：本机各块屏的接口类型（屏 id，接口名），变了才发 ——
+    Links(Vec<(String, String)>),
+
+    // —— 版本 18 ——
+    /// 本机这些屏的显示器关着 / 待机 / 没信号（读显示器的电源状态 VCP 0xD6，或回过话的显示器很久不回）：光标跳过它们。变了才发
+    Dark(Vec<String>),
+    /// 人刚回到键鼠前（停了一会儿又动了）：各台马上看一眼显示器（刚才可能按了显示器的按钮切输入、关机）。
+    /// 平时不勤问显示器，因为一问很多显示器就把自己的菜单关掉
+    Look,
+
+    // —— 版本 19 ——
+    /// 本机哪些屏暗着：(屏 id, off)。off = 显示器读出电源关着 / 待机（整块显示器关了，接在别的电脑上的那份也算）；
+    /// 否则只是本机这一路一直不回话（可能切到了别的输入、线松了），只算本机这份。变了才发
+    DarkWhy(Vec<(String, bool)>),
+
+    // —— 版本 20 ——
+    /// 本机接着但没启用的显示器（型号名，系统报的）。连上时发一次，变了再发
+    Idle(Vec<String>),
+
+    // —— 版本 21 ——
+    /// 每块显示器（型号名）切到本机要用的输入编码（本机自己读出来的）。连上时发一次，变了再发。
+    /// 本机切不了这块屏（没启用、读写不了）时，别的电脑替本机把显示器切过来就用它
+    MyInputs(Vec<(String, u16)>),
+
+    // —— 版本 22 ——
+    /// 我刚把这块显示器（型号名）切到一路可能是你的输入：你那份接着没启用的话，再启用一次试试
+    WakeNow(String),
+
+    // —— 版本 23 ——
+    /// 把你 since_ms（UTC 毫秒）以后的日志发给我（ultralinking logs）
+    LogsReq { req: u64, since_ms: u64 },
+    /// 回 LogsReq：（文件名, 内容），只有 crate::logs::FILES 里那几个
+    Logs { req: u64, files: Vec<(String, String)> },
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

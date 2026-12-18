@@ -105,6 +105,16 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
+                        } else if cmd == "logs" {
+                            // 本机和每台连着的电脑最近的日志，存到 out（默认配置目录/logs/<时间>）
+                            let minutes = args.get("minutes").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+                            let since = if minutes > 0.0 { crate::store::now_ms().saturating_sub((minutes * 60_000.0) as u64) } else { 0 };
+                            let out = args.get("out").and_then(Value::as_str).filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+                                .unwrap_or_else(|| dir.join("logs").join(crate::store::now_ms().to_string()));
+                            match tokio::time::timeout(Duration::from_secs(25), h.logs(since, out)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
                         } else if cmd == "transfers" {
                             match tokio::time::timeout(Duration::from_secs(3), h.transfers()).await {
                                 Ok(Ok(v)) => v,
@@ -185,6 +195,11 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             // 有人在用别的电脑时这台保持唤醒（默认开）、一起锁屏（默认关）：所有电脑共用
             (k @ ("keepAwake" | "lockTogether"), Some(v @ Value::Bool(_))) => {
                 h.set_pref(k, v.clone());
+                ok
+            }
+            // 显示器操控：write 读写（默认，谁后操作归谁）/ read 只读（只看只显示，什么都不动）。所有电脑共用
+            ("monitorControl", Some(v @ Value::String(m))) if m == "read" || m == "write" => {
+                h.set_pref("monitorControl", v.clone());
                 ok
             }
             ("lang", Some(v @ Value::String(_))) => {
@@ -299,7 +314,7 @@ fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| "notRunning".to_string())?;
     // 截屏要等对方出图，最多 8 秒；其余命令很快
-    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd == "logs" || cmd.starts_with("agent") { 30 } else { 5 }))).ok();
     let req = json!({ "token": token, "cmd": cmd, "args": args });
     s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();
