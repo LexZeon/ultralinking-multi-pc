@@ -6,6 +6,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// 切到某一路时调用（测试里模拟「显示器切过去，那台电脑有信号了」）
+pub type OnSwitch = (String, u16, Box<dyn Fn() + Send + Sync>);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Injected {
     Move { x: i32, y: i32 },
@@ -51,6 +54,10 @@ pub struct Virtual {
     pub ddc_mute: std::sync::atomic::AtomicU64,
     /// 模拟本机用什么接口接每块屏
     pub links: Mutex<std::collections::HashMap<String, crate::monitor::Link>>,
+    /// 显示器的 DDC 能力字符串（按屏 id）
+    pub caps: Mutex<std::collections::HashMap<String, String>>,
+    /// 切到哪个输入源时，哪台别的电脑会接上（屏 id → [(编码, 回调)]）：测试里模拟「显示器切过去那台就启用」
+    pub on_switch: Mutex<Vec<OnSwitch>>,
     /// 模拟前台有全屏程序（游戏）
     pub fullscreen: std::sync::atomic::AtomicBool,
     os: &'static str,
@@ -116,6 +123,8 @@ impl Virtual {
             ddc_mute: Default::default(),
             powers: Default::default(),
             links: Mutex::default(),
+            caps: Mutex::default(),
+            on_switch: Mutex::default(),
             changed: Mutex::default(),
             idle: Mutex::default(),
             detach_fail: Default::default(),
@@ -299,7 +308,11 @@ impl Platform for Virtual {
         self.idle.lock().unwrap().iter().map(|d| super::IdleMonitor { name: d.name.clone(), link: None }).collect()
     }
     fn enable_idle_monitors(&self) -> Result<(), String> {
-        let back: Vec<Display> = self.idle.lock().unwrap().drain(..).collect();
+        let dark = self.no_signal.lock().unwrap().clone();
+        let mut idle = self.idle.lock().unwrap();
+        let (back, stay): (Vec<Display>, Vec<Display>) = idle.drain(..).partition(|d| !dark.contains(&d.id));
+        *idle = stay;
+        drop(idle);
         self.displays.lock().unwrap().extend(back);
         self.notify_displays();
         Ok(())
@@ -334,9 +347,18 @@ impl Platform for Virtual {
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         self.links.lock().unwrap().get(id).copied()
     }
+    fn ddc_capabilities(&self, id: &str) -> Option<String> {
+        self.caps.lock().unwrap().get(id).cloned()
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
             return false;
+        }
+        for (i, c, f) in self.on_switch.lock().unwrap().iter() {
+            if i == id && *c == code {
+                f();
+            }
         }
         self.inputs.lock().unwrap().insert(id.to_string(), code);
         self.bounce_due.lock().unwrap().insert(id.to_string());

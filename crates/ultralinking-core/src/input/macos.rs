@@ -535,6 +535,10 @@ impl Platform for Mac {
         super::mac_ddc::write_vcp(id, 0x60, code)
     }
 
+    fn ddc_capabilities(&self, id: &str) -> Option<String> {
+        super::mac_ddc::capabilities(id)
+    }
+
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         super::mac_ddc::link(id)
     }

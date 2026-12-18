@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 21;
+pub const VERSION: u16 = 22;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -48,6 +48,8 @@ pub const VERSION_DARK_WHY: u16 = 19;
 pub const VERSION_IDLE: u16 = 20;
 /// 起：Msg::MyInputs（每块显示器切到本机用哪个输入编码）
 pub const VERSION_INPUTS: u16 = 21;
+/// 起：Msg::WakeNow（显示器刚被切到你那一路，再启用一次试试）
+pub const VERSION_WAKE_NOW: u16 = 22;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -222,6 +224,10 @@ pub enum Msg {
     /// 每块显示器（型号名）切到本机要用的输入编码（本机自己读出来的）。连上时发一次，变了再发。
     /// 本机切不了这块屏（没启用、读写不了）时，别的电脑替本机把显示器切过来就用它
     MyInputs(Vec<(String, u16)>),
+
+    // —— 版本 22 ——
+    /// 我刚把这块显示器（型号名）切到一路可能是你的输入：你那份接着没启用的话，再启用一次试试
+    WakeNow(String),
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

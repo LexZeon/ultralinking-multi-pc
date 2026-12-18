@@ -229,6 +229,23 @@ pub fn get_vcp(id: &str, vcp: u8) -> Option<u16> {
     })
 }
 
+/// 显示器的 DDC/CI 能力字符串（里面 vcp(… 60(0F 11 12) …) 是它的输入源）
+pub fn capabilities(id: &str) -> Option<String> {
+    use windows_sys::Win32::Devices::Display::{CapabilitiesRequestAndCapabilitiesReply, GetCapabilitiesStringLength};
+    with_physical(id, |h| unsafe {
+        let mut n = 0u32;
+        if GetCapabilitiesStringLength(h, &mut n) == 0 || n == 0 || n > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        if CapabilitiesRequestAndCapabilitiesReply(h, buf.as_mut_ptr(), n) == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    })
+}
+
 pub fn set_input(id: &str, code: u16) -> bool {
     with_physical(id, |h| unsafe { (SetVCPFeature(h, VCP_INPUT, code as u32) != 0).then_some(()) }).is_some()
 }

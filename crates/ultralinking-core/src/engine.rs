@@ -324,6 +324,8 @@ enum Cmd {
     ParkDone { failed: Option<Vec<String>> },
     /// 要给出去的屏是本机最后一块开着的：留着开着（光标不进），告诉用户
     KeptOn,
+    /// 本机刚把共享显示器切到一路可能是 owner 的输入（在试）：叫它再启用一次
+    ProbeSwitched { owner: String, name: String },
     /// 本机读显示器输入源的结果变了（见 monitor.rs）
     Showing(crate::monitor::Report),
     /// 读输入源的线程看到本机屏的接口类型（变了才发）
@@ -2580,6 +2582,11 @@ impl Engine {
                 self.refresh_displays_from("event");
             }
             Cmd::KeptOn => self.notify(Notice::ParkFailed),
+            Cmd::ProbeSwitched { owner, name } => {
+                if self.sessions.get(&owner).and_then(|c| self.conns.get(c)).is_some_and(|c| c.version >= crate::proto::VERSION_WAKE_NOW) {
+                    self.send(&owner, Msg::WakeNow(name));
+                }
+            }
             Cmd::ParkDone { failed } => {
                 let bad = failed.is_some();
                 // 失败了 5 秒、20 秒、60 秒后各再试一次；成功了就清零
@@ -3113,9 +3120,16 @@ impl Engine {
                 let m: HashMap<String, u16> = v.into_iter().map(|(n, c)| (monitor_key(&n), c)).collect();
                 if self.peer_inputs.get(&peer) != Some(&m) {
                     log::info!("{} 的显示器输入编码：{m:?}", self.name_of(&peer));
+                    self.parked.probe.known.lock().unwrap().insert(peer.clone(), m.keys().cloned().collect());
                     self.peer_inputs.insert(peer.clone(), m);
                     self.refresh_zones();
                 }
+            }
+            Msg::WakeNow(name) => {
+                log::info!("{} 把 {name} 切到了可能是本机的那一路：再启用一次", self.name_of(&peer));
+                self.shared_mon.lock().unwrap().unwake(std::slice::from_ref(&name));
+                self.refresh_displays_from("event");
+                self.refresh_zones();
             }
             Msg::Look => self.on_look(),
             Msg::Showing { here, away } => {

@@ -166,6 +166,10 @@ pub trait Platform: Send + Sync + 'static {
     fn ddc_set_input(&self, _id: &str, _code: u16) -> bool {
         false
     }
+    /// DDC/CI 能力字符串（显示器自己报的，里面有它支持哪些输入源）。要读一两秒，按型号读一次就记住
+    fn ddc_capabilities(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// 能不能读显示器的输入源（DDC/CI），用来自动识别一块接在两台电脑上的显示器此刻在显示谁
     fn can_read_input(&self) -> bool {
         false

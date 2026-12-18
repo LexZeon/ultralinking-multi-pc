@@ -525,7 +525,10 @@ impl Tracker {
                 }
                 if m.owner.dev() == Some(inp.me) {
                     let k = key(&m.name);
-                    if self.woken.insert(k.clone()) {
+                    // 启用过一次没成（显示器当时还在别的电脑那一路，这一路没信号）；之后别的电脑读出它切走了 = 显示器切过来了，再启用一次
+                    let woke = self.woke_at.get(&k).copied();
+                    let switched_since = m.copies.iter().any(|(d, i)| d != inp.me && self.away_since.get(&format!("{d}/{i}")).is_some_and(|t| woke.is_none_or(|w| *t > w)));
+                    if self.woken.insert(k.clone()) || switched_since {
                         self.woke_at.insert(k, now);
                         plan.wake.push(id["idle:".len()..].to_string());
                     }

@@ -317,6 +317,43 @@ pub fn write_vcp(id: &str, vcp: u8, value: u16) -> bool {
     .is_some()
 }
 
+/// 读显示器的 DDC/CI 能力字符串（分段读，每段最多 32 字节，一两秒）。读不全返回 None
+pub fn capabilities(id: &str) -> Option<String> {
+    with_port(id, |api, p| unsafe {
+        let _bus = BUS.lock().ok()?;
+        let mut out: Vec<u8> = Vec::new();
+        let mut offset: u16 = 0;
+        for _ in 0..64 {
+            let [oh, ol] = offset.to_be_bytes();
+            let mut req = [0x83, 0xF3, oh, ol, 0];
+            req[4] = xor(0x6E ^ 0x51, &req[..4]);
+            let mut got: Option<Vec<u8>> = None;
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(10));
+                (api.write)(p.svc, CHIP, DATA, req.as_mut_ptr(), req.len() as u32);
+                std::thread::sleep(Duration::from_millis(60));
+                let mut r = [0u8; 40];
+                if (api.read)(p.svc, CHIP, 0, r.as_mut_ptr(), r.len() as u32) != 0 {
+                    continue;
+                }
+                let len = (r[1] & 0x7F) as usize;
+                if r[2] != 0xE3 || len < 3 || len + 3 > r.len() || xor(0x50, &r[..2 + len]) != r[2 + len] || u16::from_be_bytes([r[3], r[4]]) != offset {
+                    continue;
+                }
+                got = Some(r[5..2 + len].to_vec());
+                break;
+            }
+            let chunk = got?;
+            if chunk.is_empty() {
+                break;
+            }
+            offset = offset.saturating_add(chunk.len() as u16);
+            out.extend(chunk.into_iter().filter(|&b| b != 0));
+        }
+        (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned())
+    })
+}
+
 /// 本机用什么接口接这块屏（注册表里的 Transport.Downstream）
 pub fn link(id: &str) -> Option<crate::monitor::Link> {
     use crate::monitor::Link;

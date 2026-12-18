@@ -608,6 +608,7 @@ impl Engine {
     fn learn_codes(&self, plan: &crate::shared::Plan) {
         let mut target = HashMap::new();
         let mut hints = HashMap::new();
+        let mut others = HashMap::new();
         let mut learned = false;
         let readings = self.mon.readings.lock().unwrap();
         let mut codes = self.parked.codes.lock().unwrap();
@@ -615,9 +616,14 @@ impl Engine {
             let Some((_, id)) = m.copies.iter().find(|(d, _)| *d == self.me.id) else { continue };
             let Some(owner) = m.owner.dev().filter(|o| *o != self.me.id) else { continue };
             target.insert(id.clone(), owner.to_string());
-            if let Some(c) = self.peer_inputs.get(owner).and_then(|p| p.get(&monitor_key(&m.name))) {
+            let k = monitor_key(&m.name);
+            if let Some(c) = self.peer_inputs.get(owner).and_then(|p| p.get(&k)) {
                 hints.insert(id.clone(), *c);
             }
+            // 已知是别的电脑那几路的编码（试的时候跳过）
+            let mut o: Vec<u16> = codes.get(id).map(|m| m.iter().filter(|(d, _)| *d != owner).map(|(_, c)| *c).collect()).unwrap_or_default();
+            o.extend(self.peer_inputs.iter().filter(|(d, _)| *d != owner).filter_map(|(_, p)| p.get(&k).copied()));
+            others.insert(id.clone(), o);
             let owner_reads_here = m.copies.iter().any(|(d, i)| d == owner && self.showing.get(d).is_some_and(|r| r.here.contains(i)));
             if let Some(r) = readings.get(id).filter(|r| owner_reads_here && r.verdict == Some(false) && r.code.is_some()) {
                 // 接口类型用读的时候记下的（主循环里不去问系统：Mac 上要等读屏线程的锁）
@@ -639,6 +645,7 @@ impl Engine {
         }
         *self.parked.target.lock().unwrap() = target;
         *self.parked.hints.lock().unwrap() = hints;
+        *self.parked.probe.others.lock().unwrap() = others;
     }
 
     /// 每块显示器切到本机用哪个输入编码（本机自己读出来的，按型号记）：
@@ -1172,6 +1179,85 @@ pub(super) struct Parked {
     /// 给了别的电脑、却是本机最后一块开着的屏（系统不让全停：Mac Studio 只剩外星人）：显示器切过去、屏留着开着，
     /// 光标不进。记下来，同一块不反复处理
     pub(super) kept_on: Mutex<Option<String>>,
+    /// 试出「切到那台用哪个编码」要用的：各型号支持的输入源（ddc-caps.json）、别的电脑报过的型号、已知属于别的电脑的编码、试过的
+    pub(super) probe: Arc<Probe>,
+}
+
+#[derive(Default)]
+pub(super) struct Probe {
+    /// 型号键 → 显示器报的输入源（读不到记空，不再读）
+    pub(super) caps: Mutex<HashMap<String, Vec<u16>>>,
+    /// 电脑 → 它报过「切到它用哪个编码」的型号键（Msg::MyInputs）：那台读出显示器在显示它了
+    pub(super) known: Mutex<HashMap<String, HashSet<String>>>,
+    /// 屏 id → 已知是别的电脑（不是这次要给的那台）的编码，试的时候跳过
+    pub(super) others: Mutex<HashMap<String, Vec<u16>>>,
+    /// 试过的（屏 id, 给的那台）：没试出来就等用户按一次显示器的键，别每次都试
+    pub(super) tried: Mutex<HashSet<(String, String)>>,
+    pub(super) dir: Option<std::path::PathBuf>,
+}
+
+impl Probe {
+    /// 不知道切到 owner 用哪个编码：按显示器报的输入源（没报就标准编码）一个个切过去，
+    /// 那台报出「在显示我」（Msg::MyInputs 里出现这型号）就是它；都不是就切回本机这一路。每 6 秒一个，最多 4 个
+    #[allow(clippy::too_many_arguments)]
+    fn find(&self, p: &dyn Platform, id: &str, name: &str, mine: Option<u16>, owner: &str, codes: &Mutex<HashMap<String, HashMap<String, u16>>>, ev: &UnboundedSender<Ev>) -> Option<u16> {
+        if !self.tried.lock().unwrap().insert((id.to_string(), owner.to_string())) {
+            return None;
+        }
+        let k = monitor_key(name);
+        let options = {
+            let cached = self.caps.lock().unwrap().get(&k).cloned();
+            match cached {
+                Some(v) => v,
+                None => {
+                    let v = p.ddc_capabilities(id).map(|c| crate::monitor::input_options(&c)).unwrap_or_default();
+                    log::info!("{name} 报的输入源：{v:02X?}");
+                    let mut c = self.caps.lock().unwrap();
+                    c.insert(k.clone(), v.clone());
+                    if let Some(d) = &self.dir {
+                        if let Ok(b) = serde_json::to_vec(&*c) {
+                            write_atomic(&d.join("ddc-caps.json"), &b);
+                        }
+                    }
+                    v
+                }
+            }
+        };
+        let others = self.others.lock().unwrap().get(id).cloned().unwrap_or_default();
+        let order = crate::monitor::try_order(&options, mine, &others, None);
+        if order.is_empty() {
+            return None;
+        }
+        log::info!("不知道 {name} 切到 {owner} 用哪一路：按顺序试 {order:02X?}");
+        let seen = |s: &Self| s.known.lock().unwrap().get(owner).is_some_and(|m| m.contains(&k));
+        for c in order.into_iter().take(4) {
+            p.ddc_set_input(id, c);
+            // 告诉那台：显示器可能切到你那一路了，再启用一次（第一次启用时还没信号）
+            let _ = ev.send(Ev::Cmd(Cmd::ProbeSwitched { owner: owner.to_string(), name: name.to_string() }));
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(250));
+                if seen(self) {
+                    log::info!("{name} 切到 {c:02X} 后 {owner} 接上了：记下");
+                    display_log(self.dir.as_deref().unwrap_or(std::path::Path::new(".")), serde_json::json!({ "kind": "probeInput", "name": name, "owner": owner, "code": c, "ok": true }));
+                    let mut m = codes.lock().unwrap();
+                    m.entry(id.to_string()).or_default().insert(owner.to_string(), c);
+                    if let Some(d) = &self.dir {
+                        if let Ok(b) = serde_json::to_vec(&*m) {
+                            write_atomic(&d.join("monitor-codes.json"), &b);
+                        }
+                    }
+                    return Some(c);
+                }
+            }
+        }
+        if let Some(m) = mine {
+            p.ddc_set_input(id, m);
+        }
+        log::info!("{name} 试了几路 {owner} 都没接上：切回本机这一路。按一次显示器的输入键切到那台，之后就记住了");
+        display_log(self.dir.as_deref().unwrap_or(std::path::Path::new(".")), serde_json::json!({ "kind": "probeInput", "name": name, "owner": owner, "ok": false }));
+        None
+    }
 }
 
 #[derive(Default)]
@@ -1285,7 +1371,7 @@ impl Parked {
             save_inputs(dir, &inputs);
         }
         let codes: HashMap<String, HashMap<String, u16>> = read("monitor-codes.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), hints: Mutex::default(), kept_on: Mutex::default(), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), hints: Mutex::default(), kept_on: Mutex::default(), probe: Arc::new(Probe { caps: Mutex::new(read("ddc-caps.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), dir: Some(dir.to_path_buf()), ..Default::default() }), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
     }
 
     pub(super) fn save(dir: &std::path::Path, list: &[Display]) {
@@ -1409,6 +1495,9 @@ impl Parked {
             let hints = self.hints.lock().unwrap();
             self.target.lock().unwrap().iter().filter_map(|(id, dev)| codes.get(id).and_then(|m| m.get(dev)).or_else(|| hints.get(id)).map(|c| (id.clone(), *c))).collect()
         };
+        let probe = self.probe.clone();
+        let codes = self.codes.clone();
+        let target = self.target.lock().unwrap().clone();
         std::thread::spawn(move || {
             let mut inp = inputs.lock().unwrap().clone();
             let before = inp.clone();
@@ -1485,6 +1574,8 @@ impl Parked {
                     Some(c) if Some(c) == here => {
                         if let Some(a) = away {
                             p.ddc_set_input(&d.id, a);
+                        } else if let Some(o) = target.get(&d.id) {
+                            probe.find(&*p, &d.id, &d.name, Some(crate::monitor::active_code(link, c)), o, &codes, &ev);
                         }
                     }
                     // 只在读数能确证的时候记：明明在显示本机 → 本机这一路；明明不是本机 → 别的电脑那一路。拿不准不记
@@ -1497,6 +1588,8 @@ impl Parked {
                             }
                             if let Some(a) = to_code.get(&d.id).copied().or(e.away) {
                                 p.ddc_set_input(&d.id, a);
+                            } else if let Some(o) = target.get(&d.id) {
+                                probe.find(&*p, &d.id, &d.name, Some(crate::monitor::active_code(link, c)), o, &codes, &ev);
                             }
                         }
                         Some(false) => {

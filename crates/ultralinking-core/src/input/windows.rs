@@ -474,6 +474,10 @@ impl Platform for Win {
         super::win_display::set_input(id, code)
     }
 
+    fn ddc_capabilities(&self, id: &str) -> Option<String> {
+        super::win_display::capabilities(id)
+    }
+
     fn can_read_input(&self) -> bool {
         true
     }

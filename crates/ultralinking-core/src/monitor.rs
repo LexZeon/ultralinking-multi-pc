@@ -34,6 +34,55 @@ pub fn link_of_code(code: u16) -> Option<Link> {
     }
 }
 
+/// 显示器能力字符串里它支持的输入源（vcp(… 60(0F 11 12) …)）。没写就空
+pub fn input_options(caps: &str) -> Vec<u16> {
+    let lower = caps.to_ascii_lowercase();
+    let Some(start) = lower.find("vcp(") else { return Vec::new() };
+    let b = lower.as_bytes();
+    let mut i = start + 4;
+    let mut depth = 0usize;
+    let mut tok = String::new();
+    // 在 vcp(...) 这一层找到「60」后面紧跟的括号
+    while i < b.len() {
+        let c = b[i] as char;
+        match c {
+            '(' => {
+                if depth == 0 && tok == "60" {
+                    let rest = &lower[i + 1..];
+                    let end = rest.find(')').unwrap_or(rest.len());
+                    let mut v: Vec<u16> = rest[..end].split_whitespace().filter_map(|t| u16::from_str_radix(t, 16).ok()).collect();
+                    v.dedup();
+                    return v;
+                }
+                depth += 1;
+                tok.clear();
+            }
+            ')' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                tok.clear();
+            }
+            c if c.is_ascii_hexdigit() => tok.push(c),
+            _ => tok.clear(),
+        }
+        i += 1;
+    }
+    Vec::new()
+}
+
+/// 不知道「切到那台用哪个编码」时，按顺序试哪些：显示器报的输入源（没报就用标准的 DP / HDMI 编码），
+/// 去掉本机这一路和已知是别的电脑的那几路；知道那台用什么接口就只留这种接口的
+pub fn try_order(options: &[u16], mine: Option<u16>, others: &[u16], link: Option<Link>) -> Vec<u16> {
+    let base: Vec<u16> = if options.is_empty() { vec![0x0F, 0x10, 0x11, 0x12] } else { options.to_vec() };
+    base.into_iter()
+        .filter(|c| Some(*c) != mine && !others.contains(c))
+        .filter(|c| link_of_code(*c).is_some())
+        .filter(|c| link.is_none_or(|l| link_of_code(*c) == Some(l)))
+        .collect()
+}
+
 /// 有的显示器把两个字节分开用：高字节是「问它的那一路」，低字节才是现在显示的那一路。
 /// Alienware AW2726DL 实测：True_Dragon 经 HDMI 问，显示自己时回 0x1111；Mac 经 DP 问，显示 Mac 时回 0x0F0F、
 /// 切到 True_Dragon 后回 0x0F11。高字节正好是本机接它的接口时才这样拆，别的看不懂的编码原样留着（后面不认）
@@ -253,5 +302,24 @@ mod tests {
         assert!(shared_links(&mine, &my_links, &[(&td, &td_links)]).is_empty());
         // 不知道对方用什么接口（老版本）：照旧
         assert!(shared_links(&mine, &my_links, &[(&mac, &HashMap::new())]).is_empty());
+    }
+
+    #[test]
+    fn reads_input_options_from_capabilities() {
+        let caps = "(prot(monitor)type(LCD)model(AW2726DL)cmds(01 02 03 07 0C E3 F3)vcp(02 04 05 08 10 12 14(05 08 0B) 16 18 1A 52 60( 0F 11 12) AC AE B2 B6 C6 C8 C9 D6(01 04 05) DC(00 02 03 05) DF FD)mswhql(1)mccs_ver(2.1))";
+        assert_eq!(input_options(caps), vec![0x0F, 0x11, 0x12]);
+        assert_eq!(input_options("(vcp(10 12 60(1B 0F 11)))"), vec![0x1B, 0x0F, 0x11]);
+        assert!(input_options("(vcp(10 12))").is_empty());
+        assert!(input_options("garbage").is_empty());
+        // 「60」只认 vcp 那一层，别的括号里的 60 不算
+        assert_eq!(input_options("(vcp(14(60 61) 60(0F)))"), vec![0x0F]);
+    }
+
+    #[test]
+    fn try_order_skips_known_inputs() {
+        assert_eq!(try_order(&[0x0F, 0x11, 0x12], Some(0x0F), &[], None), vec![0x11, 0x12]);
+        assert_eq!(try_order(&[0x0F, 0x11, 0x12], Some(0x0F), &[0x12], None), vec![0x11]);
+        assert_eq!(try_order(&[0x0F, 0x11], Some(0x0F), &[], Some(Link::Hdmi)), vec![0x11]);
+        assert_eq!(try_order(&[], Some(0x11), &[], None), vec![0x0F, 0x10, 0x12]);
     }
 }

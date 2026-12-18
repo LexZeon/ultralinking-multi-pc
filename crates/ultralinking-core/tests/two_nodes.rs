@@ -2389,3 +2389,47 @@ async fn giving_away_the_only_screen_switches_the_monitor_over() {
     w.h.shutdown();
     m.h.shutdown();
 }
+
+/// 两边都不知道「切到 W 用哪一路」（W 那一路从没启用过、Mac 也没见过 W 用它）：Mac 读显示器报的输入源，
+/// 去掉自己那一路，一个个切过去试；W 接上（读出在显示自己、报出编码）就记下。试错的那一路 W 不会接上
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_input_is_found_by_trying_the_monitors_inputs() {
+    let named = |id: &str, name: &str| Display { id: id.into(), name: name.into(), width: 2560, height: 1440, x: 0, y: 0, physical_mm: [600, 340], scale: 1.0 };
+    let w = node_idle("W", tmpdir("probe-w"), vec![named("DISPLAY1", "Display 1")], "AW2726DL").await;
+    let m = node_os("M", tmpdir("probe-m"), vec![named("4", "AW2726DL")], "macos").await;
+    use ultralinking_core::monitor::Link;
+    m.v.links.lock().unwrap().insert("4".into(), Link::Dp);
+    m.v.inputs.lock().unwrap().insert("4".into(), 0x0F0F);
+    m.v.caps.lock().unwrap().insert("4".into(), "(prot(monitor)vcp(02 10 60(0F 12 11) D6(01 05)))".into());
+    w.v.links.lock().unwrap().insert("X".into(), Link::Hdmi);
+    w.v.no_signal.lock().unwrap().insert("X".into());
+    // 显示器切到 0x11（W 接的那一路）：W 这一路来了信号，启用后读出在显示自己
+    let wv = w.v.clone();
+    m.v.on_switch.lock().unwrap().push(("4".into(), 0x11, Box::new(move || {
+        wv.no_signal.lock().unwrap().clear();
+        wv.inputs.lock().unwrap().insert("X".into(), 0x1111);
+    })));
+    pair(&w, &m).await;
+    w.h.set_collab(true);
+    m.h.set_collab(true);
+    let (wid, mid) = (w.h.status().id, m.h.status().id);
+    until("Mac 知道 W 上也接着外星人", || m.h.devices().iter().any(|d| d.id == wid && d.known.iter().any(|n| n == "AW2726DL"))).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.h.set_layout(serde_json::json!({"version":3,"devices":[{"id":wid,"x":0,"y":0},{"id":mid,"x":2560,"y":0}],
+        "away":[], "pinned":{"aw2726dl": wid}}));
+    let t = Instant::now();
+    while w.v.displays().len() < 2 {
+        assert!(t.elapsed() < Duration::from_secs(25), "W 一直没接上外星人；Mac 现在切在 {:?}\nM: {}\nW: {}", m.v.inputs.lock().unwrap().get("4"), std::fs::read_to_string(m.dir.join("display-log.jsonl")).unwrap_or_default(), std::fs::read_to_string(w.dir.join("display-log.jsonl")).unwrap_or_default());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(m.v.inputs.lock().unwrap().get("4"), Some(&0x11));
+    let t = Instant::now();
+    while !std::fs::read_to_string(m.dir.join("monitor-codes.json")).is_ok_and(|s| s.contains("17")) {
+        assert!(t.elapsed() < Duration::from_secs(10), "Mac 没记下切到 W 用 0x11");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(std::fs::read_to_string(m.dir.join("ddc-caps.json")).is_ok_and(|s| s.contains("aw2726dl")), "读过的输入源按型号记住");
+    assert_eq!(m.v.displays().len(), 1, "Mac 唯一的屏不能停用");
+    w.h.shutdown();
+    m.h.shutdown();
+}
