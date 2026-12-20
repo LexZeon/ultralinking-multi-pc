@@ -11,6 +11,8 @@ pub const FILES: &[&str] = &[
     "display-log.jsonl",
     "panic.log",
     "layout.json",
+    "monitor-ids.json",
+    "peer-links.json",
     "parked.json",
     "monitor-inputs.json",
     "monitor-codes.json",

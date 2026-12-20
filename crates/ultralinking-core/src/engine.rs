@@ -1277,7 +1277,11 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         my_links: HashMap::new(),
         dark: HashMap::new(),
         look_at: None,
-        peer_links: HashMap::new(),
+        peer_links: std::fs::read(cfg.dir.join("peer-links.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<HashMap<String, HashMap<String, String>>>(&b).ok())
+            .map(|v| v.into_iter().map(|(p, m)| (p, m.into_iter().filter_map(|(id, n)| Some((id, crate::monitor::link_from_name(&n)?))).collect())).collect())
+            .unwrap_or_default(),
         peer_idle: HashMap::new(),
         my_inputs: std::fs::read(cfg.dir.join("monitor-mine.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         peer_inputs: HashMap::new(),
@@ -3193,7 +3197,14 @@ impl Engine {
             Msg::Peers { peers, forgotten } => self.on_peers(&peer, peers, forgotten),
             Msg::Links(l) => {
                 let m: HashMap<String, crate::monitor::Link> = l.into_iter().filter_map(|(id, n)| Some((id, crate::monitor::link_from_name(&n)?))).collect();
-                self.peer_links.insert(peer.clone(), m);
+                if self.peer_links.insert(peer.clone(), m).as_ref() != self.peer_links.get(&peer) {
+                    // 记下来：那台不在线时，显示器照样可能停在它那一路，判断本机这份要算上它（12-20 LexZeon）
+                    let v: HashMap<&String, HashMap<&String, &str>> =
+                        self.peer_links.iter().map(|(p, m)| (p, m.iter().map(|(id, l)| (id, crate::monitor::link_name(*l))).collect())).collect();
+                    if let Ok(b) = serde_json::to_vec(&v) {
+                        write_atomic(&self.cfg.dir.join("peer-links.json"), &b);
+                    }
+                }
                 self.refresh_shared_links();
                 self.refresh_zones();
             }
@@ -3210,6 +3221,7 @@ impl Engine {
                     } else {
                         self.peer_idle.insert(peer.clone(), v);
                     }
+                    self.refresh_shared_links();
                     self.refresh_zones();
                     self.notify(Notice::Devices);
                 }

@@ -141,12 +141,17 @@ pub fn link_from_name(s: &str) -> Option<Link> {
     }
 }
 
-/// 本机哪些屏「接口类型不唯一」：在线的别的电脑上有同一块显示器（同型号、每台只一块），而且用同一种接口接着
-pub fn shared_links(mine: &[Display], my_links: &HashMap<String, Link>, peers: &[(&[Display], &HashMap<String, Link>)]) -> HashSet<String> {
+/// 一台别的电脑（在线不在线都算）：它的屏、接口类型（不知道的不在表里）、它「接着没启用」的显示器名字
+pub type PeerCopies<'a> = (&'a [Display], &'a HashMap<String, Link>, &'a [String]);
+
+/// 本机哪些屏「接口类型不唯一」：别的电脑（在线不在线都算：不在线的电脑，显示器照样可能停在它那一路；
+/// 接口类型用它上次报的）也接着同一块显示器（同型号、每台只一块），而且用同一种接口。
+/// 这些屏只凭「读到的编码是本机这种接口」判断不了是不是在显示本机
+pub fn shared_links(mine: &[Display], my_links: &HashMap<String, Link>, peers: &[PeerCopies]) -> HashSet<String> {
     let mut out = HashSet::new();
     for d in mine {
         let Some(l) = my_links.get(&d.id) else { continue };
-        let clash = peers.iter().any(|(ds, links)| {
+        let clash = peers.iter().any(|(ds, links, _)| {
             let twins: Vec<&Display> = ds.iter().filter(|t| same_monitor(&t.name, &d.name)).collect();
             matches!(twins.as_slice(), [t] if links.get(&t.id) == Some(l))
         });
@@ -155,6 +160,16 @@ pub fn shared_links(mine: &[Display], my_links: &HashMap<String, Link>, peers: &
         }
     }
     out
+}
+
+/// 本机哪些屏的显示器还接着另外两台以上的电脑（在线不在线、启用没启用都算）。
+/// 这些屏不能用排除法学「本机这一路」：读到的和某一台那一路不同，也可能是第三台的
+/// （12-20 LexZeon：ASUS 同时接 Mac、True_Dragon，读到的 Mac 那一路和 True_Dragon 的不同，就被记成了本机这一路）
+pub fn crowded(mine: &[Display], peers: &[PeerCopies]) -> HashSet<String> {
+    mine.iter()
+        .filter(|d| peers.iter().filter(|(ds, _, idle)| ds.iter().any(|t| same_monitor(&t.name, &d.name)) || idle.iter().any(|n| same_monitor(n, &d.name))).count() >= 2)
+        .map(|d| d.id.clone())
+        .collect()
 }
 
 /// 每台电脑报告的结果：哪些屏在显示自己、哪些在显示别人
@@ -298,10 +313,15 @@ mod tests {
         let td = vec![d("DISPLAY5", "ASUS PA279")];
         let mac_links = HashMap::from([("5".to_string(), Link::Hdmi)]);
         let td_links = HashMap::from([("DISPLAY5".to_string(), Link::Dp)]);
-        assert_eq!(shared_links(&mine, &my_links, &[(&mac, &mac_links), (&td, &td_links)]), HashSet::from(["DISPLAY2".to_string()]));
-        assert!(shared_links(&mine, &my_links, &[(&td, &td_links)]).is_empty());
+        let none: Vec<String> = vec![];
+        assert_eq!(shared_links(&mine, &my_links, &[(&mac, &mac_links, &none), (&td, &td_links, &none)]), HashSet::from(["DISPLAY2".to_string()]));
+        assert!(shared_links(&mine, &my_links, &[(&td, &td_links, &none)]).is_empty());
         // 不知道对方用什么接口（老版本）：照旧
-        assert!(shared_links(&mine, &my_links, &[(&mac, &HashMap::new())]).is_empty());
+        assert!(shared_links(&mine, &my_links, &[(&mac, &HashMap::new(), &none)]).is_empty());
+        let idle = vec!["ASUS PA279".to_string()];
+        // 另外两台都接着：不能用排除法
+        assert!(crowded(&mine, &[(&mac, &mac_links, &none)]).is_empty());
+        assert_eq!(crowded(&mine, &[(&mac, &mac_links, &none), (&[], &HashMap::new(), &idle)]), HashSet::from(["DISPLAY2".to_string()]));
     }
 
     #[test]

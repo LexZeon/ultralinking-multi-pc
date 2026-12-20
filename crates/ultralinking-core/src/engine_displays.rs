@@ -109,6 +109,7 @@ impl Engine {
         }
         let (ids, p, ev, inputs, mon) = (self.monitor_ids.clone(), self.cfg.platform.clone(), self.ev_tx.clone(), self.parked.inputs.clone(), self.mon.clone());
         let shared = self.parked.shared_links.clone();
+        let crowded = self.parked.crowded.clone();
         let dir = self.cfg.dir.clone();
         mon.collab.store(self.collab, std::sync::atomic::Ordering::Relaxed);
         let h = std::thread::Builder::new()
@@ -213,9 +214,11 @@ impl Engine {
                             None => {}
                         }
                         // 记下本机这一路：知道别的电脑那一路、这次读到不一样的（不用另外反复读去学）。
-                        // 共享屏（同类接口还接着别的电脑）要读数能确证才记
+                        // 共享屏（同类接口还接着别的电脑）要读数能确证才记；显示器还接着另外两台以上时，
+                        // 「和那一台的不同」也可能是第三台的，排除法不成立，同样要读数能确证
+                        let many = crowded.lock().unwrap().contains(id);
                         if let (Some(c), Some(aw), None) = (code, e.away, e.here) {
-                            if c != aw && (v == Some(true) || (!sh && v != Some(false))) {
+                            if c != aw && (v == Some(true) || (!sh && !many && v != Some(false))) {
                                 let mut all = inputs.lock().unwrap();
                                 let x = all.entry(id.clone()).or_default();
                                 x.here = Some(c);
@@ -463,20 +466,28 @@ impl Engine {
         Msg::Links(v)
     }
 
-    /// 重算本机哪些屏的接口类型和在线的别的电脑撞了
+    /// 重算本机哪些屏的接口类型和别的电脑撞了、哪些屏的显示器还接着另外两台以上（配对过的都算，不只在线的）
     pub(super) fn refresh_shared_links(&self) {
         let empty = HashMap::new();
-        let peers: Vec<(&[Display], &HashMap<String, crate::monitor::Link>)> = self
+        let none: Vec<String> = Vec::new();
+        let peers: Vec<crate::monitor::PeerCopies> = self
             .trusted
             .values()
-            .filter(|p| self.sessions.contains_key(&p.id))
-            .map(|p| (p.displays.as_slice(), self.peer_links.get(&p.id).unwrap_or(&empty)))
+            .map(|p| (p.displays.as_slice(), self.peer_links.get(&p.id).unwrap_or(&empty), self.peer_idle.get(&p.id).map(|v| v.as_slice()).unwrap_or(&none)))
             .collect();
         let s = crate::monitor::shared_links(&self.me.displays, &self.my_links, &peers);
-        let mut cur = self.parked.shared_links.lock().unwrap();
-        if *cur != s {
-            log::info!("接口类型和别的电脑撞了的屏：{s:?}");
-            *cur = s;
+        let c = crate::monitor::crowded(&self.me.displays, &peers);
+        {
+            let mut cur = self.parked.shared_links.lock().unwrap();
+            if *cur != s {
+                log::info!("接口类型和别的电脑撞了的屏：{s:?}");
+                *cur = s;
+            }
+        }
+        let mut cur = self.parked.crowded.lock().unwrap();
+        if *cur != c {
+            log::info!("显示器还接着另外两台以上的屏：{c:?}");
+            *cur = c;
         }
     }
 
@@ -1167,6 +1178,8 @@ pub(super) struct Parked {
     pub(super) inputs: Arc<Mutex<HashMap<String, Inputs>>>,
     /// 本机哪些屏的接口类型和别的电脑撞了（见 monitor::shared_links）：只按接口类型读不出是不是本机
     pub(super) shared_links: Arc<Mutex<HashSet<String>>>,
+    /// 本机哪些屏的显示器还接着另外两台以上的电脑（见 monitor::crowded）：不能用排除法学本机这一路
+    pub(super) crowded: Arc<Mutex<HashSet<String>>>,
     /// 上次处理过的「别的电脑上同一块显示器被标走了」的本机屏，变了才再处理
     pub(super) claimed: Mutex<Vec<String>>,
     /// Windows 把摘掉的屏重新编了号又接回来（显示器唤醒、输入切回来）：新编号 → 摘掉时的编号。
@@ -1384,6 +1397,42 @@ impl Parked {
         let mut codes = self.codes.lock().unwrap();
         let live = |id: &str| real.iter().any(|d| d.id == id) || parked.contains(id) || alias.values().any(|o| o == id);
         let mut moved = false;
+        // 编号被另一块屏占了（12-20 LexZeon：Windows 对调编号，ASUS 的 DISPLAY1 给了笔记本屏）：
+        // 这个编号下记的是原来那块显示器的，不是现在这块的。先按显示器名字收起来（"@名字"），等那块显示器在新编号下出现再还给它
+        for d in real {
+            let Some(old) = names.get(&d.id).cloned().filter(|n| *n != d.name) else { continue };
+            let i = inputs.remove(&d.id);
+            let c = codes.remove(&d.id);
+            if i.is_none() && c.is_none() {
+                continue;
+            }
+            log::info!("编号 {} 现在是 {}，原来是 {old}：原来记下的输入编码跟着 {old} 走，不留给 {}", d.id, d.name, d.name);
+            display_log(dir, serde_json::json!({ "kind": "rekey", "name": old, "from": d.id, "to": format!("@{old}") }));
+            if let Some(e) = i {
+                inputs.insert(format!("@{old}"), e);
+            }
+            if let Some(e) = c {
+                codes.insert(format!("@{old}"), e);
+            }
+            moved = true;
+        }
+        for d in real {
+            // 收起来的那份：同名只有这一块、它自己没记过（或只记了没证据的），就还给它
+            let key = format!("@{}", d.name);
+            let fresh = real.iter().filter(|r| r.name == d.name).count() == 1;
+            let unproven = inputs.get(&d.id).is_none_or(|e| !e.sure);
+            if fresh && unproven && (inputs.contains_key(&key) || codes.contains_key(&key)) && !alias.contains_key(&d.id) {
+                log::info!("{} 现在是 {}：收起来的输入编码还给它", d.name, d.id);
+                display_log(dir, serde_json::json!({ "kind": "rekey", "name": d.name, "from": key, "to": d.id }));
+                if let Some(e) = inputs.remove(&key) {
+                    inputs.insert(d.id.clone(), e);
+                }
+                if let Some(e) = codes.remove(&key) {
+                    codes.entry(d.id.clone()).or_default().extend(e);
+                }
+                moved = true;
+            }
+        }
         for d in real {
             let has = |id: &str| inputs.contains_key(id) || codes.contains_key(id);
             if alias.contains_key(&d.id) || has(&d.id) {
@@ -1441,7 +1490,7 @@ impl Parked {
             save_inputs(dir, &inputs);
         }
         let codes: HashMap<String, HashMap<String, u16>> = read("monitor-codes.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), hints: Mutex::default(), kept_on: Mutex::default(), names: Mutex::new(read("monitor-ids.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), probe: Arc::new(Probe { caps: Mutex::new(read("ddc-caps.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), dir: Some(dir.to_path_buf()), ..Default::default() }), shared_links: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
+        Parked { list: Arc::new(Mutex::new(list)), busy: Arc::default(), failed: Mutex::new(None), inputs: Arc::new(Mutex::new(inputs)), claimed: Mutex::new(Vec::new()), alias: Mutex::default(), auto: Mutex::default(), unshown: Arc::default(), codes: Arc::new(Mutex::new(codes)), target: Mutex::default(), hints: Mutex::default(), kept_on: Mutex::default(), names: Mutex::new(read("monitor-ids.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), probe: Arc::new(Probe { caps: Mutex::new(read("ddc-caps.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()), dir: Some(dir.to_path_buf()), ..Default::default() }), shared_links: Arc::default(), crowded: Arc::default(), flap: Arc::new(Mutex::new(Flap { dir: Some(dir.to_path_buf()), ..Default::default() })) }
     }
 
     pub(super) fn save(dir: &std::path::Path, list: &[Display]) {
@@ -1650,6 +1699,11 @@ impl Parked {
                         }
                     }
                     // 只在读数能确证的时候记：明明在显示本机 → 本机这一路；明明不是本机 → 别的电脑那一路。拿不准不记
+                    // 已经确证过另一个「本机这一路」：同类接口出现了两个编码，说明还有别的电脑用这类接口，读数不能再当确证
+                    Some(c) if e.sure && e.here.is_some_and(|h| h != c) && crate::monitor::verdict(link, Some(c), None, None, sh) == Some(true) => {
+                        log::info!("摘屏 {}：读到 {c:02X}，和记下的本机这一路 {:02X?} 是同类接口：不改记下的，当成别的电脑那一路", d.id, e.here);
+                        e.away = Some(c);
+                    }
                     Some(c) => match crate::monitor::verdict(link, Some(c), None, None, sh) {
                         Some(true) => {
                             e.here = Some(c);
@@ -1998,6 +2052,38 @@ mod rekey_tests {
         // 重新读出来还在（存了盘）
         let q = Parked::load(&dir);
         assert!(q.inputs.lock().unwrap().contains_key("1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 12-20 LexZeon：Windows 对调编号，ASUS 原来的 DISPLAY1 给了笔记本屏、ASUS 成了 DISPLAY2。
+    /// DISPLAY1 下记的 HDMI2（本机这一路）是 ASUS 的，要跟着 ASUS 到 DISPLAY2，不能留给笔记本屏、
+    /// 也不能让 ASUS 在 DISPLAY2 下从头再学（再学时 Mac 不在线，Mac 的 HDMI1 就被当成了本机这一路）
+    #[test]
+    fn learned_inputs_follow_a_monitor_when_windows_swaps_numbers() {
+        let dir = std::env::temp_dir().join(format!("ulpc-rekey-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Parked::load(&dir);
+        p.rekey(&dir, &[d("DISPLAY1", "ASUS PA279"), d("DISPLAY2", "ATNA60HC04-0")]);
+        p.inputs.lock().unwrap().insert("DISPLAY1".into(), Inputs { here: Some(0x12), away: Some(0x11), sure: true });
+        // 对调
+        p.rekey(&dir, &[d("DISPLAY1", "ATNA60HC04-0"), d("DISPLAY2", "ASUS PA279")]);
+        let inp = p.inputs.lock().unwrap().clone();
+        assert_eq!(inp.get("DISPLAY2").and_then(|e| e.here), Some(0x12));
+        assert!(!inp.contains_key("DISPLAY1"), "笔记本屏下不留 ASUS 的编码");
+        // ASUS 那时没出现（摘着、显示器在别的电脑那一路）：先收着，出现了再还
+        let q = Parked::load(&dir);
+        q.rekey(&dir, &[d("DISPLAY2", "ASUS PA279"), d("DISPLAY1", "ATNA60HC04-0")]);
+        q.inputs.lock().unwrap().insert("DISPLAY2".into(), Inputs { here: Some(0x12), away: None, sure: true });
+        q.rekey(&dir, &[d("DISPLAY1", "ASUS PA279"), d("DISPLAY3", "ATNA60HC04-0")]);
+        assert_eq!(q.inputs.lock().unwrap().get("DISPLAY1").and_then(|e| e.here), Some(0x12));
+        q.rekey(&dir, &[d("DISPLAY1", "ATNA60HC04-0")]);
+        assert!(q.inputs.lock().unwrap().contains_key("@ASUS PA279"), "ASUS 不在时收着");
+        q.rekey(&dir, &[d("DISPLAY1", "ATNA60HC04-0"), d("DISPLAY4", "ASUS PA279")]);
+        let inp = q.inputs.lock().unwrap();
+        assert_eq!(inp.get("DISPLAY4").and_then(|e| e.here), Some(0x12));
+        assert!(!inp.contains_key("@ASUS PA279"));
+        drop(inp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
