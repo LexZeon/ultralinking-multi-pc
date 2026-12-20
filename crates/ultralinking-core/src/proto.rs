@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 23;
+pub const VERSION: u16 = 24;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -52,6 +52,8 @@ pub const VERSION_INPUTS: u16 = 21;
 pub const VERSION_WAKE_NOW: u16 = 22;
 /// 起：Msg::LogsReq / Msg::Logs（ultralinking logs 把各台的日志拉到一处）
 pub const VERSION_LOGS: u16 = 23;
+/// 起：Msg::Build（本机运行的发布版本，别的电脑据此跟着自动更新，见 update.rs）
+pub const VERSION_BUILD: u16 = 24;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -236,6 +238,11 @@ pub enum Msg {
     LogsReq { req: u64, since_ms: u64 },
     /// 回 LogsReq：（文件名, 内容），只有 crate::logs::FILES 里那几个
     Logs { req: u64, files: Vec<(String, String)> },
+
+    // —— 版本 24 ——
+    /// 本机正在运行的版本（发布标签，如 v0.1.0-build.226；自己编译的是 dev）。连上时发一次。
+    /// 收方比它旧就跟着更新到这一版（update.rs）
+    Build(String),
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

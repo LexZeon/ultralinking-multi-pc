@@ -33,6 +33,7 @@ struct TrayItems {
     open: MenuItem<Wry>,
     overview: MenuItem<Wry>,
     ai: MenuItem<Wry>,
+    update: MenuItem<Wry>,
     quit: MenuItem<Wry>,
 }
 
@@ -209,6 +210,22 @@ fn apply_border(app: &AppHandle, on: bool) {
     }
     let h = app.clone();
     let _ = app.run_on_main_thread(move || border::update(&h, None));
+}
+
+/// 本机版本和自更新状态（面板设置里显示）
+#[tauri::command]
+fn update_status(app: AppHandle) -> serde_json::Value {
+    engine(&app).map(|e| serde_json::json!(e.update_status())).unwrap_or(serde_json::Value::Null)
+}
+
+/// 面板「更新」按钮：want = latest（GitHub 上的最新版）/ preview / 标签。下好马上重启安装，别的电脑会跟上
+#[tauri::command]
+fn update_now(app: AppHandle, want: String) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::json!({ "ok": false, "error": "notRunning" }) };
+    match e.update(ultralinking_core::update::Want::from_arg(&want)) {
+        Ok(()) | Err("busy") => serde_json::json!({ "ok": true, "update": e.update_status() }),
+        Err(err) => serde_json::json!({ "ok": false, "error": err, "update": e.update_status() }),
+    }
 }
 
 /// 所有电脑共用的偏好（语言、边框）
@@ -521,6 +538,14 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
+            // 新版下好了、安装脚本在等本软件退出：收回键鼠后退出（脚本装好会把新版打开）
+            Notice::UpdateRestart { .. } => {
+                if let Some(e) = engine(&h) {
+                    e.shutdown();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                h.exit(0)
+            }
             // 找光标 / 热键切到这台 / 锁住光标：光标周围亮一圈
             Notice::Ring { x, y, kind } => ring::show(&h, x, y, &kind),
             Notice::Locked { on } => {
@@ -542,6 +567,7 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
     });
     let mut cfg = ultralinking_core::Config::new(dir, computer_name(), ultralinking_core::input::native(), notify);
     cfg.control_home = true;
+    cfg.build = cli::build_tag().to_string();
     cfg.extra_perms = Arc::new(FirewallPerm(app.state::<AppState>().firewall.clone()));
     tauri::async_runtime::block_on(ultralinking_core::start(cfg))
 }
@@ -589,6 +615,7 @@ fn set_language(app: AppHandle, lang: String) {
         let _ = items.open.set_text(i18n::t(&l, "trayOpen"));
         let _ = items.overview.set_text(i18n::t(&l, "trayOverview"));
         let _ = items.ai.set_text(i18n::t(&l, "trayAi"));
+        let _ = items.update.set_text(i18n::t(&l, "trayUpdate"));
         let _ = items.autostart.set_text(i18n::t(&l, "trayAutostart"));
         let _ = items.quit.set_text(i18n::t(&l, "trayQuit"));
     }
@@ -661,6 +688,8 @@ pub fn run() {
             get_border_pref,
             set_border_pref,
             shared_prefs,
+            update_status,
+            update_now,
             set_shared_pref,
             get_game_edge,
             set_game_edge,
@@ -735,6 +764,7 @@ pub fn run() {
             let open = MenuItem::with_id(app, "open", i18n::t(&l, "trayOpen"), true, None::<&str>)?;
             let overview = MenuItem::with_id(app, "overview", i18n::t(&l, "trayOverview"), true, None::<&str>)?;
             let ai = MenuItem::with_id(app, "ai", i18n::t(&l, "trayAi"), true, None::<&str>)?;
+            let update = MenuItem::with_id(app, "update", i18n::t(&l, "trayUpdate"), true, None::<&str>)?;
             let lock = CheckMenuItem::with_id(app, "lock", tray_lock_text(&l), true, false, Some("Ctrl+Alt+L"))?;
             let sep = PredefinedMenuItem::separator(app)?;
             // 开机自动运行：装好的版本第一次运行时默认打开，这里可以关
@@ -744,7 +774,7 @@ pub fn run() {
             let auto = CheckMenuItem::with_id(app, "autostart", i18n::t(&l, "trayAutostart"), autostart::installed(), autostart::enabled(), None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", i18n::t(&l, "trayQuit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &lock, &open, &overview, &ai, &sep, &auto, &sep2, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &lock, &open, &overview, &ai, &sep, &auto, &update, &sep2, &quit])?;
             *app.state::<AppState>().items.lock().unwrap() = Some(TrayItems {
                 autostart: auto.clone(),
                 toggle: toggle.clone(),
@@ -752,6 +782,7 @@ pub fn run() {
                 open: open.clone(),
                 overview: overview.clone(),
                 ai: ai.clone(),
+                update: update.clone(),
                 quit: quit.clone(),
             });
 
@@ -770,6 +801,14 @@ pub fn run() {
                         if let Some(e) = engine(app) {
                             e.set_lock(None);
                         }
+                    }
+                    // 检查更新：打开面板的设置，那里显示版本和进度；有新版就下载、装好自动重启
+                    "update" => {
+                        if let Some(e) = engine(app) {
+                            let _ = e.update(ultralinking_core::update::Want::Latest);
+                        }
+                        show_panel(app);
+                        let _ = app.emit("open-view", "update");
                     }
                     "open" | "overview" | "ai" => {
                         show_panel(app);

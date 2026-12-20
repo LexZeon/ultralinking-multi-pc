@@ -77,7 +77,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | update [status|latest|preview|build.N] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
     2
 }
 
@@ -358,6 +358,9 @@ pub fn main(args: &[String]) -> i32 {
             let out = rest.iter().position(|s| *s == "--out").and_then(|i| rest.get(i + 1)).map(|p| abs(p)).unwrap_or_default();
             live("logs", serde_json::json!({ "minutes": minutes, "out": out }))
         }
+        // ultralinking update [status|latest|preview|build.N]：本机版本和更新状态 / 去装新版（装好自动重启；别的电脑会跟上）
+        ["update"] | ["update", "status"] => live("update", serde_json::json!({ "want": "status" })),
+        ["update", want] => live("update", serde_json::json!({ "want": want })),
         ["bt-race", on @ ("on" | "off")] => live("btRace", serde_json::json!({ "on": *on == "on" })),
         ["pair", "preset", code, rest @ ..] => {
             let Some(dir) = config_dir() else { return 1 };

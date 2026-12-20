@@ -1,0 +1,80 @@
+# UltraLinking Multi PC self-update (written and started by the app; ASCII only on purpose).
+# Waits for the app to exit, backs up the install folder, runs the NSIS installer silently,
+# starts the new version and waits for it to report healthy (file "ok" = new tag).
+# No report in 90 s: restore the backup and start the old version again.
+param([int]$AppPid, [string]$Setup, [string]$Exe, [string]$Dir, [string]$Tag, [string]$Check = '1')
+$ErrorActionPreference = 'Continue'
+$log = Join-Path $Dir 'update.log'
+function Now { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+function L($m) { Add-Content -LiteralPath $log -Value ("{0} {1}" -f (Now), $m) -Encoding UTF8 }
+function Result($ok, $why) {
+  $j = @{ tag = $Tag; ok = $ok; reason = $why; t = (Now) } | ConvertTo-Json -Compress
+  Set-Content -LiteralPath (Join-Path $Dir 'result.json') -Value $j -Encoding UTF8
+  L "result ok=$ok reason=$why"
+}
+function Running { @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path -ieq $Exe) }) }
+function Stop-App { Running | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }
+function Launch {
+  if ((Running).Count -gt 0) { return }
+  try { Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe) } catch { L "launch failed: $_" }
+}
+
+L "start tag=$Tag pid=$AppPid setup=$Setup exe=$Exe check=$Check"
+$until = (Get-Date).AddSeconds(20)
+while ((Get-Process -Id $AppPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+Stop-Process -Id $AppPid -Force -ErrorAction SilentlyContinue
+Stop-App
+
+$inst = Split-Path $Exe
+$bak = Join-Path $Dir 'backup'
+Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue
+try {
+  Copy-Item -LiteralPath $inst -Destination $bak -Recurse -Force -ErrorAction Stop
+} catch {
+  L "backup failed: $_"
+  Result $false 'backup'
+  Launch
+  exit 1
+}
+
+$ok = $false
+$why = 'install'
+try {
+  $p = Start-Process -FilePath $Setup -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop
+  L "installer exit $($p.ExitCode)"
+  $ok = ($p.ExitCode -eq 0) -and (Test-Path -LiteralPath $Exe)
+} catch { L "installer failed: $_" }
+
+if ($ok) {
+  Remove-Item -LiteralPath (Join-Path $Dir 'ok') -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+  Launch
+  if ($Check -eq '1') {
+    $ok = $false
+    $why = 'noHealth'
+    $until = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $until) {
+      Start-Sleep -Seconds 1
+      $m = Get-Content -LiteralPath (Join-Path $Dir 'ok') -Raw -ErrorAction SilentlyContinue
+      if ($m -and $m.Trim() -eq $Tag) { $ok = $true; break }
+    }
+  }
+}
+
+if ($ok) {
+  Result $true 'ok'
+  Remove-Item -LiteralPath $Setup -Force -ErrorAction SilentlyContinue
+  exit 0
+}
+
+L "rolling back"
+Stop-App
+try {
+  Copy-Item -Path (Join-Path $bak '*') -Destination $inst -Recurse -Force -ErrorAction Stop
+  Result $false $why
+} catch {
+  L "restore failed: $_"
+  Result $false 'rollback'
+}
+Launch
+exit 1

@@ -32,6 +32,8 @@ jobs:
     env:
       # 标签用标签名；分支上的内测版用 v<版本>-build.<编号>（草稿，发布前不会真的建标签）
       REL_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.1.0-build.{0}', github.run_number) }}
+      # 程序从这个仓库自更新（分叉出去的版本从自己的仓库更新）
+      UL_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -87,8 +89,11 @@ jobs:
           REPO: ${{ github.repository }}
           KEEP: 5
         run: |
+          # 标成「最新」的那一版是各台电脑自动更新的目标（update.rs），不删
+          LATEST="$(gh api "repos/$REPO/releases/latest" --jq .id 2>/dev/null || true)"
           gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.tag_name | test("-build\\.[0-9]+$")) | "\(.tag_name | capture("-build\\.(?<n>[0-9]+)$").n) \(.id) \(.tag_name)"' \
             | sort -n -r | tail -n +$((KEEP + 1)) | while read -r n id tag; do
+              [ "$id" = "$LATEST" ] && continue
               echo "delete $tag"
               gh api -X DELETE "repos/$REPO/releases/$id" || true
               gh api -X DELETE "repos/$REPO/git/refs/tags/$tag" >/dev/null 2>&1 || true

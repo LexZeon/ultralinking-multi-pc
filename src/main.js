@@ -79,6 +79,16 @@ async function init() {
   const pk = $("pref-keep-awake");
   pk.checked = shared.keepAwake !== false;
   pk.addEventListener("change", () => api.setSharedPref("keepAwake", pk.checked));
+  // 自动更新（默认开，所有电脑共用）
+  const pu = $("pref-auto-update");
+  pu.checked = shared.autoUpdate !== false;
+  pu.addEventListener("change", () => api.setSharedPref("autoUpdate", pu.checked));
+  $("update-btn").addEventListener("click", async () => {
+    $("update-btn").disabled = true;
+    const r = await api.updateNow("latest");
+    if (r && !r.ok && r.error !== "busy") showToast(t("updateFailed", { why: updateWhy(r.error) }), 5000);
+    renderUpdate();
+  });
   const pl = $("pref-lock-together");
   pl.checked = shared.lockTogether === true;
   pl.addEventListener("change", () => api.setSharedPref("lockTogether", pl.checked));
@@ -225,7 +235,7 @@ function setupViews() {
     $(`tab-${next}`).focus();
   });
   window.addEventListener("hashchange", () => viewFromHash() && setView(viewFromHash(), false));
-  api.onOpenView((v) => (v === "ai" ? openAi() : VIEWS.includes(v) && setView(v)));
+  api.onOpenView((v) => (v === "ai" ? openAi() : v === "update" ? openSettings() : VIEWS.includes(v) && setView(v)));
   setView(viewFromHash() ?? "arrange", false, true);
 }
 
@@ -951,7 +961,7 @@ function deviceRow(d) {
   li.setAttribute("aria-selected", String(selected.has(d.id)));
   li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${usable(d) ? "on" : d.online ? "away" : ""}" title="${usable(d) ? t("online") : skipText(d)}"></span>`;
   li.querySelector(".dn").textContent = d.name;
-  li.title = d.name;
+  li.title = d.build ? `${d.name} · ${shortBuild(d.build)}` : d.name;
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
   // 走蓝牙：在线圆点换成同样绿色的蓝牙记号（不占地方）；局域网带蓝牙热备用只在提示里说
   if (usable(d) && d.link === "bluetooth") {
@@ -1507,6 +1517,7 @@ $("identify").addEventListener("click", () => {
 function openSettings() {
   $("settings-sheet").hidden = false;
   refreshAutostart();
+  renderUpdate();
   renderSwitchPrefs();
   $("settings-close").focus();
 }
@@ -1801,9 +1812,38 @@ function showCodeEntry(peer) {
 
 const PAIR_REASON = { wrongCode: "pairWrong", timeout: "pairTimeout", unreachable: "pairUnreachable", cancelled: "pairCancelled" };
 
+// —— 自更新：设置里显示每台的版本和本机的进度 ——
+const shortBuild = (tag) => (tag ?? "").replace(/^v0\.1\.0-/, "").replace(/^v/, "");
+const UPDATE_WHY = { offline: "updateOffline", noAsset: "updateNoAsset", checksum: "updateChecksum", size: "updateChecksum", notFound: "updateNotFound", noHealth: "updateNoHealth", sign: "updateSign", unsupported: "updateUnsupported" };
+const updateWhy = (e) => t(UPDATE_WHY[e] ?? "updateOther", { e });
+async function renderUpdate() {
+  if ($("settings-sheet").hidden) return;
+  const u = await api.updateStatus();
+  if (!u) return;
+  const busy = ["checking", "downloading", "ready", "installing"].includes(u.phase);
+  $("update-btn").disabled = busy;
+  let state = "";
+  if (u.phase === "checking") state = t("updateChecking");
+  else if (u.phase === "downloading") state = t("updateDownloading", { v: shortBuild(u.target), p: u.total ? Math.round((u.done / u.total) * 100) : 0 });
+  else if (u.phase === "ready") state = t(u.manual ? "updateInstalling" : "updateReady", { v: shortBuild(u.target) });
+  else if (u.phase === "installing") state = t("updateInstalling", { v: shortBuild(u.target) });
+  else if (u.phase === "upToDate") state = t("updateUpToDate");
+  else if (u.phase === "failed") state = updateWhy(u.error);
+  else if (u.last && u.last.ok === false && u.last.tag !== u.build) state = t("updateRolledBack", { v: shortBuild(u.last.tag) });
+  const others = devices.filter((d) => !d.local && d.build).map((d) => `${d.name} ${shortBuild(d.build)}`);
+  $("update-tip").textContent = [t("updateThis", { v: shortBuild(u.build) }), ...others, state].filter(Boolean).join(" · ");
+  if (u.phase === "downloading") setTimeout(renderUpdate, 1000);
+}
+
 async function onEngine(n) {
   switch (n.type) {
+    case "update":
+      return renderUpdate();
+    case "updateRestart":
+      return showToast(t("updateInstalling", { v: shortBuild(n.tag) }), 8000);
     case "devices":
+      await refreshDevices();
+      return renderUpdate();
     case "layout":
     case "perms":
       return refreshDevices();

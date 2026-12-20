@@ -141,6 +141,15 @@ export async function setSharedPref(key, value) {
   const p = await sharedPrefs();
   store.set("ul.prefs", JSON.stringify({ ...p, [key]: value }));
 }
+// 自更新：本机版本和状态；手点「检查更新」（want：latest / preview / 标签）
+export async function updateStatus() {
+  if (inTauri) return tauri.core.invoke("update_status");
+  return { build: "dev", phase: "idle", done: 0, total: 0, checkedAt: 0, manual: false };
+}
+export async function updateNow(want = "latest") {
+  if (inTauri) return tauri.core.invoke("update_now", { want });
+  return { ok: false, error: "unsupported" };
+}
 export function onPrefsChanged(cb) {
   if (inTauri) tauri.event.listen("prefs-changed", (e) => cb(e.payload ?? {}));
 }
