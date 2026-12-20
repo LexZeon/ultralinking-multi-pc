@@ -376,8 +376,10 @@ impl Updater {
                     }
                     Err((tag, e)) => {
                         log::warn!("更新失败（{tag:?}）：{e}");
+                        // 这一版的包坏了才 6 小时不试；还没编完（noAsset）、连不上这些过一会儿就好，30 分钟后再试
                         if let Some(t) = &tag {
-                            i.tried.insert(t.clone(), (crate::store::now_ms(), false));
+                            let bad = matches!(e.as_str(), "checksum" | "size" | "badJson");
+                            i.tried.insert(t.clone(), (crate::store::now_ms(), !bad));
                         }
                         i.status.phase = Phase::Failed;
                         i.status.error = Some(e);
