@@ -158,6 +158,7 @@ fn cursor_thread() -> mpsc::Sender<bool> {
             while let Ok(h) = rx.try_recv() {
                 hide = h; // 只做最后一次
             }
+            log::info!("系统光标{}", if hide { "换成透明（键鼠交出）" } else { "恢复" });
             unsafe {
                 if hide {
                     let and = [0xFFu8; 128];

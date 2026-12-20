@@ -13,7 +13,8 @@ impl Engine {
         // 重新接管时锁的状态由控制方随后再说（Lock 跟在 Enter 后面）
         self.lock_from = None;
         self.in_gate.reset();
-        log::info!("{peer} 开始控制本机（进来在 {x},{y}）");
+        let on: Option<String> = self.hub.usable_displays().iter().find(|d| d.contains(x, y)).map(|d| d.id.clone());
+        log::info!("{peer} 开始控制本机（进来在 {x},{y}，{}）", on.map(|d| format!("在 {d} 上")).unwrap_or_else(|| "不在能用的屏上".into()));
         if let Some(old) = self.set_controlled(Some(peer.to_string()), "enter") {
             if old != peer {
                 self.injector.release_all();

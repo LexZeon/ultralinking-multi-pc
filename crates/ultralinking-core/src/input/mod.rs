@@ -1051,6 +1051,11 @@ impl Injector {
         self.p.inject_move(x, y, x - ox, y - oy, self.buttons);
     }
 
+    /// 系统光标现在在哪（诊断用）
+    pub fn system_cursor(&self) -> (i32, i32) {
+        self.p.cursor()
+    }
+
     pub fn motion(&mut self, displays: &[Display], dx: f32, dy: f32) -> Option<Push> {
         if displays.is_empty() {
             return None;
@@ -1068,6 +1073,7 @@ impl Injector {
                 self.stats.lag_skips += 1;
             } else {
                 self.stats.resyncs += 1;
+                log::info!("被控光标按系统光标对齐：{:?} → ({sx}, {sy})", self.pos());
                 self.pos = (sx as f64, sy as f64);
                 self.recent.clear();
                 self.off_since = None;

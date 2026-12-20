@@ -1525,6 +1525,20 @@ impl Engine {
             let landing = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|d| d == peer || self.available(d));
             match landing {
                 Some(l) => {
+                    // 诊断：被控时从哪条边交回去、当时本机哪些屏算能用（12-18 ASUS→LexZeon 来回弹查不清就因为缺这行）
+                    let usable: Vec<&str> = displays.iter().map(|d| d.id.as_str()).collect();
+                    log::info!(
+                        "被控顶到 {} 的{:?}边（{}, {}）→ {} 的 {}；能用的屏 {:?}，系统光标 {:?}，对齐 {} 次",
+                        push.display,
+                        push.side,
+                        push.x,
+                        push.y,
+                        self.name_of(&l.dev),
+                        l.display,
+                        usable,
+                        self.injector.system_cursor(),
+                        self.injector.stats.resyncs
+                    );
                     // 拖着文件出去：本机这边的拖放先安全结束，文件清单随后交给控制方
                     let carry = self.drag_leaving_here();
                     self.send(peer, Msg::Leave { dev: l.dev, display: l.display, x: l.x, y: l.y });
