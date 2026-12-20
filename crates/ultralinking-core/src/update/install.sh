@@ -26,12 +26,17 @@ stop_app() {
   sleep 0.5
 }
 
+# Only one copy at a time (a stale lock older than 10 minutes is from a copy that died)
+LOCK="$DIR/lock"
+find "$LOCK" -maxdepth 0 -mmin +10 -exec rm -rf {} \; 2>/dev/null
+if ! mkdir "$LOCK" 2>/dev/null; then log "another update is running, exit"; exit 0; fi
+trap 'rm -rf "$LOCK"' EXIT
 log "start tag=$TAG pid=$APP_PID bundle=$BUNDLE check=$CHECK"
 for _ in $(seq 1 66); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.3; done
 kill -9 "$APP_PID" 2>/dev/null
 stop_app
 
-STAGE="$DIR/stage"
+STAGE="$DIR/stage.$$"
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 if ! tar -xzf "$ARCHIVE" -C "$STAGE" 2>>"$DIR/update.log"; then
   result false unpack; launch; exit 1

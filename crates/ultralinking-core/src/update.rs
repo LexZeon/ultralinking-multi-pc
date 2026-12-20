@@ -304,7 +304,7 @@ impl Updater {
     /// 自动：要不要去问这一版（失败过的 6 小时内不试、问过的 30 分钟内不重复）
     fn may_try(&self, want: &Want, now: u64) -> bool {
         let i = self.inner.lock().unwrap();
-        if i.busy || i.ready.is_some() {
+        if i.busy || i.ready.is_some() || i.status.phase == Phase::Installing {
             return false;
         }
         match want {
@@ -325,6 +325,9 @@ impl Updater {
         }
         {
             let mut i = self.inner.lock().unwrap();
+            if i.status.phase == Phase::Installing {
+                return Err("busy");
+            }
             if i.busy {
                 if manual {
                     i.status.manual = true;
@@ -430,7 +433,8 @@ impl Updater {
 
     /// 起安装脚本。返回后应用要马上退出（脚本等它退出才动文件；20 秒不退就强制结束）
     pub fn install(&self) -> Result<String, String> {
-        let ready = self.inner.lock().unwrap().ready.clone().ok_or("notReady")?;
+        // 只起一份安装脚本：拿走下好的包，同时来的第二次调用（手点 + 下载完的通知）拿不到
+        let ready = self.inner.lock().unwrap().ready.take().ok_or("notReady")?;
         let check = newer(&ready.tag, &self.build);
         let r = spawn_installer(&self.dir, &ready.file, &ready.tag, check);
         match &r {
@@ -441,7 +445,6 @@ impl Updater {
             Err(e) => {
                 log::warn!("更新：安装脚本起不来：{e}");
                 let mut i = self.inner.lock().unwrap();
-                i.ready = None;
                 i.tried.insert(ready.tag.clone(), (crate::store::now_ms(), false));
                 drop(i);
                 self.set(|s| {
@@ -750,6 +753,17 @@ mod tests {
         assert_eq!(verify(&f, &a), Err("checksum".into()));
         assert_eq!(fetch_json(&format!("https://api.github.com/repos/{}/releases/tags/v0.1.0-build.1", repo())).unwrap_err(), "notFound");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn installer_starts_only_once_per_download() {
+        let d = std::env::temp_dir().join(format!("ul-upd4-{}", std::process::id()));
+        let u = Updater::new(&d, "v0.1.0-build.225", Box::new(|| {}));
+        u.inner.lock().unwrap().ready = Some(Ready { tag: "v0.1.0-build.226".into(), file: d.join("x") });
+        // 第一次拿走下好的包（这台测试机上起不了脚本也算拿走了）；同时来的第二次拿不到
+        let _ = u.install();
+        assert_eq!(u.install(), Err("notReady".to_string()));
+        assert!(u.ready().is_none());
     }
 
     #[test]

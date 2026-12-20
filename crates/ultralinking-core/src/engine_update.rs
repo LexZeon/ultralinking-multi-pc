@@ -50,9 +50,13 @@ impl Engine {
             .cloned()
     }
 
-    /// 现在重启不打扰人：本机 1 分钟没人动键鼠，键鼠没交给别的电脑，也没被别的电脑操控、没在传文件
+    /// 现在重启不打扰人：没人在用这台电脑。
+    /// - 本机的键鼠 1 分钟没人动（系统闲置时间和钩子截到的键鼠取近的那个；本机键鼠正在操控别的电脑也算在动）
+    /// - 正操控本机的那台电脑上，人也停下了（它不再说「有人在用」）
+    /// 键鼠停在别的电脑上、或别的电脑的光标停在本机上，人走开了也算没人用：不然光标停在哪台，哪台就永远更新不了
     fn quiet_for_restart(&self) -> bool {
-        let idle = self.cfg.platform.idle_ms().unwrap_or(0) >= IDLE_BEFORE_RESTART_MS;
-        idle && matches!(self.focus, Focus::Local) && self.controlled_by.is_none()
+        let idle = self.power_idle() >= Duration::from_millis(IDLE_BEFORE_RESTART_MS);
+        let driven = self.controlled_by.as_deref().is_some_and(|c| self.power_peer_active(c));
+        idle && !driven
     }
 }

@@ -19,6 +19,11 @@ function Launch {
   try { Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe) } catch { L "launch failed: $_" }
 }
 
+# Only one copy at a time (a stale lock older than 10 minutes is from a copy that died)
+$lock = Join-Path $Dir 'lock'
+$old = Get-Item -LiteralPath $lock -ErrorAction SilentlyContinue
+if ($old -and $old.LastWriteTime -lt (Get-Date).AddMinutes(-10)) { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }
+try { $fs = [IO.File]::Open($lock, 'CreateNew', 'Write', 'None'); $fs.Close() } catch { L "another update is running, exit"; exit 0 }
 L "start tag=$Tag pid=$AppPid setup=$Setup exe=$Exe check=$Check"
 $until = (Get-Date).AddSeconds(20)
 while ((Get-Process -Id $AppPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
@@ -33,6 +38,7 @@ try {
 } catch {
   L "backup failed: $_"
   Result $false 'backup'
+  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
   Launch
   exit 1
 }
@@ -64,6 +70,7 @@ if ($ok) {
 if ($ok) {
   Result $true 'ok'
   Remove-Item -LiteralPath $Setup -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
   exit 0
 }
 
@@ -76,5 +83,6 @@ try {
   L "restore failed: $_"
   Result $false 'rollback'
 }
+Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
 Launch
 exit 1

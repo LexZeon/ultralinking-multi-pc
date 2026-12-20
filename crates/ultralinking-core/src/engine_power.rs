@@ -125,6 +125,16 @@ impl Engine {
         }
     }
 
+    /// 本机多久没人动键鼠（系统闲置时间和钩子截到的真键鼠取近的那个）
+    pub(super) fn power_idle(&self) -> Duration {
+        self.local_idle(self.cfg.platform.idle_ms())
+    }
+
+    /// 那台电脑上最近有人在用（它说过「有人在用」，还没过期）
+    pub(super) fn power_peer_active(&self, peer: &str) -> bool {
+        self.power.peer_active.get(peer).is_some_and(|t| t.elapsed() < HOLD_FOR)
+    }
+
     /// 本机锁着屏（上一次每秒检查的结果）
     pub(super) fn power_locked(&self) -> bool {
         self.power.locked

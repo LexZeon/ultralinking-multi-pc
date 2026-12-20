@@ -19,6 +19,9 @@ pub const FILES: &[&str] = &[
     "monitor-mine.json",
     "monitor-seen.json",
     "ddc-caps.json",
+    // 自更新：安装脚本的记录和上一次的结果（Mac 连不上远程会话时，更新为什么没成从这里看）
+    "update/update.log",
+    "update/result.json",
 ];
 
 /// 一台电脑最多传这么多（一条消息上限 8 MB，留余量）；超了先丢最旧的行
@@ -93,6 +96,9 @@ pub fn save(out: &Path, name: &str, id: &str, files: &[(String, String)]) -> std
         // 只认自己那份清单里的名字（对方发来什么名字都不能写到别处去）
         if !FILES.contains(&f.as_str()) {
             continue;
+        }
+        if let Some(p) = d.join(f).parent() {
+            std::fs::create_dir_all(p)?;
         }
         std::fs::write(d.join(f), text)?;
         saved.push(d.join(f).to_string_lossy().into_owned());
