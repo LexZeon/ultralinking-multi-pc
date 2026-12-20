@@ -166,6 +166,18 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             json!({ "ok": true, "status": h.status(), "cursor": [x, y], "edges": h.edges() })
         }
         "devices" => json!({ "ok": true, "devices": h.devices() }),
+        // 本机版本和自更新状态；want=latest / preview / 标签：去找新版，下好马上装（本软件会重启）
+        "update" => {
+            let want = s("want");
+            if want.is_empty() || want == "status" {
+                json!({ "ok": true, "update": h.update_status() })
+            } else {
+                match h.update(crate::update::Want::from_arg(&want)) {
+                    Ok(()) | Err("busy") => json!({ "ok": true, "update": h.update_status() }),
+                    Err(e) => json!({ "ok": false, "error": e, "update": h.update_status() }),
+                }
+            }
+        }
         // 本机正在发出的每一路画面：帧率、截屏/编码耗时、对方确认用时
         "stats" => json!({ "ok": true, "streams": crate::screen::stats() }),
         "found" => json!({ "ok": true, "found": h.found() }),

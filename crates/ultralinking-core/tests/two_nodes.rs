@@ -2453,3 +2453,34 @@ async fn logs_are_collected_from_every_connected_computer() {
     assert_eq!(std::fs::read_to_string(bd.join("ultralinking.log")).unwrap(), "9999999999999 INFO x new\n");
     assert!(!bd.join("identity.json").exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_computer_sees_which_version_the_others_run() {
+    let mk = |name: &'static str, build: &'static str, tag: &'static str| async move {
+        let dir = tmpdir(tag);
+        let v = Arc::new(Virtual::with_os(vec![disp(&format!("{name}1"), 1920, 1080, 0, 0, 1.0)], "windows"));
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let n2 = notes.clone();
+        // 测试里不去 GitHub：自动更新关掉
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prefs.json"), r#"{"autoUpdate":false}"#).unwrap();
+        let mut cfg = Config::new(dir.clone(), name.into(), v.clone(), Box::new(move |n| n2.lock().unwrap().push(n)));
+        cfg.port = 0;
+        cfg.beacon_port = 0;
+        cfg.mdns = false;
+        cfg.clipboard = false;
+        cfg.build = build.into();
+        let h = ultralinking_core::start(cfg).await.unwrap();
+        Node { h, v, notes, dir }
+    };
+    let a = mk("A", "v0.1.0-build.300", "build-a").await;
+    let b = mk("B", "v0.1.0-build.301", "build-b").await;
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    until("A 知道 B 的版本", || a.h.devices().iter().any(|d| d.id == bid && d.build.as_deref() == Some("v0.1.0-build.301"))).await;
+    until("B 知道 A 的版本", || b.h.devices().iter().any(|d| d.id == aid && d.build.as_deref() == Some("v0.1.0-build.300"))).await;
+    assert_eq!(a.h.devices().iter().find(|d| d.local).unwrap().build.as_deref(), Some("v0.1.0-build.300"));
+    // 自动更新关着：A 不去下载
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(matches!(a.h.update_status().phase, ultralinking_core::update::Phase::Idle), "{:?}", a.h.update_status());
+}

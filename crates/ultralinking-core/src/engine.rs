@@ -29,6 +29,8 @@ mod displays_impl;
 use displays_impl::*;
 #[path = "engine_handoff.rs"]
 mod handoff_impl;
+#[path = "engine_update.rs"]
+mod update_impl;
 
 use crate::proto::{Msg, SwitchMsg, VERSION_SWITCH, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
@@ -83,11 +85,13 @@ pub struct Config {
     /// 测试用：用内存里的剪贴板代替系统剪贴板
     #[doc(hidden)]
     pub clip_board: Option<crate::clipboard::Memory>,
+    /// 本机运行的发布版本（标签，如 v0.1.0-build.226）；自己编译的是 dev，不自动更新
+    pub build: String,
 }
 
 impl Config {
     pub fn new(dir: PathBuf, name: String, platform: Arc<dyn Platform>, notify: Box<dyn Fn(Notice) + Send + Sync>) -> Config {
-        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true, udp_announce: None, clip_board: None }
+        Config { dir, name, port: DEFAULT_PORT, beacon_port: discovery::BEACON_PORT, mdns: true, clipboard: true, platform, notify, control: true, control_home: false, screen: screen::native(), extra_perms: Arc::new(perms::NoExtra), bluetooth: true, udp_announce: None, clip_board: None, build: "dev".into() }
     }
 }
 
@@ -156,6 +160,10 @@ pub enum Notice {
     Transfer { id: u64, dev: String, name: String, label: String, done: u64, total: u64, state: crate::files::State, incoming: bool, reason: String },
     /// 截屏放进本机剪贴板：好了，或者为什么不行（offline / oldVersion / collabOff / permission / timeout …）
     Shot { dev: String, name: String, ok: bool, reason: String, w: u32, h: u32 },
+    /// 自更新的状态变了（面板读 Handle::update_status）
+    Update,
+    /// 新版已下好、安装脚本已起来：应用马上退出（脚本等它退出才换文件）
+    UpdateRestart { tag: String },
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -226,6 +234,9 @@ pub struct DeviceView {
     /// 在线但暂时不能用、光标跳过它：locked（锁屏）/ asleep（要睡了）/ noControl（没授权、钩子没装上）。离线看 online
     #[serde(skip_serializing_if = "Option::is_none")]
     pub absent: Option<&'static str>,
+    /// 这台运行的版本（发布标签）；旧版本没报、或离线时为 None
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 /// 接着但没启用的显示器
@@ -374,6 +385,8 @@ enum Cmd {
     Logs { since_ms: u64, out: std::path::PathBuf, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     LogsEnd(u64),
     LogsSend { peer: String, req: u64, files: Vec<(String, String)> },
+    /// 自更新状态变了（后台线程发来）：通知界面，下好了就看能不能装
+    UpdateTick,
     /// 总览：把文件放到那台电脑那块屏的 (nx, ny) 处
     DropFiles { dev: String, display: String, nx: f32, ny: f32, paths: Vec<PathBuf>, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     CancelXfer(u64),
@@ -390,9 +403,20 @@ pub struct Handle {
     shared: Arc<Mutex<Shared>>,
     platform: Arc<dyn Platform>,
     screen: Arc<dyn Screen>,
+    updater: Arc<crate::update::Updater>,
 }
 
 impl Handle {
+    /// 本机版本和自更新状态
+    pub fn update_status(&self) -> crate::update::Status {
+        self.updater.status()
+    }
+    /// 手点「更新」：去找新版（latest / preview / 指定标签），下好马上装（返回后在后台做，进度看 update_status）
+    pub fn update(&self, want: crate::update::Want) -> Result<(), &'static str> {
+        let r = self.updater.check(want, true);
+        self.cmd(Cmd::UpdateTick);
+        r
+    }
     fn cmd(&self, c: Cmd) {
         let _ = self.tx.send(Ev::Cmd(c));
     }
@@ -945,6 +969,11 @@ struct Engine {
     clipst: clip_impl::ClipState,
     epoch: Instant,
     discovery: Option<discovery::Discovery>,
+    /// 自更新（update.rs）；别的电脑报来的版本；下次自动看 GitHub 的时间；新版已报过「起来了」
+    updater: Arc<crate::update::Updater>,
+    peer_build: HashMap<String, String>,
+    update_next: Instant,
+    update_healthy: bool,
 
     /// 本机正在发出的画面：(观看方 id，本机 = "")，屏 id
     streams: HashMap<(String, String), Stream>,
@@ -1245,6 +1274,13 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let injector = Injector::new(cfg.platform.clone());
     let (platform, control, control_home, dir, scr) = (cfg.platform.clone(), cfg.control, cfg.control_home, cfg.dir.clone(), cfg.screen.clone());
+    let updater = {
+        let tx = ev_tx.clone();
+        crate::update::Updater::new(&cfg.dir, &cfg.build, Box::new(move || {
+            let _ = tx.send(Ev::Cmd(Cmd::UpdateTick));
+        }))
+    };
+    log::info!("版本 {}", cfg.build);
     let mut e = Engine {
         me,
         private: Arc::new(private),
@@ -1323,6 +1359,11 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         clipst: Default::default(),
         epoch: Instant::now(),
         discovery: None,
+        updater: updater.clone(),
+        peer_build: HashMap::new(),
+        // 开机 2 分钟后第一次看 GitHub（不和开机时的连接、显示器检测抢）
+        update_next: Instant::now() + Duration::from_secs(120),
+        update_healthy: false,
         streams: HashMap::new(),
         watching: HashMap::new(),
         view_ctl: None,
@@ -1419,7 +1460,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     e.my_perms = e.compute_perms();
     e.publish();
     tokio::spawn(e.run(ev_rx));
-    let h = Handle { tx: ev_tx, shared, platform, screen: scr };
+    let h = Handle { tx: ev_tx, shared, platform, screen: scr, updater };
     if control {
         if let Err(e) = crate::control::serve(h.clone(), &dir, control_home).await {
             log::warn!("本机控制接口没起来：{e}");
@@ -1930,6 +1971,7 @@ impl Engine {
                 v
             },
             absent: None,
+            build: Some(self.cfg.build.clone()),
         }];
         let mut peers: Vec<&PeerRecord> = self.trusted.values().collect();
         peers.sort_by_key(|p| p.paired_at);
@@ -1959,6 +2001,7 @@ impl Engine {
                 idle: Vec::new(),
                 known: self.peer_idle.get(&p.id).map(|v| v.iter().filter(|n| !p.displays.iter().any(|d| crate::geometry::same_monitor(&d.name, n))).cloned().collect()).unwrap_or_default(),
                 absent: None,
+                build: self.peer_build.get(&p.id).cloned(),
             });
         }
         let nums = self.numbers();
@@ -2317,6 +2360,10 @@ impl Engine {
     }
 
     fn tick(&mut self, n: u64) {
+        // 自更新：每 5 秒看一眼（报「起来了」、该不该看 GitHub、下好的能不能装）
+        if n.is_multiple_of(20) {
+            self.update_tick();
+        }
         let now = Instant::now();
         let t = Instant::now();
         self.agent_tick();
@@ -2519,6 +2566,10 @@ impl Engine {
             Cmd::LogsEnd(req) => self.logs_end(req),
             Cmd::LogsSend { peer, req, files } => {
                 self.send(&peer, Msg::Logs { req, files });
+            }
+            Cmd::UpdateTick => {
+                self.notify(Notice::Update);
+                self.update_tick();
             }
             Cmd::Lock(on) => self.set_lock(on.unwrap_or(!self.locked)),
             Cmd::DwellCheck => self.dwell_check(),
@@ -3037,6 +3088,9 @@ impl Engine {
         if conn.version >= crate::proto::VERSION_IDLE {
             let _ = conn.tx.send(self.idle_msg());
         }
+        if conn.version >= crate::proto::VERSION_BUILD {
+            let _ = conn.tx.send(Msg::Build(self.cfg.build.clone()));
+        }
         if conn.version >= crate::proto::VERSION_INPUTS && !self.my_inputs.is_empty() {
             let _ = conn.tx.send(self.my_inputs_msg());
         }
@@ -3234,6 +3288,14 @@ impl Engine {
                 });
             }
             Msg::Logs { req, files } => self.logs_got(&peer, req, files),
+            Msg::Build(tag) => {
+                if self.peer_build.get(&peer) != Some(&tag) {
+                    log::info!("{} 运行的版本：{tag}", self.name_of(&peer));
+                    self.peer_build.insert(peer.clone(), tag);
+                    self.notify(Notice::Devices);
+                    self.update_tick();
+                }
+            }
             Msg::WakeNow(name) => {
                 log::info!("{} 把 {name} 切到了可能是本机的那一路：再启用一次", self.name_of(&peer));
                 self.shared_mon.lock().unwrap().unwake(std::slice::from_ref(&name));
