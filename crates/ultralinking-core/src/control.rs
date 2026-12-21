@@ -233,7 +233,9 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             ok
         }
         "collab" => {
-            h.set_collab(a.get("on").and_then(Value::as_bool).unwrap_or(true));
+            let on = a.get("on").and_then(Value::as_bool).unwrap_or(true);
+            log::info!("命令行 / 助手要求协同模式{}", if on { "打开" } else { "关闭" });
+            h.set_collab(on);
             ok
         }
         "pair" => {

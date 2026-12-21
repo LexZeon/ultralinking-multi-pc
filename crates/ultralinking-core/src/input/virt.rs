@@ -60,6 +60,8 @@ pub struct Virtual {
     pub on_switch: Mutex<Vec<OnSwitch>>,
     /// 模拟前台有全屏程序（游戏）
     pub fullscreen: std::sync::atomic::AtomicBool,
+    /// 系统眼里按着的鼠标键（位图）；None = 系统说不知道（button_down 返回 None）
+    pub sys_buttons: Mutex<Option<u8>>,
     os: &'static str,
     /// 模拟系统光标比注入慢几拍：读到的是倒数第 N+1 次注入的位置
     pub cursor_lag: std::sync::atomic::AtomicUsize,
@@ -131,6 +133,7 @@ impl Virtual {
             display_events: std::sync::atomic::AtomicBool::new(true),
             sleep_cb: Mutex::default(),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
+            sys_buttons: Mutex::new(None),
             idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
             locked: std::sync::atomic::AtomicBool::new(false),
             awake: Arc::default(),
@@ -245,6 +248,9 @@ impl Platform for Virtual {
     }
     fn warp(&self, x: i32, y: i32) {
         self.set_cursor(x, y);
+    }
+    fn button_down(&self, b: u8) -> Option<bool> {
+        self.sys_buttons.lock().unwrap().map(|m| m & (1 << b) != 0)
     }
     fn edge_blocked(&self) -> bool {
         self.cursor_locked.load(std::sync::atomic::Ordering::Relaxed)

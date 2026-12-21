@@ -74,18 +74,20 @@ unsafe fn mouse_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if m.dwExtraInfo != MAGIC {
                 let msg = w as u32;
                 let hi = (m.mouseData >> 16) as u16;
+                // 别的程序用 SendInput 合成的（LLMHF_INJECTED / LLMHF_LOWER_IL_INJECTED），不是本机的人
+                let foreign = m.flags & 0x3 != 0;
                 let swallow = match msg {
                     WM_MOUSEMOVE => {
                         let (bx, by) = if hub.grabbed() { unpack(PARK.load(Ordering::Acquire)) } else { cursor_pos() };
                         hub.on_motion(m.pt.x, m.pt.y, (m.pt.x - bx) as f64, (m.pt.y - by) as f64)
                     }
-                    WM_LBUTTONDOWN => hub.on_button(0, true),
+                    WM_LBUTTONDOWN => hub.on_button_from(0, true, foreign),
                     WM_LBUTTONUP => hub.on_button(0, false),
-                    WM_RBUTTONDOWN => hub.on_button(1, true),
+                    WM_RBUTTONDOWN => hub.on_button_from(1, true, foreign),
                     WM_RBUTTONUP => hub.on_button(1, false),
-                    WM_MBUTTONDOWN => hub.on_button(2, true),
+                    WM_MBUTTONDOWN => hub.on_button_from(2, true, foreign),
                     WM_MBUTTONUP => hub.on_button(2, false),
-                    WM_XBUTTONDOWN => hub.on_button(if hi == 1 { 3 } else { 4 }, true),
+                    WM_XBUTTONDOWN => hub.on_button_from(if hi == 1 { 3 } else { 4 }, true, foreign),
                     WM_XBUTTONUP => hub.on_button(if hi == 1 { 3 } else { 4 }, false),
                     WM_MOUSEWHEEL => hub.on_wheel(0, hi as i16 as i32),
                     WM_MOUSEHWHEEL => hub.on_wheel(hi as i16 as i32, 0),
@@ -419,6 +421,22 @@ impl Platform for Win {
     fn fullscreen_at(&self, x: i32, y: i32) -> bool {
         // 只拦游戏：全屏的浏览器、视频、PPT 放映照常能从屏边切走
         fullscreen_at(x, y) && foreground_is_game()
+    }
+
+    fn button_down(&self, b: u8) -> Option<bool> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON;
+        // GetAsyncKeyState 按物理键报：左右键对调过（左手习惯）时逻辑左键 = 物理右键
+        let swap = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let vk = match (b, swap) {
+            (0, false) | (1, true) => 0x01,
+            (1, false) | (0, true) => 0x02,
+            (2, _) => 0x04,
+            (3, _) => 0x05,
+            (4, _) => 0x06,
+            _ => return None,
+        };
+        Some(unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0)
     }
 
     fn edge_blocked(&self) -> bool {

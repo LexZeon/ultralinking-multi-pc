@@ -119,6 +119,10 @@ pub trait Platform: Send + Sync + 'static {
     fn edge_blocked(&self) -> bool {
         false
     }
+    /// 系统眼里这个鼠标键（0 左 1 右 2 中 3/4 侧键，逻辑键）现在按着吗；不知道就 None
+    fn button_down(&self, _b: u8) -> Option<bool> {
+        None
+    }
     /// 能不能把屏从桌面上暂时摘掉（Windows：SetDisplayConfig；Mac：系统内部接口 CGSConfigureDisplayEnabled，找不到就只挡光标）
     fn can_detach(&self) -> bool {
         false
@@ -263,6 +267,10 @@ pub static LOCAL_MOVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// 键鼠交出期间，本机光标被系统重新跟鼠标关联（Mac）、动了，钩子已经当场冻住的次数：
 /// 这时键鼠照常只给别的电脑，不是本机的人在本机用，引擎不要因此收回
 pub static GRAB_DRIFTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 别的程序合成的点击（没当成本机的人点的）次数
+pub static FOREIGN_CLICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 记着按着、系统说已经松开而纠正过来的鼠标键次数
+pub static BUTTON_FIXES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 pub fn mono_ms() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
@@ -660,6 +668,8 @@ impl Hub {
     }
 
     fn begin_grab(&self, x: i32, y: i32, display: Option<&str>) -> bool {
+        // 交出去之前先对一下鼠标键：记错成「左键按着」会把这次当成拖着东西过边（就地松开、吞掉下一次松开、查拖放）
+        self.reconcile_buttons();
         if self.grabbed.swap(true, Ordering::AcqRel) {
             return false;
         }
@@ -838,6 +848,53 @@ impl Hub {
 
     pub fn on_button(&self, b: u8, down: bool) -> bool {
         self.on_press(BUTTON_BASE + b as u16, down, Captured::Button { b, down })
+    }
+
+    /// 别的程序合成的鼠标键（自动化工具、AI 的 computer use、远程控制软件），不是本机的人按的：
+    /// 照常记按键状态、照常交给系统或别的电脑，只是不算「本机的人在这里点了一下」——
+    /// 不然 12-21 LexZeon 上 computer use 每点一下，Mac Studio 和 True_Dragon 的键盘都被拉过去
+    pub fn on_button_from(&self, b: u8, down: bool, foreign: bool) -> bool {
+        if foreign && down && !self.grabbed() {
+            let code = BUTTON_BASE + b as u16;
+            let mut h = self.held.lock().unwrap();
+            h.down.insert(code);
+            h.swallow.remove(&code);
+            KEYS_SEEN.fetch_add(1, Ordering::Relaxed);
+            FOREIGN_CLICKS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.on_button(b, down)
+    }
+
+    /// 鼠标键的记录和系统对不上时以系统为准：记着按着、系统说早松开了（松开事件没经过钩子——
+    /// Windows 摘过慢钩子、别的钩子吞了）就当已经松开。只在本机用着键鼠时调（那时钩子不拦鼠标键，系统状态是准的）。
+    /// 返回纠正了几个
+    pub fn reconcile_buttons(&self) -> u32 {
+        if self.grabbed() {
+            return 0;
+        }
+        let mut h = self.held.lock().unwrap();
+        let mut fixed = 0;
+        for b in 0..5u8 {
+            let code = BUTTON_BASE + b as u16;
+            if h.down.contains(&code) && self.platform.button_down(b) == Some(false) {
+                h.down.remove(&code);
+                h.pass_up.remove(&code);
+                fixed += 1;
+            }
+        }
+        if fixed > 0 {
+            BUTTON_FIXES.fetch_add(fixed as u64, Ordering::Relaxed);
+        }
+        fixed
+    }
+
+    /// 本机记着按着的鼠标键（诊断用）
+    pub fn buttons_held(&self) -> Vec<u8> {
+        let h = self.held.lock().unwrap();
+        let mut v: Vec<u8> = (0..8u8).filter(|b| h.down.contains(&(BUTTON_BASE + *b as u16))).collect();
+        v.sort();
+        v
     }
 
     pub fn on_key(&self, hid: u16, down: bool) -> bool {
@@ -1135,6 +1192,11 @@ impl Injector {
         self.recent.push_back((x, y));
     }
 
+    /// 替别的电脑代按着的鼠标键（诊断用）
+    pub fn buttons_held(&self) -> Vec<u8> {
+        (0..8u8).filter(|b| self.buttons & (1 << b) != 0).collect()
+    }
+
     pub fn left_down(&self) -> bool {
         self.buttons & 1 != 0
     }
@@ -1274,6 +1336,51 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    /// 12-21：LexZeon 上 computer use 点一下，Mac Studio 和 True_Dragon 的键盘都被拉过去。
+    /// 别的程序合成的点击照常给系统，但不算本机的人点的；真鼠标点照常算
+    #[test]
+    fn synthetic_clicks_do_not_pull_the_keyboard() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        assert!(!hub.on_button_from(0, true, true));
+        assert!(!hub.on_button(0, false));
+        assert!(rx.try_recv().is_err(), "合成的点击不该发 LocalClick");
+        assert!(!hub.is_down(0));
+        assert!(!hub.on_button_from(0, true, false));
+        assert_eq!(rx.try_recv().unwrap(), Captured::LocalClick);
+        assert!(!hub.on_button(0, false));
+    }
+
+    /// 12-21 True_Dragon：左键松开没经过钩子，之后 33 秒每次过边都被当成「左键按着」。
+    /// 过边前以系统的按键状态为准；系统说不知道时照旧
+    #[test]
+    fn stale_left_button_is_corrected_before_crossing() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hub = Hub::new(v.clone(), tx);
+        hub.set_zones(vec![Zone { display: "main".into(), side: Side::Right, from: 0, to: 1080, at: 1919, target_dev: "mac".into(), via: vec![] }]);
+        hub.on_button(0, true);
+        let _ = rx.try_recv();
+        // 松开丢了：系统说早松开了
+        *v.sys_buttons.lock().unwrap() = Some(0);
+        assert!(hub.on_motion(1920, 500, 3.0, 0.0));
+        assert!(hub.grabbed());
+        assert!(!hub.is_down(0), "过边前该纠正成没按");
+        hub.release(Some((1900, 500)));
+        // 真按着拖过边：系统也说按着，照旧当拖着
+        let _ = rx.try_recv();
+        hub.on_button(0, true);
+        *v.sys_buttons.lock().unwrap() = Some(1);
+        assert!(hub.on_motion(1920, 600, 3.0, 0.0));
+        assert!(hub.is_down(0));
+        hub.release(Some((1900, 600)));
+        // 系统不知道：不动
+        *v.sys_buttons.lock().unwrap() = None;
+        assert!(hub.on_motion(1920, 700, 3.0, 0.0));
+        assert!(hub.is_down(0));
     }
 
     /// 连推两下：Windows 钩子报的坐标越过屏边几个像素，一直推着也只算一下

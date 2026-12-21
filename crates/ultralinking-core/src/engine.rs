@@ -440,6 +440,8 @@ impl Handle {
             "esc": crate::input::ESC_SEEN.load(Relaxed),
             "escMods": crate::input::ESC_MODS.load(Relaxed),
             "escWatch": crate::input::ESC_WATCH.load(Relaxed),
+            "foreignClicks": crate::input::FOREIGN_CLICKS.load(Relaxed),
+            "buttonFixes": crate::input::BUTTON_FIXES.load(Relaxed),
             "lastRaw": crate::input::LAST_RAW.iter().map(|v| format!("{:x}", v.load(Relaxed))).collect::<Vec<_>>(),
         }));
         s.edge = Some(serde_json::json!({
@@ -2929,6 +2931,14 @@ impl Engine {
 
     /// prompt：本机用户亲手开的才弹系统授权框；别的电脑同步过来的只检查，不弹框、不动系统设置
     fn set_collab(&mut self, on: bool, prompt: bool) {
+        // 关协同的那一刻按键状态也记下：本机记着按着的鼠标键、替别的电脑代按着的（查「关了以后点不动」用）
+        log::info!(
+            "协同模式{}（{}）；本机记着按着的鼠标键 {:?}，代按着的 {:?}",
+            if on { "打开" } else { "关闭" },
+            if prompt { "在本机改的" } else { "别的电脑同步过来" },
+            self.hub.buttons_held(),
+            self.injector.buttons_held()
+        );
         self.collab = on;
         self.mon.collab.store(on, std::sync::atomic::Ordering::Relaxed);
         if on {
