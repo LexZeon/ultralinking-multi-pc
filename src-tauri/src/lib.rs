@@ -139,6 +139,14 @@ fn relink_display(app: AppHandle, id: String) {
     }
 }
 
+/// 「刷新显示器」：所有电脑按现在的归属，把归自己的共享屏切过来、降分辨率再拉回
+#[tauri::command]
+fn refresh_monitors(app: AppHandle) {
+    if let Some(e) = engine(&app) {
+        e.refresh_monitors();
+    }
+}
+
 /// 接着但没启用的显示器：在本机启用（扩展到它们）
 #[tauri::command]
 fn enable_idle_monitors(app: AppHandle) {
@@ -668,6 +676,7 @@ pub fn run() {
             forget_device,
             enable_idle_monitors,
             relink_display,
+            refresh_monitors,
             take_control,
             set_lock,
             open_permission_settings,

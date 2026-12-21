@@ -358,6 +358,8 @@ enum Cmd {
     SwitchedHere(String),
     /// 用户在面板上点了「重新点亮」
     RelinkNow(String),
+    /// 「刷新显示器」：本机做，也让别的电脑一起做
+    RefreshMonitors,
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -457,6 +459,10 @@ impl Handle {
     /// 黑屏了：让本机这块屏降一档分辨率再升回，重新协商一次（面板「重新点亮」；只读时不做）
     pub fn relink_display(&self, id: &str) {
         self.cmd(Cmd::RelinkNow(id.into()))
+    }
+    /// 「刷新显示器」：所有电脑按现在的归属，把归自己的共享屏切到自己那一路，再降一档分辨率拉回（只读时不做）
+    pub fn refresh_monitors(&self) {
+        self.cmd(Cmd::RefreshMonitors)
     }
     /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
@@ -2707,6 +2713,14 @@ impl Engine {
             Cmd::Looked => self.on_looked(),
             Cmd::SwitchedHere(id) => self.relink_switched(&id),
             Cmd::RelinkNow(id) => self.relink_now(&id),
+            Cmd::RefreshMonitors => {
+                for &cid in self.sessions.values() {
+                    if let Some(c) = self.conns.get(&cid).filter(|c| c.version >= crate::proto::VERSION_REFRESH) {
+                        let _ = c.tx.send(Msg::RefreshMonitors);
+                    }
+                }
+                self.refresh_monitors("local");
+            }
             Cmd::DisplaysChanged => self.on_displays_changed(),
             Cmd::DisplaysRead(real, by, ms, idle) => self.on_displays_read(real, by, ms, idle),
             Cmd::EnableIdle(only) => {
@@ -3300,6 +3314,10 @@ impl Engine {
                 });
             }
             Msg::Logs { req, files } => self.logs_got(&peer, req, files),
+            Msg::RefreshMonitors => {
+                let by = self.name_of(&peer);
+                self.refresh_monitors(&by);
+            }
             Msg::Build(tag) => {
                 if self.peer_build.get(&peer) != Some(&tag) {
                     log::info!("{} 运行的版本：{tag}", self.name_of(&peer));

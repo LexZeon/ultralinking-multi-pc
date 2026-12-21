@@ -2484,3 +2484,22 @@ async fn each_computer_sees_which_version_the_others_run() {
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert!(matches!(a.h.update_status().phase, ultralinking_core::update::Phase::Idle), "{:?}", a.h.update_status());
 }
+
+/// 「刷新显示器」在一台按，连着的每台都按自己的归属做一遍（只读时谁都不动）
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_monitors_reaches_every_computer() {
+    let a = node("A", tmpdir("refresh-a"), vec![disp("A1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("refresh-b"), vec![disp("B1", 1920, 1080, 0, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    let bid = b.h.status().id;
+    until("连上", || online(&a, &bid)).await;
+    let refreshed = |n: &Node| std::fs::read_to_string(n.dir.join("display-log.jsonl")).unwrap_or_default().lines().filter(|l| l.contains("\"kind\":\"refresh\"")).count();
+    a.h.refresh_monitors();
+    until("两台都刷新了", || refreshed(&a) == 1 && refreshed(&b) == 1).await;
+    // 只读：按了也不做
+    a.h.set_pref("monitorControl", serde_json::json!("read"));
+    until("B 也是只读", || b.h.prefs()["monitorControl"] == "read").await;
+    a.h.refresh_monitors();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!((refreshed(&a), refreshed(&b)), (1, 1));
+}

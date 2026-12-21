@@ -220,6 +220,14 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             }
             _ => json!({ "ok": false, "error": "pref" }),
         },
+        // 「刷新显示器」：各台按现在的归属把自己的共享屏切过来、降分辨率再拉回（只读时不做）
+        "refreshMonitors" => {
+            if h.prefs().get("monitorControl").and_then(Value::as_str) == Some("read") {
+                return json!({ "ok": false, "error": "readOnly" });
+            }
+            h.refresh_monitors();
+            ok
+        }
         "btRace" => {
             h.set_bt_race(a.get("on").and_then(Value::as_bool).unwrap_or(true));
             ok

@@ -390,6 +390,7 @@ pub fn main(args: &[String]) -> i32 {
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
         ["keep-awake", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "keepAwake", "value": *on == "on" })),
+        ["monitors", "refresh"] => live("refreshMonitors", serde_json::json!({})),
         ["monitors", m @ ("read" | "write")] => live("setPref", serde_json::json!({ "key": "monitorControl", "value": *m })),
         ["lock-together", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "lockTogether", "value": *on == "on" })),
         ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),

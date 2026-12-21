@@ -94,6 +94,19 @@ async function init() {
   pl.addEventListener("change", () => api.setSharedPref("lockTogether", pl.checked));
   // 显示器操控：只读 / 读写（默认读写，所有电脑共用）
   setMonMode(shared.monitorControl);
+  // 刷新显示器：主页工具栏上，只读时灰掉
+  $("refresh-mon").addEventListener("click", async () => {
+    const b = $("refresh-mon");
+    b.disabled = true;
+    b.classList.add("spin");
+    await api.refreshMonitors();
+    showToast(t("refreshMonitorsDone"), 4000);
+    // 切输入 + 降分辨率再拉回大约要 8 秒，这期间别重复按
+    setTimeout(() => {
+      b.classList.remove("spin");
+      b.disabled = monMode === "read";
+    }, 8000);
+  });
   for (const b of document.querySelectorAll("#mon-mode button"))
     b.addEventListener("click", () => {
       setMonMode(b.dataset.mode);
@@ -1280,6 +1293,8 @@ function setMonMode(m) {
   const box = $("mon-mode");
   box.classList.toggle("read", monMode === "read");
   for (const b of box.querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.mode === monMode));
+  const rb = $("refresh-mon");
+  if (rb && !rb.classList.contains("spin")) rb.disabled = monMode === "read";
   try {
     renderShared();
   } catch {

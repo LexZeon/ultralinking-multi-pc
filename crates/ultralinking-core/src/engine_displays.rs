@@ -520,6 +520,43 @@ impl Engine {
         });
     }
 
+    /// 「刷新显示器」（面板主页的按钮，或别的电脑上按的）：照软件现在显示的归属，
+    /// 归本机、启用着的共享屏先切到本机这一路，再降一档分辨率拉回（重新协商）。不归本机的不碰：那台自己会做。
+    /// 归本机却摘着的屏重算一遍（该接回就接回，接回后照常切输入、重新协商）。只读时什么都不做
+    pub(super) fn refresh_monitors(&self, by: &str) {
+        if !self.monitor_write() {
+            log::info!("刷新显示器（{by}）：只读，不动");
+            return;
+        }
+        let plan = self.plan.lock().unwrap().clone();
+        let active: HashSet<String> = self.real.iter().map(|d| d.id.clone()).collect();
+        let ids = refresh_targets(&plan, &self.me.id, &active);
+        log::info!("刷新显示器（{by}）：本机要刷新的 {ids:?}");
+        display_log(&self.cfg.dir, serde_json::json!({ "kind": "refresh", "by": by, "ids": ids }));
+        self.refresh_zones();
+        if !self.cfg.platform.can_relink() {
+            return;
+        }
+        for id in ids {
+            let (p, dir, inputs) = (self.cfg.platform.clone(), self.cfg.dir.clone(), self.parked.inputs.clone());
+            let sh = self.parked.shared_links.lock().unwrap().contains(&id);
+            let busy = self.parked.busy.clone();
+            std::thread::spawn(move || {
+                if busy.load(std::sync::atomic::Ordering::Acquire) {
+                    log::info!("刷新显示器 {id}：正在摘接屏，跳过");
+                    return;
+                }
+                let mut e = inputs.lock().unwrap().get(&id).copied().unwrap_or_default();
+                let switched = switch_here(&*p, &id, &mut e, sh);
+                let ok = p.relink_display(&id);
+                std::thread::sleep(Duration::from_secs(3));
+                let after = p.ddc_input(&id);
+                log::info!("刷新显示器 {id}：切输入 {switched:?}，重新协商 {ok}，之后读到 {after:?}");
+                display_log(&dir, serde_json::json!({ "kind": "relink", "display": id, "ok": ok, "after": after, "switched": switched == Some(true), "by": "refresh" }));
+            });
+        }
+    }
+
     /// 显示器刚切到本机（本软件切的，或读出从别人那一路变成本机）：过一会儿重新协商一次
     pub(super) fn relink_switched(&self, id: &str) {
         if self.monitor_write() && self.collab && self.cfg.platform.can_relink() {
@@ -1793,6 +1830,19 @@ pub(super) fn find_aliases(parked: &[Display], real: &[Display]) -> HashMap<Stri
     out
 }
 
+/// 「刷新显示器」时本机要处理的屏：归本机的共享显示器在本机启用着的那一份
+pub(super) fn refresh_targets(plan: &crate::shared::Plan, me: &str, active: &HashSet<String>) -> Vec<String> {
+    let mut v: Vec<String> = plan
+        .monitors
+        .iter()
+        .filter(|m| m.owner.dev() == Some(me))
+        .flat_map(|m| m.copies.iter().filter(|(d, i)| d == me && active.contains(i)).map(|(_, i)| i.clone()))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// 归本机的共享屏启用后多久看它回不回话
 pub(super) const RELINK_AFTER: Duration = Duration::from_secs(6);
 /// 显示器刚切到本机后多久重新协商（等它切稳）
@@ -2085,5 +2135,34 @@ mod rekey_tests {
         assert!(!inp.contains_key("@ASUS PA279"));
         drop(inp);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::shared::{Monitor, Owner, Plan};
+
+    /// 刷新只动归本机、本机启用着的那份；归别人的、归属不明的、本机摘着的都不碰
+    #[test]
+    fn refresh_touches_only_my_active_copies() {
+        let m = |name: &str, owner: Owner, copies: &[(&str, &str)]| Monitor { name: name.into(), copies: copies.iter().map(|(d, i)| (d.to_string(), i.to_string())).collect(), owner, why: "test" };
+        let plan = Plan {
+            monitors: vec![
+                m("ASUS", Owner::Sure("lz".into()), &[("lz", "DISPLAY2"), ("mac", "5"), ("td", "DISPLAY5")]),
+                m("AW", Owner::Sure("mac".into()), &[("mac", "3"), ("lz", "DISPLAY3")]),
+                m("Dell", Owner::Unknown, &[("lz", "DISPLAY4"), ("td", "DISPLAY6")]),
+                m("LG", Owner::Likely("lz".into()), &[("lz", "DISPLAY7"), ("td", "DISPLAY8")]),
+            ],
+            ..Default::default()
+        };
+        let active: HashSet<String> = ["DISPLAY2", "DISPLAY3", "DISPLAY4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(refresh_targets(&plan, "lz", &active), vec!["DISPLAY2".to_string()]);
+        // 摘着（不在启用的屏里）就不刷新，交给重算去接回
+        assert!(refresh_targets(&plan, "lz", &HashSet::new()).is_empty());
+        let mut all = active.clone();
+        all.insert("DISPLAY7".into());
+        assert_eq!(refresh_targets(&plan, "lz", &all), vec!["DISPLAY2".to_string(), "DISPLAY7".to_string()]);
+        assert!(refresh_targets(&plan, "td", &["DISPLAY5".to_string()].into()).is_empty());
     }
 }

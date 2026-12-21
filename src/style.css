@@ -138,6 +138,12 @@ body.live-on .live-hint-off, body:not(.live-on) .live-hint-on { display: none; }
 .mon-mode .seg button[aria-checked="true"] { background: var(--accent); color: #fff; }
 .mon-mode .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .mon-mode.read .seg button[aria-checked="true"] { background: var(--orange, #ff9f0a); }
+.refresh-mon { display: flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; font-weight: 600; border: 0; border-radius: 9px; padding: 5px 12px; margin-right: 14px; background: var(--accent); color: #fff; cursor: pointer; }
+.refresh-mon:hover { filter: brightness(1.08); }
+.refresh-mon:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.refresh-mon:disabled { opacity: .45; cursor: default; filter: none; }
+.refresh-mon.spin svg { animation: refresh-spin .8s linear infinite; }
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
 
 /* —— 展厅 —— */
 .stage {
