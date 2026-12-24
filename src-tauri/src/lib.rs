@@ -727,7 +727,9 @@ pub fn run() {
                     let entry = format!("--- {secs} v{} thread {thread}\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"));
                     let mut old = std::fs::read_to_string(&file).unwrap_or_default();
                     if old.len() > 64 * 1024 {
-                        old = old[old.len() - 32 * 1024..].to_string();
+                        // 从整行开始留：正好切在一个汉字中间的话，这里会再出错，软件就直接退出了
+                        let cut = old.bytes().skip(old.len() - 32 * 1024).position(|b| b == b'\n').map_or(old.len(), |i| old.len() - 32 * 1024 + i + 1);
+                        old = old[cut..].to_string();
                     }
                     let _ = std::fs::create_dir_all(file.parent().unwrap_or(std::path::Path::new(".")));
                     let _ = std::fs::write(&file, old + &entry);

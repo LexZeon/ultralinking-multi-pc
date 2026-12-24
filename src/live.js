@@ -45,7 +45,12 @@ export function init(c) {
   // 被拒绝的（对方没开协同、没给权限）隔一会儿再试，那边改好了这边自己就出来了
   setInterval(() => {
     if (!enabled) return; // 实时画面关着：什么都不做
-    for (const tl of tiles.values()) if (tl.err && tl.err !== "offline" && Date.now() - tl.errAt > 8000) (tl.err = null), (tl.want = null);
+    for (const [k, tl] of tiles) {
+      if (!tl.err || (tl.err === "offline" ? !tl.online : Date.now() - tl.errAt <= 8000)) continue;
+      tl.err = tl.want = null;
+      // 大图开着的那块由看屏界面自己要画面
+      if (viewer.open && viewer.key === k) (viewer.want = null), requestViewer();
+    }
     sync();
   }, 4000);
 }
@@ -174,7 +179,10 @@ async function onFrame(head, blob) {
     tl.cursor = head.cursor;
     if (tl.err) (tl.err = null), showErr(tl);
     paintTile(tl);
-    if (viewer.open && viewer.key === keyOf(head.dev, head.display)) drawViewer();
+    if (viewer.open && viewer.key === keyOf(head.dev, head.display)) {
+      if (viewer.err) setViewerMsg(""); // 画面回来了
+      drawViewer();
+    }
   } else if (bmp) bmp.close?.();
   api.frameAck(head.dev, head.display); // 画完再确认：对方据此发下一帧，慢了自动降帧
 }
@@ -217,7 +225,7 @@ export function onEngine(n) {
         tl.want = null;
         showErr(tl);
       }
-      if (viewer.open && viewer.key === keyOf(n.dev, n.display)) setViewerMsg(t(ERR_TEXT[n.reason] ?? "liveErr", { name: deviceName(n.dev) }));
+      if (viewer.open && viewer.key === keyOf(n.dev, n.display)) setViewerMsg(t(ERR_TEXT[n.reason] ?? "liveErr", { name: deviceName(n.dev) }), true);
       return;
     }
     case "viewEnded":
@@ -346,7 +354,7 @@ export async function open(r) {
   }
   setViewerMsg("");
   const tl = tiles.get(viewer.key);
-  if (tl?.err) setViewerMsg(t(ERR_TEXT[tl.err] ?? "liveErr", { name: d.name }));
+  if (tl?.err) setViewerMsg(t(ERR_TEXT[tl.err] ?? "liveErr", { name: d.name }), true);
   if (tl) (tl.err = null), (tl.want = null);
   // 默认先「查看」：鼠标一进画面就发过去容易误操作；点过「操作」以后记住这个选择
   setMode(d.local ? "look" : store.get("ul.viewMode") === "operate" ? "operate" : "look");
@@ -379,7 +387,9 @@ function setMode(m) {
   drawViewer();
 }
 
-function setViewerMsg(text) {
+// err：看不到画面的原因，画面一来就收起
+function setViewerMsg(text, err = false) {
+  viewer.err = err;
   $("v-msg").textContent = text;
   $("v-msg").hidden = !text;
 }
@@ -647,11 +657,24 @@ function onKey(e) {
     flushPoint([0.5, 0.5]);
   }
   api.viewInput(viewer.dev, { type: "key", hid, down });
+  // Mac 上按着 ⌘ 时，浏览器不报别的键的松开：⌘ 一松就把它们都松掉，不然对方那边一直按着
+  if (!down && (hid === 0xe3 || hid === 0xe7)) {
+    for (const h of [...held]) {
+      if (h >= 0xe0) continue;
+      held.delete(h);
+      api.viewInput(viewer.dev, { type: "key", hid: h, down: false });
+    }
+  }
 }
 
 // 离开操作（切到查看、关掉、窗口失去焦点）：松开所有键，对方收回自己的键鼠
 function endOperate() {
   held.clear();
+  // 还没发出去的位置、还按着的鼠标键都作废：不然松手那一下又会把那台接管过来
+  cancelAnimationFrame(pendingFrame);
+  pendingFrame = 0;
+  pending = null;
+  if (drag?.op) drag = null;
   if (viewer.operating && viewer.dev) api.viewInput(viewer.dev, { type: "end" });
   viewer.operating = false;
 }

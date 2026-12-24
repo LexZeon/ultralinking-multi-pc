@@ -134,10 +134,23 @@ async function init() {
   }).observe(stage);
 }
 
+// 手上正在改（拖屏、调大小、给分组起名）：这时重画会把手里的东西换掉、把改到一半的样子存出去。
+// 先记着有通知来过，改完再读
+let holding = false; // 正在拖屏或调大小
+let refreshLater = false;
+const editing = () => holding || !!document.querySelector(".group-input");
+function editDone() {
+  if (!refreshLater || editing()) return;
+  refreshLater = false;
+  refreshDevices();
+}
+
 // 面板没有未保存的改动时，重新读一遍布局（命令行或别的地方可能改过）
 async function reloadIfClean() {
-  if (key() !== saved || saveTimer || stage.querySelector(".dragging")) return;
+  const dirty = () => key() !== saved || saveTimer || editing();
+  if (dirty()) return;
   const stored = await api.loadLayout();
+  if (dirty()) return; // 读的这一会儿里用户动了手
   const next = mergeLayout(stored, devices);
   const nextGroups = loadGroups(stored);
   const nextDisabled = new Set(stored?.links?.disabled ?? []);
@@ -766,6 +779,7 @@ function startDrag(e, r) {
   stage.classList.add("dragging-any");
   const target = e.currentTarget;
   target.setPointerCapture(e.pointerId);
+  holding = true;
   const start = { px: e.clientX, py: e.clientY, pos: group.map((g) => ({ x: g.x, y: g.y })) };
   let movedAny = false;
   const move = (ev) => {
@@ -788,11 +802,13 @@ function startDrag(e, r) {
     target.removeEventListener("pointerup", up);
     target.removeEventListener("pointercancel", up);
     stage.classList.remove("dragging-any");
+    holding = false;
     guides = [];
     gEls.forEach((el) => el.classList.remove("dragging"));
     if (!movedAny) {
       // 只是点了一下：不重建元素，否则双击的第二下会落到新元素上，双击就失效了
       renderSide();
+      editDone();
       return;
     }
     // 松手时没贴着任何屏，就贴到最近的边上
@@ -809,6 +825,7 @@ function startDrag(e, r) {
     buildOverlays();
     place();
     renderSide();
+    editDone();
   };
   target.addEventListener("pointermove", move);
   target.addEventListener("pointerup", up);
@@ -826,6 +843,7 @@ function startResize(e, r) {
   const el = els.get(r.id);
   const target = e.currentTarget;
   target.setPointerCapture(e.pointerId);
+  holding = true;
   el.classList.add("resizing");
   const move = (ev) => {
     const dx = (ev.clientX - start.px) / view.scale;
@@ -842,10 +860,12 @@ function startResize(e, r) {
     target.removeEventListener("pointerup", up);
     target.removeEventListener("pointercancel", up);
     el.classList.remove("resizing");
+    holding = false;
     const others = rects.filter((x) => x !== r);
     if (others.some((o) => overlaps(r, o))) shift([r], snapGroup([r], others));
     build();
     renderSide();
+    editDone();
   };
   target.addEventListener("pointermove", move);
   target.addEventListener("pointerup", up);
@@ -909,9 +929,13 @@ function renameGroup(g, nameEl) {
   nameEl.replaceWith(input);
   input.focus();
   input.select();
+  let closed = false; // 按 Esc 后输入框被拿掉，还会再来一次 blur：只算第一次
   const done = (ok) => {
+    if (closed) return;
+    closed = true;
     if (ok && input.value.trim()) g.name = input.value.trim();
     render();
+    editDone();
   };
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") done(true);
@@ -1464,9 +1488,9 @@ function autosave() {
   lastSnap = snapshot();
   saved = key();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    await api.saveLayout(layoutJson());
+  saveTimer = setTimeout(() => {
     saveTimer = 0;
+    api.saveLayout(layoutJson());
   }, 250);
 }
 
@@ -1684,6 +1708,7 @@ async function setupLang() {
       renderSwitchPrefs();
     }
     if (typeof p.keepAwake === "boolean") $("pref-keep-awake").checked = p.keepAwake;
+    if (typeof p.autoUpdate === "boolean") $("pref-auto-update").checked = p.autoUpdate;
     if (typeof p.lockTogether === "boolean") $("pref-lock-together").checked = p.lockTogether;
     if (typeof p.monitorControl === "string") setMonMode(p.monitorControl);
   });
@@ -1695,7 +1720,12 @@ let pairPeer = null; // 正在配对的电脑名（本机发起）
 function setupPairing() {
   $("add-btn").addEventListener("click", openAdd);
   $("add-close").addEventListener("click", closeAdd);
-  $("add-sheet").addEventListener("pointerdown", (e) => e.target === $("add-sheet") && closeAdd());
+  $("add-sheet").addEventListener("pointerdown", (e) => {
+    if (e.target !== $("add-sheet")) return;
+    // 正等着输入配对码：点旁边关掉 = 取消，对方屏幕上的码也要收起来
+    if (!$("add-code").hidden) api.pairCancel();
+    closeAdd();
+  });
   $("code-cancel").addEventListener("click", () => (api.pairCancel(), closeAdd()));
   const input = $("code-input");
   input.addEventListener("input", () => {
@@ -1896,12 +1926,13 @@ async function onEngine(n) {
         renderNearby();
         return showPlaced(n.peer);
       }
+      renderNearby(); // 没配上：「连接」按钮要能再点
       if (n.reason === "cancelled" && $("add-sheet").hidden) return;
       if (!$("add-code").hidden && n.reason === "wrongCode") {
         // 码只能试一次：回到列表重新发起
         $("code-error").textContent = t("pairWrong");
         $("code-error").hidden = false;
-        setTimeout(openAdd, 1600);
+        setTimeout(() => !$("add-sheet").hidden && openAdd(), 1600);
         return;
       }
       closeAdd();
@@ -2017,8 +2048,13 @@ function openWelcome() {
 
 // 电脑列表或排列变了（新配对、上下线、别的电脑改了排列）
 async function refreshDevices() {
+  if (editing()) return void (refreshLater = true);
   await flushSave();
   const next = await api.listDevices();
+  const stored = await api.loadLayout();
+  // 读的这一会儿里用户动了手：读到的是改之前的，等改完（或存完）再读
+  if (editing()) return void (refreshLater = true);
+  if (saveTimer) return refreshDevices();
   const changedSet = next.map((d) => d.id).join() !== devices.map((d) => d.id).join();
   const sameGeo = JSON.stringify(next.map((d) => d.displays)) === JSON.stringify(devices.map((d) => d.displays));
   if (key() === saved || changedSet || !sameGeo) {
@@ -2026,7 +2062,6 @@ async function refreshDevices() {
     const clean = key() === saved;
     const keep = clean ? null : positionsOf(rects);
     devices = next;
-    const stored = await api.loadLayout();
     if (clean) {
       groups = loadGroups(stored);
       disabled = new Set(stored?.links?.disabled ?? []);
