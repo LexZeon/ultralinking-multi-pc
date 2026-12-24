@@ -89,7 +89,11 @@ pub fn start(me: Beacon, beacon_port: u16, use_mdns: bool, tx: UnboundedSender<S
                 let mut buf = vec![0u8; 2048];
                 let mut replied: std::collections::HashMap<SocketAddr, std::time::Instant> = Default::default();
                 loop {
-                    let Ok((n, from)) = s2.recv_from(&mut buf).await else { continue };
+                    let Ok((n, from)) = s2.recv_from(&mut buf).await else {
+                        // 网卡刚断开之类：歇一下再收，不然会空转占满一个核
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
                     let Some(body) = buf[..n].strip_prefix(MAGIC) else { continue };
                     let Ok(b) = serde_json::from_slice::<Beacon>(body) else { continue };
                     if b.id == my_id {

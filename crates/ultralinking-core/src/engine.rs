@@ -1205,11 +1205,10 @@ fn displays_brief(d: &[Display]) -> Vec<String> {
     d.iter().map(|d| format!("{} {} {}x{}@{},{}", d.id, d.name, d.width, d.height, d.x, d.y)).collect()
 }
 
-/// 先写临时文件再改名：写到一半断电或崩溃，原文件还是完整的
+/// 存一份 JSON，写坏了还有上一份（见 [`crate::store::write_file`]）
 fn write_atomic(path: &std::path::Path, data: &[u8]) {
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, data).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    if let Err(e) = crate::store::write_file(path, data) {
+        log::warn!("存不了 {}：{e}", path.display());
     }
 }
 
@@ -1245,9 +1244,18 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let (ev_tx, ev_rx) = unbounded_channel();
     let accept_tx = ev_tx.clone();
     tokio::spawn(async move {
-        while let Ok((s, _)) = listener.accept().await {
-            if accept_tx.send(Ev::Accepted(Wire::Tcp(s))).is_err() {
-                break;
+        loop {
+            match listener.accept().await {
+                Ok((s, _)) => {
+                    if accept_tx.send(Ev::Accepted(Wire::Tcp(s))).is_err() {
+                        break;
+                    }
+                }
+                // 一次接受失败（对方刚连上就断、句柄暂时用完）不能停：停了别的电脑就再也连不进来，直到重启软件
+                Err(e) => {
+                    log::warn!("接受连接出错，接着等：{e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
             }
         }
     });
@@ -1268,10 +1276,10 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let layout = store.layout().unwrap_or(serde_json::Value::Null);
     let rev = layout.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
     let settings: serde_json::Value =
-        std::fs::read_to_string(cfg.dir.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        crate::store::read_json(&cfg.dir.join("settings.json")).unwrap_or_default();
     let collab = settings.get("collab").and_then(|v| v.as_bool()).unwrap_or(false);
     let collab_rev = settings.get("collabRev").and_then(|v| v.as_u64()).unwrap_or(0);
-    let read_json = |f: &str| std::fs::read(cfg.dir.join(f)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let read_json = |f: &str| crate::store::read_json::<serde_json::Value>(&cfg.dir.join(f));
     let prefs = read_json("prefs.json").filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
     let forgotten: HashMap<String, u64> = read_json("forgotten.json").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let trusted = store.peers().into_iter().map(|p| (p.id.clone(), p)).collect();
@@ -2306,6 +2314,16 @@ impl Engine {
         }
     }
 
+    /// 不再信任这台电脑：两条路都断。先丢备用的，不然 close 会让备用顶上来，忘掉的电脑照样连着、照样能操控本机
+    fn drop_peer(&mut self, peer: &str) {
+        if let Some(sb) = self.standby.remove(peer) {
+            self.conns.remove(&sb);
+        }
+        if let Some(c) = self.sessions.get(peer).copied() {
+            self.close(c);
+        }
+    }
+
     fn lost_peer(&mut self, peer: &str) {
         if self.dark.remove(peer).is_some_and(|d| !d.is_empty()) {
             self.refresh_zones();
@@ -2389,13 +2407,15 @@ impl Engine {
         // 断线检测和测延迟
         if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
-            let dead: Vec<u64> = self.conns.iter().filter(|(_, c)| now - c.last_rx > DEAD_AFTER).map(|(&id, _)| id).collect();
+            // 配对用的连接不算：在等人去看码、输码，几秒没消息很正常（它有自己的时限 PAIR_TTL）
+            let dead: Vec<u64> = self.conns.iter().filter(|(_, c)| !c.pair && now - c.last_rx > DEAD_AFTER).map(|(&id, _)| id).collect();
             for id in dead {
                 log::info!("连接 {id} 超时");
                 self.close(id);
             }
             for (&cid, c) in &self.conns {
-                if self.sessions.get(&c.peer) == Some(&cid) || self.standby.get(&c.peer) == Some(&cid) {
+                // 配对连接也发：旧版本的对方 3.5 秒收不到东西就会把它关掉
+                if c.pair || self.sessions.get(&c.peer) == Some(&cid) || self.standby.get(&c.peer) == Some(&cid) {
                     let _ = c.tx.send(Msg::Ping { t });
                 }
             }
@@ -2684,9 +2704,7 @@ impl Engine {
                 self.share_peers();
                 if self.trusted.remove(&id).is_some() {
                     self.save_peers();
-                    if let Some(c) = self.sessions.get(&id).copied() {
-                        self.close(c);
-                    }
+                    self.drop_peer(&id);
                     self.notify(Notice::Devices);
                 }
             }
@@ -2882,9 +2900,7 @@ impl Engine {
             }
             if self.trusted.get(&id).is_some_and(|p| p.paired_at < t) {
                 self.trusted.remove(&id);
-                if let Some(c) = self.sessions.get(&id).copied() {
-                    self.close(c);
-                }
+                self.drop_peer(&id);
                 changed = true;
             }
         }
@@ -4173,8 +4189,14 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
             }
             let alt = batch.iter().any(|m| matches!(m, Msg::MvAlt { .. }));
             for m in batch.drain(..) {
-                if w.queue(&m).is_err() {
-                    break 'run;
+                match w.queue(&m) {
+                    Ok(()) => {}
+                    // 只丢这一条，连接不断。发一条对方会忽略的顶替它：两边数的消息数要一致，不然 UDP 先到的位移会一直被扣着
+                    Err(e) if e == net::TOO_BIG => {
+                        log::warn!("有一条消息超过上限，没发");
+                        let _ = w.queue(&Msg::FileErr { reason: "tooBig".into() });
+                    }
+                    Err(_) => break 'run,
                 }
             }
             if w.flush().await.is_err() {

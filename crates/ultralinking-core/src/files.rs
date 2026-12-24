@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 /// 一次最多拖多少项（文件夹展开后）
 const MAX_ITEMS: usize = 20_000;
@@ -526,7 +526,9 @@ async fn fetch_one(r: &mut net::LinkReader, w: &mut net::LinkWriter, id: u64, id
         Ok(Err(e)) => return Err(Fetch::Net(e)),
         Err(_) => return Err(Fetch::Net("timeout".into())),
     }
-    let mut f = tokio::fs::OpenOptions::new().create(true).append(true).open(part).await.map_err(|e| Fetch::Fatal(e.to_string()))?;
+    // 按位置写，不用追加：同一个文件可能刚被取消又重新取（两份下载短暂重叠），追加会把同一块写两遍、文件就坏了
+    let mut f = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(part).await.map_err(|e| Fetch::Fatal(e.to_string()))?;
+    f.seek(std::io::SeekFrom::Start(have)).await.map_err(|e| Fetch::Fatal(e.to_string()))?;
     let mut got = have;
     while got < size {
         if cancel.load(Ordering::Acquire) {

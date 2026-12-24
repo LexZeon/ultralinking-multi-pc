@@ -610,6 +610,19 @@ impl Engine {
         }
     }
 
+    /// 截图没截成：「在看哪些屏」还原成截图之前的样子。不还原的话，那台重连后会一直给本机发没人看的画面，它的屏上也一直亮着「正被看」
+    fn unwatch_shot(&mut self, p: &PendingShot) {
+        let key = (p.dev.clone(), p.display.clone());
+        match &p.prior {
+            Some(w) => {
+                self.watching.insert(key, w.clone());
+            }
+            None => {
+                self.watching.remove(&key);
+            }
+        }
+    }
+
     /// 对方拒绝看屏（没开协同、Mac 没给屏幕录制……）：在等的截图也失败
     pub(super) fn agent_watch_denied(&mut self, peer: &str, display: &str, reason: &str) -> bool {
         let mut hit = false;
@@ -623,10 +636,11 @@ impl Engine {
                     _ => "",
                 };
                 agent::log(&self.cfg.dir, json!({ "t": now_ms(), "act": "screenshot", "dev": peer, "name": self.name_of(peer), "ok": false, "error": reason }));
-                let _ = p.reply.send(err(reason, hint));
                 hit = true;
-                if let Some(w) = p.prior {
-                    self.watching.insert((peer.to_string(), display.to_string()), w);
+                let gui = p.prior.is_some();
+                self.unwatch_shot(&p);
+                let _ = p.reply.send(err(reason, hint));
+                if gui {
                     return false; // 界面那一路也要知道
                 }
             } else {
@@ -797,6 +811,7 @@ impl Engine {
         while i < self.agent.shots.len() {
             if self.agent.shots[i].dev == peer {
                 let p = self.agent.shots.remove(i);
+                self.unwatch_shot(&p);
                 let _ = p.reply.send(err("offline", "the computer went offline"));
             } else {
                 i += 1;

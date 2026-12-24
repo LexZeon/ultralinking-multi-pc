@@ -48,7 +48,16 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
     }
     let dir = dir.to_path_buf();
     tokio::spawn(async move {
-        while let Ok((s, peer)) = l.accept().await {
+        loop {
+            let (s, peer) = match l.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    // 偶尔一次出错不能停，不然命令行和助手要等软件重启才连得上
+                    log::warn!("本机控制接口接受连接出错：{e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
             if !peer.ip().is_loopback() {
                 continue;
             }

@@ -308,7 +308,9 @@ fn package(ctx: &ClipCtx, c: Content, sum: u64) -> ClipData {
 }
 
 /// 走蓝牙时只发放得下的部分（蓝牙每秒只有几十 KB）
-fn for_bluetooth(mut d: ClipData) -> Option<ClipData> {
+/// 返回（要发的，记在 clip_known 里的指纹）：删减过就用另一个指纹，换回局域网后同一份内容还会完整送一次
+fn for_bluetooth(mut d: ClipData) -> Option<(ClipData, u64)> {
+    let before = d.clone();
     d.offer = None;
     d.files = false;
     let rich = d.html.as_ref().map_or(0, String::len) + d.rtf.as_ref().map_or(0, String::len) + d.png.as_ref().map_or(0, Vec::len);
@@ -321,7 +323,10 @@ fn for_bluetooth(mut d: ClipData) -> Option<ClipData> {
     if text > BT_CLIP_MAX {
         d.text = None;
     }
-    (d.text.is_some() || d.png.is_some() || d.html.is_some() || d.rtf.is_some()).then_some(d)
+    (d.text.is_some() || d.png.is_some() || d.html.is_some() || d.rtf.is_some()).then(|| {
+        let mark = if d == before { d.sum } else { !d.sum };
+        (d, mark)
+    })
 }
 
 /// 正在取的剪贴板内容（同一时间只取最新的一份）
@@ -384,18 +389,22 @@ impl Engine {
             }
             return;
         }
-        if self.clip_known.get(&peer) == Some(&d.sum) {
+        let full = d.sum;
+        if self.clip_known.get(&peer) == Some(&full) {
             return;
         }
-        let sum = d.sum;
-        let d = if self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
+        let (d, sum) = if self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
             match for_bluetooth(d) {
-                Some(d) => d,
+                Some(v) => v,
                 None => return,
             }
         } else {
-            d
+            (d, full)
         };
+        // 走蓝牙时这份删减过的已经送过
+        if self.clip_known.get(&peer) == Some(&sum) {
+            return;
+        }
         if d.text.is_none() && d.html.is_none() && d.rtf.is_none() && d.png.is_none() && d.offer.is_none() {
             return;
         }
@@ -823,7 +832,10 @@ mod tests {
     #[test]
     fn bluetooth_gets_only_what_fits() {
         let d = ClipData { sum: 1, text: Some("x".into()), png: Some(vec![0; 100_000]), offer: Some(DragOffer { id: 1, src: "a".into(), port: 1, items: vec![] }), files: true, ..Default::default() };
-        let b = for_bluetooth(d).unwrap();
+        let (b, mark) = for_bluetooth(d).unwrap();
+        assert_ne!(mark, 1, "删减过的不能记成整份送过了");
+        let whole = ClipData { sum: 5, text: Some("x".into()), ..Default::default() };
+        assert_eq!(for_bluetooth(whole.clone()), Some((whole, 5)));
         assert!(b.png.is_none() && b.offer.is_none() && !b.files);
         assert_eq!(b.text.as_deref(), Some("x"));
         let only_files = ClipData { sum: 1, offer: Some(DragOffer { id: 1, src: "a".into(), port: 1, items: vec![] }), files: true, ..Default::default() };
