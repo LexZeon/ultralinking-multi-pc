@@ -390,7 +390,7 @@ impl Engine {
 
     pub(super) fn release_local(&mut self, warp: Option<(i32, i32)>, why: &'static str) {
         if let Focus::Remote { peer, .. } = &self.focus {
-            log::info!("键鼠从 {peer} 收回本机（落在 {warp:?}，左键{}）", if self.hub.is_down(0) { "按着" } else { "没按" });
+            log::info!("键鼠从 {peer} 收回本机（落在 {warp:?}，左键{}，按着的鼠标键 {:?}）", if self.hub.is_down(0) { "按着" } else { "没按" }, self.hub.buttons_held());
         }
         self.kb_back();
         if matches!(self.focus, Focus::Local) {
@@ -420,7 +420,7 @@ impl Engine {
             }
             return;
         }
-        log::info!("键鼠交给 {peer}（从 {exit:?} 出去，左键{}）", if self.hub.is_down(0) { "按着" } else { "没按" });
+        log::info!("键鼠交给 {peer}（从 {exit:?} 出去，左键{}，按着的鼠标键 {:?}）", if self.hub.is_down(0) { "按着" } else { "没按" }, self.hub.buttons_held());
         self.set_focus(Focus::Remote { peer: peer.clone(), exit, since: Instant::now(), park: None }, why);
         if self.locked && self.peer_has(&peer, VERSION_SWITCH) {
             self.send(&peer, Msg::Switch(SwitchMsg::Lock(true)));

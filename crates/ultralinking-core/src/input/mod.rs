@@ -1043,7 +1043,17 @@ pub struct Injector {
     off_since: Option<Instant>,
     /// 本机真鼠标上次动的时刻（平时就是 LOCAL_MOVE_MS；测试里各用各的）
     local_move: &'static std::sync::atomic::AtomicU64,
+    /// 替别的电脑按着的键记在这个文件里（按着时有、全松开就删）：程序被强杀、崩溃、更新时被结束，
+    /// 下次启动照着它补发松开，不然系统一直以为那个键按着（12-24 True_Dragon 右键一直按着，左键、触控板都点不了）
+    held_file: Option<std::path::PathBuf>,
     pub stats: InjectStats,
+}
+
+/// 记在文件里的「替别的电脑按着的键」
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+pub struct HeldRecord {
+    pub buttons: u8,
+    pub keys: Vec<u16>,
 }
 
 /// 被控方注入统计：`status.inject`，看抽搐是不是光标被拽回
@@ -1083,8 +1093,52 @@ impl Injector {
             recent: std::collections::VecDeque::with_capacity(RECENT),
             off_since: None,
             local_move: &LOCAL_MOVE_MS,
+            held_file: None,
             stats: InjectStats::default(),
         }
+    }
+
+    /// 用这个文件记按着的键。上次没松开就退出了（文件还在）：先补发松开，返回补松了哪些
+    pub fn use_held_file(&mut self, path: std::path::PathBuf) -> Option<HeldRecord> {
+        let left = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<HeldRecord>(&b).ok());
+        let _ = std::fs::remove_file(&path);
+        self.held_file = Some(path);
+        let rec = left.filter(|r| r.buttons != 0 || !r.keys.is_empty())?;
+        let empty = HashSet::new();
+        for &k in &rec.keys {
+            self.p.inject_key(k, false, &empty);
+        }
+        let (x, y) = self.pos();
+        for b in 0..8 {
+            if rec.buttons & (1 << b) != 0 {
+                self.p.inject_button(b, false, x, y);
+            }
+        }
+        Some(rec)
+    }
+
+    /// 按着的键从无到有、从有到无时更新文件（一次点击写两次，平时不写）
+    fn note_held(&self, was_empty: bool) {
+        let Some(path) = &self.held_file else { return };
+        let empty = self.buttons == 0 && self.keys.is_empty();
+        if empty == was_empty {
+            if !empty {
+                // 一直按着、又多按了一个：也记上
+                let _ = std::fs::write(path, serde_json::to_vec(&self.held_record()).unwrap_or_default());
+            }
+            return;
+        }
+        if empty {
+            let _ = std::fs::remove_file(path);
+        } else {
+            let _ = std::fs::write(path, serde_json::to_vec(&self.held_record()).unwrap_or_default());
+        }
+    }
+
+    fn held_record(&self) -> HeldRecord {
+        let mut keys: Vec<u16> = self.keys.iter().copied().collect();
+        keys.sort();
+        HeldRecord { buttons: self.buttons, keys }
     }
 
     pub fn pos(&self) -> (i32, i32) {
@@ -1214,6 +1268,8 @@ impl Injector {
     }
 
     pub fn button(&mut self, b: u8, down: bool) {
+        let was_empty = self.buttons == 0 && self.keys.is_empty();
+        let before = self.buttons;
         if b < 8 {
             if down {
                 self.buttons |= 1 << b;
@@ -1223,6 +1279,9 @@ impl Injector {
         }
         let (x, y) = self.pos();
         self.p.inject_button(b, down, x, y);
+        if self.buttons != before {
+            self.note_held(was_empty);
+        }
     }
 
     pub fn wheel(&mut self, dx: i32, dy: i32) {
@@ -1237,20 +1296,30 @@ impl Injector {
     }
 
     pub fn key(&mut self, hid: u16, down: bool) {
-        if down {
-            self.keys.insert(hid);
+        let was_empty = self.buttons == 0 && self.keys.is_empty();
+        let changed = if down {
+            self.keys.insert(hid)
         } else if !self.keys.remove(&hid) {
             return; // 没按下过的键不发松开
-        }
+        } else {
+            true
+        };
         self.p.inject_key(hid, down, &self.keys);
+        if changed {
+            self.note_held(was_empty);
+        }
     }
 
     /// 控制结束或断线：把还按着的键和鼠标键都松开，避免卡键
     pub fn release_all(&mut self) {
         let keys: Vec<u16> = self.keys.iter().copied().collect();
+        let was_empty = self.buttons == 0 && keys.is_empty();
         for k in keys {
             self.keys.remove(&k);
             self.p.inject_key(k, false, &self.keys);
+        }
+        if !was_empty && self.buttons == 0 {
+            self.note_held(false);
         }
         for b in 0..8 {
             if self.buttons & (1 << b) != 0 {
@@ -1336,6 +1405,38 @@ mod tests {
         hub.release(Some((1910, 500)));
         assert!(!hub.grabbed());
         assert_eq!(v.cursor(), (1910, 500));
+    }
+
+    /// 被控时程序被强杀 / 崩溃 / 更新时被结束：替别的电脑按着的键记在文件里，下次启动补发松开
+    #[test]
+    fn keys_held_for_another_computer_are_released_after_a_crash() {
+        let dir = std::env::temp_dir().join(format!("ulpc-held-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("injected-held.json");
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let mut inj = Injector::new(v.clone());
+        assert!(inj.use_held_file(f.clone()).is_none());
+        inj.button(1, true);
+        assert!(f.exists(), "按着右键时要记下");
+        inj.button(1, false);
+        assert!(!f.exists(), "全松开就删掉");
+        inj.button(1, true);
+        inj.key(keymap::L_SHIFT, true);
+        drop(inj); // 被强杀：没机会 release_all
+        let v2 = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let mut inj2 = Injector::new(v2.clone());
+        let r = inj2.use_held_file(f.clone()).expect("上次有没松开的");
+        assert_eq!(r.buttons, 0b10);
+        assert_eq!(r.keys, vec![keymap::L_SHIFT]);
+        let log: Vec<Injected> = v2.log();
+        assert!(log.contains(&Injected::Button { b: 1, down: false }), "{log:?}");
+        assert!(log.iter().any(|e| matches!(e, Injected::Key { hid, down: false } if *hid == keymap::L_SHIFT)), "{log:?}");
+        assert!(!f.exists());
+        // 正常结束（release_all）也会删掉
+        inj2.button(0, true);
+        inj2.release_all();
+        assert!(!f.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 12-21：LexZeon 上 computer use 点一下，Mac Studio 和 True_Dragon 的键盘都被拉过去。

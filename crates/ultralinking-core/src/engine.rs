@@ -1280,7 +1280,10 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     let shared_mon = crate::shared::Tracker::default();
 
     let shared = Arc::new(Mutex::new(Shared::default()));
-    let injector = Injector::new(cfg.platform.clone());
+    let mut injector = Injector::new(cfg.platform.clone());
+    if let Some(r) = injector.use_held_file(cfg.dir.join("injected-held.json")) {
+        log::warn!("上次退出时还替别的电脑按着键（鼠标键 {:#04b}，键盘 {:?}）：已补发松开", r.buttons, r.keys);
+    }
     let (platform, control, control_home, dir, scr) = (cfg.platform.clone(), cfg.control, cfg.control_home, cfg.dir.clone(), cfg.screen.clone());
     let updater = {
         let tx = ev_tx.clone();
