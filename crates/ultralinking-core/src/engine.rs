@@ -2603,6 +2603,9 @@ impl Engine {
                 self.notify(Notice::LocalPref { key: "gameEdge".into(), value: serde_json::Value::Bool(on) });
             }
             Cmd::SetPref(k, v) => {
+                if self.prefs.get(&k) != Some(&v) {
+                    log::info!("设置在本机改了：{k}={v}");
+                }
                 let rev = now_ms().max(self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0) + 1);
                 if let Some(o) = self.prefs.as_object_mut() {
                     o.insert(k, v);
@@ -3262,6 +3265,14 @@ impl Engine {
                 if rev > mine {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
                         if v.is_object() {
+                            // 哪几项设置被别的电脑改了（查「为什么变成只读」之类）
+                            let changed: Vec<String> = v
+                                .as_object()
+                                .map(|o| o.iter().filter(|(k, val)| *k != "rev" && self.prefs.get(*k) != Some(*val)).map(|(k, val)| format!("{k}={val}")).collect())
+                                .unwrap_or_default();
+                            if !changed.is_empty() {
+                                log::info!("设置跟着 {} 改了：{}", self.name_of(&peer), changed.join("，"));
+                            }
                             self.prefs = v;
                             self.save_prefs();
                             self.apply_switch();

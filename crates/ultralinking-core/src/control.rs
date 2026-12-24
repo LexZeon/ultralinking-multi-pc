@@ -211,6 +211,7 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             }
             // 显示器操控：write 读写（默认，谁后操作归谁）/ read 只读（只看只显示，什么都不动）。所有电脑共用
             ("monitorControl", Some(v @ Value::String(m))) if m == "read" || m == "write" => {
+                log::info!("命令行 / 助手要求显示器操控改成 {m}");
                 h.set_pref("monitorControl", v.clone());
                 ok
             }

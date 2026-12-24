@@ -891,15 +891,6 @@ impl Engine {
         if write {
             let hold: HashSet<String> = plan.mine.iter().filter(|(_, w, _)| *w != crate::shared::Want::Use).map(|(id, _, _)| id.clone()).collect();
             self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &plan.auto, &claimed, &hold, plan.user, &self.ev_tx);
-        } else if !parked.is_empty() && !self.parked.busy() {
-            // 只读：软件不再摘接，可它以前摘下的屏也就没人接回了（12-24 ASUS 归 Mac，却一直摘在 Mac 上，显示不了 Mac）。
-            // 先把软件自己摘下的屏原样还给系统（不切显示器输入、不改分辨率），之后才是完全不动
-            let mut ids: Vec<&String> = parked.iter().collect();
-            ids.sort();
-            log::info!("只读模式：把软件以前摘下的屏还给系统 {ids:?}（不切输入）");
-            display_log(&self.cfg.dir, serde_json::json!({ "kind": "readOnlyRestore", "ids": ids }));
-            let none = HashSet::new();
-            self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &none, &none, &none, &parked, true, &self.ev_tx);
         }
         // 接回了却没出现的屏：到下次再试的时刻再算一次
         if let Some(t) = self.parked.unshown.lock().unwrap().next.filter(|t| *t > Instant::now()) {
