@@ -891,6 +891,15 @@ impl Engine {
         if write {
             let hold: HashSet<String> = plan.mine.iter().filter(|(_, w, _)| *w != crate::shared::Want::Use).map(|(id, _, _)| id.clone()).collect();
             self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &away_now, &plan.auto, &claimed, &hold, plan.user, &self.ev_tx);
+        } else if !parked.is_empty() && !self.parked.busy() {
+            // 只读：软件不再摘接，可它以前摘下的屏也就没人接回了（12-24 ASUS 归 Mac，却一直摘在 Mac 上，显示不了 Mac）。
+            // 先把软件自己摘下的屏原样还给系统（不切显示器输入、不改分辨率），之后才是完全不动
+            let mut ids: Vec<&String> = parked.iter().collect();
+            ids.sort();
+            log::info!("只读模式：把软件以前摘下的屏还给系统 {ids:?}（不切输入）");
+            display_log(&self.cfg.dir, serde_json::json!({ "kind": "readOnlyRestore", "ids": ids }));
+            let none = HashSet::new();
+            self.parked.sync(&self.cfg.platform, &self.real, &self.cfg.dir, &none, &none, &none, &parked, true, &self.ev_tx);
         }
         // 接回了却没出现的屏：到下次再试的时刻再算一次
         if let Some(t) = self.parked.unshown.lock().unwrap().next.filter(|t| *t > Instant::now()) {
@@ -1412,7 +1421,16 @@ impl Inputs {
         if shared && !self.sure {
             return (None, None);
         }
-        let fits = |c: u16| link.is_none() || crate::monitor::link_of_code(crate::monitor::active_code(link, c)).is_none_or(|l| Some(l) == link);
+        let fits = |c: u16| {
+            let Some(mine) = link else { return true };
+            let a = crate::monitor::active_code(link, c);
+            // 两个字节的原样读数，高字节是「问它的那一路」：那一路不是本机这类接口，就是别的电脑读到的
+            // （12-24 True_Dragon 走 DP 接 ASUS，「本机这一路」却记着 0x1111 = 走 HDMI 那台读到的，切屏时把自己的 DP 当成了别的电脑）
+            if a == c && c > 0xFF && crate::monitor::link_of_code(c >> 8).is_some_and(|l| l != mine) {
+                return false;
+            }
+            crate::monitor::link_of_code(a).is_none_or(|l| l == mine)
+        };
         (self.here.filter(|&c| fits(c)), self.away)
     }
 }
@@ -1737,7 +1755,7 @@ impl Parked {
                     }
                     // 只在读数能确证的时候记：明明在显示本机 → 本机这一路；明明不是本机 → 别的电脑那一路。拿不准不记
                     // 已经确证过另一个「本机这一路」：同类接口出现了两个编码，说明还有别的电脑用这类接口，读数不能再当确证
-                    Some(c) if e.sure && e.here.is_some_and(|h| h != c) && crate::monitor::verdict(link, Some(c), None, None, sh) == Some(true) => {
+                    Some(c) if e.sure && here.is_some_and(|h| h != c) && crate::monitor::verdict(link, Some(c), None, None, sh) == Some(true) => {
                         log::info!("摘屏 {}：读到 {c:02X}，和记下的本机这一路 {:02X?} 是同类接口：不改记下的，当成别的电脑那一路", d.id, e.here);
                         e.away = Some(c);
                     }
@@ -2164,5 +2182,25 @@ mod refresh_tests {
         all.insert("DISPLAY7".into());
         assert_eq!(refresh_targets(&plan, "lz", &all), vec!["DISPLAY2".to_string(), "DISPLAY7".to_string()]);
         assert!(refresh_targets(&plan, "td", &["DISPLAY5".to_string()].into()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod inputs_tests {
+    use super::Inputs;
+    use crate::monitor::Link;
+
+    /// 12-24 True_Dragon：走 DP 接 ASUS，「本机这一路」却记着 0x1111（走 HDMI 那台读到的原样值），
+    /// 摘屏时读到自己的 DP（0x0F）反倒当成了别的电脑那一路。和本机接口对不上的原样读数不能当本机这一路
+    #[test]
+    fn a_reading_taken_over_another_kind_of_port_is_not_mine() {
+        let e = Inputs { here: Some(0x1111), away: Some(15), sure: true };
+        assert_eq!(e.usable(Some(Link::Dp), false).0, None);
+        assert_eq!(e.usable(Some(Link::Hdmi), false).0, Some(0x1111), "HDMI 接的那台照用");
+        let dp = Inputs { here: Some(0x0F0F), away: None, sure: true };
+        assert_eq!(dp.usable(Some(Link::Dp), false).0, Some(0x0F0F));
+        let plain = Inputs { here: Some(15), away: Some(17), sure: true };
+        assert_eq!(plain.usable(Some(Link::Dp), false).0, Some(15));
+        assert_eq!(plain.usable(None, false).0, Some(15));
     }
 }

@@ -775,6 +775,14 @@ async fn away_display_switches_monitor_input() {
     until("读写：照标记摘掉", || a.v.displays().len() == 1 && now() == Some(0x0F)).await;
     let saved = std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap();
     assert!(saved.contains("\"here\":17") && saved.contains("\"away\":15"), "{saved}");
+    // 6. 摘着的时候改成只读：软件以前摘下的屏还给系统，但不切输入、不改分辨率（12-24 ASUS 一直摘在 Mac 上）
+    let relinks_before = relinks();
+    a.h.set_pref("monitorControl", serde_json::json!("read"));
+    until("只读：摘下的屏还给系统", || a.v.displays().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(now(), Some(0x0F), "只读还屏时不切输入");
+    assert_eq!(relinks(), relinks_before, "只读还屏时不改分辨率");
+    assert_eq!(a.v.displays().len(), 2, "还了以后不再摘");
     a.h.shutdown();
     b.h.shutdown();
 }
