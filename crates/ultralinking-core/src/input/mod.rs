@@ -545,6 +545,11 @@ impl Hub {
         self.hold_up.store(on, Ordering::Release);
     }
 
+    /// 本机物理上按着这个键吗（HID 码）
+    pub fn key_down(&self, hid: u16) -> bool {
+        self.held.lock().unwrap().down.contains(&hid)
+    }
+
     /// 本机物理上按着这个鼠标键吗
     pub fn is_down(&self, b: u8) -> bool {
         self.held.lock().unwrap().down.contains(&(BUTTON_BASE + b as u16))
@@ -1268,6 +1273,10 @@ impl Injector {
     }
 
     pub fn button(&mut self, b: u8, down: bool) {
+        // 没按着的不发松开（换线路后控制方会补发一遍松开；拖放已经代为松开过的也不再松一次）
+        if !down && b < 8 && self.buttons & (1 << b) == 0 {
+            return;
+        }
         let was_empty = self.buttons == 0 && self.keys.is_empty();
         let before = self.buttons;
         if b < 8 {

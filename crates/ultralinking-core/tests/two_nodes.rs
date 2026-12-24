@@ -1282,6 +1282,45 @@ async fn mouse_races_over_bluetooth_standby_without_doubling() {
     b.h.shutdown();
 }
 
+/// 按着右键时主连接断了、换到蓝牙备用：松开可能丢在断掉的那条上。控制方换线路时补发没按着的键的松开，
+/// 被控方不会一直以为右键按着（12-24 两台都点不动就是右键卡着）；也不会多松一次
+#[tokio::test(flavor = "multi_thread")]
+async fn button_up_lost_on_failover_is_resent() {
+    let a = node("A", tmpdir("fo-a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("fo-b"), vec![disp("1", 1920, 1080, 1920, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    a.h.test_bluetooth_link(&b.h, 2);
+    until("蓝牙热备用连上", || a.h.devices().iter().any(|d| d.id == bid && d.backup) && b.h.devices().iter().any(|d| d.id == aid && d.backup)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 收到进入", || b.v.log().iter().any(|e| matches!(e, Injected::Move { .. }))).await;
+    ha.on_button(1, true);
+    ha.on_key(0xE0, true);
+    until("B 按下右键和 Ctrl", || b.v.log().contains(&Injected::Button { b: 1, down: true }) && b.v.log().contains(&Injected::Key { hid: 0xE0, down: true })).await;
+    // B 那头先发现 Wi-Fi 断了；A 这时松开右键和 Ctrl，松开写进已经断掉的那条
+    b.h.test_drop_main(&aid);
+    ha.on_button(1, false);
+    ha.on_key(0xE0, false);
+    until("A 也换到蓝牙", || a.h.devices().iter().any(|d| d.id == bid && d.link == Some("bluetooth"))).await;
+    let ups = |n: &Node| n.v.log().iter().filter(|e| **e == Injected::Button { b: 1, down: false }).count();
+    until("B 松开右键", || ups(&b) == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ups(&b), 1, "只松一次：{:?}", b.v.log().iter().filter(|e| matches!(e, Injected::Button { .. })).collect::<Vec<_>>());
+    assert!(!b.v.log().contains(&Injected::Button { b: 0, down: false }), "没按着的键不该注入松开");
+    let kups = b.v.log().iter().filter(|e| matches!(e, Injected::Key { down: false, .. })).cloned().collect::<Vec<_>>();
+    assert_eq!(kups, vec![Injected::Key { hid: 0xE0, down: false }], "Ctrl 松一次，别的修饰键不注入");
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
 /// 显示器一变（插拔、改分辨率）：系统通知一到马上更新，另一台电脑也马上知道，不等轮询
 #[tokio::test(flavor = "multi_thread")]
 async fn display_change_shows_up_at_once() {

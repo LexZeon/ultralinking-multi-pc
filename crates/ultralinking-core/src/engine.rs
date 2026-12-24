@@ -331,6 +331,7 @@ enum Cmd {
     BtRace(bool),
     /// 测试用：从这条（假的）蓝牙链路去连 expect
     TestBtDial(tokio::io::DuplexStream, String),
+    TestDropMain(String),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
     /// 要给出去的屏是本机最后一块开着的：留着开着（光标不进），告诉用户
@@ -488,6 +489,11 @@ impl Handle {
     pub fn test_bluetooth_streams(&self, other: &Handle, (a, b): (tokio::io::DuplexStream, tokio::io::DuplexStream)) {
         let _ = other.tx.send(Ev::Bt(BtEvent::Incoming(b)));
         self.cmd(Cmd::TestBtDial(a, other.status().id));
+    }
+    /// 测试用：本机和 peer 之间的主连接突然断掉（像 Wi-Fi 掉了），有备用就换过去
+    #[doc(hidden)]
+    pub fn test_drop_main(&self, peer: &str) {
+        self.cmd(Cmd::TestDropMain(peer.into()))
     }
     pub fn set_game_edge(&self, on: bool) {
         self.cmd(Cmd::GameEdge(on))
@@ -2281,6 +2287,27 @@ impl Engine {
         }
     }
 
+    /// 主连接断了、换到另一条路：断掉的那条上可能正好丢了「松开」。键鼠（或只是键盘）在那台时，本机此刻没按着的
+    /// 鼠标键和 Ctrl/Shift/Alt/⌘ 都再发一次松开（对方没按着的会忽略），不然那台会一直以为键按着、点不动或一直带着 Ctrl
+    fn resend_button_ups(&mut self, peer: &str) {
+        let mouse = matches!(&self.focus, Focus::Remote { peer: p, .. } if p == peer);
+        if mouse {
+            let held = self.hub.buttons_held();
+            for b in 0..5u8 {
+                if !held.contains(&b) {
+                    self.send(peer, Msg::Button { b, down: false });
+                }
+            }
+        }
+        if mouse || self.kb_to.as_deref() == Some(peer) {
+            for hid in keymap::L_CTRL..=keymap::R_GUI {
+                if !self.hub.key_down(hid) {
+                    self.send(peer, Msg::Key { hid, down: false });
+                }
+            }
+        }
+    }
+
     fn close(&mut self, conn: u64) {
         if let Some(c) = self.conns.remove(&conn) {
             c.task.abort();
@@ -2299,6 +2326,7 @@ impl Engine {
                         self.went_bluetooth(&c.peer);
                     }
                     self.alt_try.insert(c.peer.clone(), (Instant::now() + Duration::from_secs(1), Duration::from_secs(2)));
+                    self.resend_button_ups(&c.peer);
                     self.notify(Notice::Devices);
                     return;
                 }
@@ -2611,6 +2639,11 @@ impl Engine {
             Cmd::SkipTick => self.skip_tick(),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),
             Cmd::TestBtDial(s, peer) => self.spawn_conn(Some(Wire::Bluetooth(s)), None, true, Some(peer), false),
+            Cmd::TestDropMain(peer) => {
+                if let Some(c) = self.sessions.get(&peer).copied() {
+                    self.close(c);
+                }
+            }
             Cmd::BtRace(on) => {
                 self.bt_race = on;
                 let peers: Vec<String> = self.sessions.keys().cloned().collect();

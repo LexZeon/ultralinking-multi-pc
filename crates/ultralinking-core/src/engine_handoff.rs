@@ -109,6 +109,9 @@ impl Engine {
     pub(super) fn peer_key(&mut self, peer: &str, other_os: &str, raw: u16, down: bool) {
         let swap = other_os != self.me.os && (other_os == "macos" || self.me.os == "macos");
         let hid = if swap { keymap::swap_cmd_ctrl(raw) } else { raw };
+        if !down && !self.injector.holds(hid) {
+            return; // 没按着的不松（换线路后补发的松开；不能被当成单按 ⌘ 去开开始菜单）
+        }
         let mac_on_win = other_os == "macos" && self.me.os == "windows";
         let is_cmd = raw == keymap::L_GUI || raw == keymap::R_GUI;
         if mac_on_win {
