@@ -21,9 +21,13 @@ function AppRunning {
   foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='$name'" -ErrorAction SilentlyContinue)) {
     if (-not $p.ExecutablePath -or $p.ExecutablePath -ine $Exe) { continue }
     $c = "$($p.CommandLine)".Trim()
-    if ($c.StartsWith('"')) { $i = $c.IndexOf('"', 1); $rest = if ($i -gt 0) { $c.Substring($i + 1) } else { '' } }
+    if ($c.StartsWith('"' + $Exe + '"', 'OrdinalIgnoreCase')) { $rest = $c.Substring($Exe.Length + 2) }
+    elseif ($c.StartsWith($Exe, 'OrdinalIgnoreCase')) { $rest = $c.Substring($Exe.Length) }
+    elseif ($c.StartsWith('"')) { $i = $c.IndexOf('"', 1); $rest = if ($i -gt 0) { $c.Substring($i + 1) } else { '' } }
     else { $i = $c.IndexOf(' '); $rest = if ($i -gt 0) { $c.Substring($i) } else { '' } }
-    if (-not $rest.Trim()) { return $true }
+    # Flags (autostart and the like) are still the app; a word such as mcp / devices is the command line
+    $words = @($rest.Trim() -split '\s+' | Where-Object { $_ -and -not $_.StartsWith('-') })
+    if ($words.Count -eq 0) { return $true }
   }
   return $false
 }
@@ -58,11 +62,21 @@ try {
 
 $ok = $false
 $why = 'install'
-try {
-  $p = Start-Process -FilePath $Setup -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop
-  L "installer exit $($p.ExitCode)"
-  $ok = ($p.ExitCode -eq 0) -and (Test-Path -LiteralPath $Exe)
-} catch { L "installer failed: $_" }
+# A command-line call that started after Stop-App can hold the exe open: stop it and try once more
+foreach ($try in 1, 2) {
+  try {
+    $p = Start-Process -FilePath $Setup -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop
+    L "installer exit $($p.ExitCode)"
+    $ok = ($p.ExitCode -eq 0) -and (Test-Path -LiteralPath $Exe)
+  } catch { L "installer failed: $_" }
+  if ($ok) { break }
+  if ($try -eq 1) {
+    $busy = @(Running | ForEach-Object { $_.Id }) -join ','
+    L "installer retry (still running: $busy)"
+    Stop-App
+    Start-Sleep -Seconds 1
+  }
+}
 
 if ($ok) {
   Remove-Item -LiteralPath (Join-Path $Dir 'ok') -Force -ErrorAction SilentlyContinue
