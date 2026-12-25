@@ -1303,12 +1303,35 @@ async fn stuck_button_is_reported_and_released_on_request() {
     assert_eq!(told(&a), vec![vec![1u8]], "同一次只提示一次");
     assert_eq!(a.h.status().stuck_buttons, vec![1]);
     assert!(!a.v.log().iter().any(|e| matches!(e, Injected::Button { .. })), "不能自己松开");
+    // 提示出来后键鼠去了别的电脑又回来：提示不能当成已经松开而消失
+    let b = node("B", tmpdir("stuck-b"), vec![disp("1", 1920, 1080, 1920, 0, 1.0)]).await;
+    let bid = b.h.status().id;
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("连上", || online(&a, &bid)).await;
+    a.h.set_collab(true);
+    until("A 开了协同", || a.h.status().collab && a.v.hub().is_some()).await;
+    let ha = a.v.hub().unwrap();
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    a.h.release();
+    until("回到 A", || a.h.status().focus.is_none()).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!told(&a).contains(&vec![]), "过一下别的电脑不能让提示消失：{:?}", told(&a));
+    assert_eq!(a.h.status().stuck_buttons, vec![1]);
+    b.h.shutdown();
     // 人按「松开」
     let r = a.h.release_stuck_buttons().await;
     assert_eq!(r, vec![1]);
     assert!(a.v.log().contains(&Injected::Button { b: 1, down: false }));
     *a.v.sys_buttons.lock().unwrap() = Some(0); // 系统收到松开
     until("提示收起", || told(&a).last() == Some(&vec![])).await;
+    assert_eq!(told(&a).iter().filter(|t| t.is_empty()).count(), 1);
     assert!(a.h.status().stuck_buttons.is_empty());
     a.h.shutdown();
 }

@@ -37,13 +37,16 @@ impl Engine {
     pub(super) fn stuck_tick(&mut self) {
         let now = Instant::now();
         let (x, y) = self.cfg.platform.cursor();
-        // 键鼠在别的电脑上时本机的键是送走的，不看；全屏游戏里长按很正常
-        let skip_all = matches!(self.focus, Focus::Remote { .. }) || self.drag_holding();
+        // 键鼠在别的电脑上（钩子拦着本机按键，系统读数不准）、在等放下拖过来的文件：这时先不看，记下的也不动——
+        // 不能当成「已经松开了」（提示一弹出光标过了屏边，提示就没了，键其实还卡着），回来再接着看
+        if matches!(self.focus, Focus::Remote { .. }) || self.drag_holding() {
+            return;
+        }
         let mut newly = Vec::new();
         for b in 0..3u8 {
             let down = self.cfg.platform.button_down(b) == Some(true) && !self.injector.buttons_held().contains(&b);
             let slot = &mut self.stuck.since[b as usize];
-            if !down || skip_all {
+            if !down {
                 *slot = None;
                 continue;
             }
