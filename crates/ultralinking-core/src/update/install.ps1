@@ -14,8 +14,21 @@ function Result($ok, $why) {
 }
 function Running { @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path -ieq $Exe) }) }
 function Stop-App { Running | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }
+# The app itself runs without arguments; the same exe with arguments is the command line or the MCP server
+# (an assistant may call it at any moment, and an MCP server stays up): those must not stop the new app from starting
+function AppRunning {
+  $name = Split-Path $Exe -Leaf
+  foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='$name'" -ErrorAction SilentlyContinue)) {
+    if (-not $p.ExecutablePath -or $p.ExecutablePath -ine $Exe) { continue }
+    $c = "$($p.CommandLine)".Trim()
+    if ($c.StartsWith('"')) { $i = $c.IndexOf('"', 1); $rest = if ($i -gt 0) { $c.Substring($i + 1) } else { '' } }
+    else { $i = $c.IndexOf(' '); $rest = if ($i -gt 0) { $c.Substring($i) } else { '' } }
+    if (-not $rest.Trim()) { return $true }
+  }
+  return $false
+}
 function Launch {
-  if ((Running).Count -gt 0) { return }
+  if (AppRunning) { return }
   try { Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe) } catch { L "launch failed: $_" }
 }
 
