@@ -73,6 +73,7 @@ The app binary doubles as a command-line tool. With arguments it prints JSON and
 | `ultralinking collab on\|off` | Turn shared control on or off |
 | `ultralinking take <id>` / `ultralinking release` | Hand the keyboard and mouse to a computer / bring them back (same as Ctrl+Alt+Esc) |
 | `ultralinking lock [on\|off]` | Keep the pointer on the computer it is on now (pushing a screen edge won't leave; hotkeys still switch) / let it go; no argument toggles. Same as Ctrl+Alt+L. `devices` shows each computer's `hotkey` number: Ctrl+Alt+that number jumps straight to it |
+| `ultralinking buttons release` | A mouse button the system thinks is still held (pointer moves, nothing clicks; `status` → `stuckButtons` lists it after 10 s, 30 s for the left button) gets a release. Works with shared control off. The panel also offers it, and Ctrl+Alt+Esc does it too |
 | `ultralinking monitors read\|write` | Monitor control for all computers: `read` only watches and shows who each shared monitor belongs to (never switches inputs, removes screens or changes resolution); `write` (default) lets the monitor follow whoever used it last |
 | `ultralinking monitors refresh` | The panel's **Refresh monitors** button: following the ownership the panel shows, every computer switches the shared monitors it owns to its own input and lowers then restores the resolution once to wake them (about 8 s). Does nothing in `read` mode |
 | `ultralinking forget <id>` | Unpair a computer |

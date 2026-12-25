@@ -318,6 +318,13 @@ async fn fix_firewall(app: AppHandle) -> firewall::State {
     firewall_status(app).await
 }
 
+/// 系统里卡着的鼠标键补一个松开（面板上「好像卡住了」提示里的按钮）
+#[tauri::command]
+async fn release_stuck_buttons(app: AppHandle) -> Vec<u8> {
+    let Some(e) = engine(&app) else { return vec![] };
+    e.release_stuck_buttons().await
+}
+
 /// 给 AI 助手的授权：每台电脑 off / view / control（面板「连接 AI 助手」里的「助手能做什么」）
 #[tauri::command]
 async fn agent_access(app: AppHandle) -> serde_json::Value {
@@ -543,6 +550,8 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::PermRequested { .. } => show_panel(&h),
             // 助手请求授权：把面板叫出来，打开「助手能做什么」
             Notice::AgentAccessRequested { .. } => show_panel(&h),
+            // 鼠标键好像卡住了（点不动）：把面板叫出来，「松开」按钮用回车就能按
+            Notice::ButtonStuck { ref buttons } if !buttons.is_empty() => show_panel(&h),
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
@@ -658,6 +667,7 @@ pub fn run() {
             border: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
+            release_stuck_buttons,
             agent_access,
             agent_allow,
             agent_log,

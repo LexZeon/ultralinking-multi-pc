@@ -351,5 +351,11 @@
   "updateSign": "新しいバージョンに署名できなかったため、インストールしませんでした（権限が外れるのを防ぐため）",
   "updateUnsupported": "このシステムでは自動アップデートできません",
   "updateOther": "エラーが発生しました（{e}）",
-  "updateRolledBack": "{v} をインストールできなかったため、元のバージョンに戻しました"
+  "updateRolledBack": "{v} をインストールできなかったため、元のバージョンに戻しました",
+  "stuckButton": "マウスの{b}が押されたままのようです（クリックできません）。Enter で離します。",
+  "stuckRelease": "離す",
+  "stuckReleased": "離しました",
+  "stuckLeft": "左ボタン",
+  "stuckRight": "右ボタン",
+  "stuckMiddle": "中ボタン"
 }

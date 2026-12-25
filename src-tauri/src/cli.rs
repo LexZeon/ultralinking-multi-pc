@@ -22,6 +22,7 @@
 //!   ultralinking perm request <id> <kind> 让那台电脑弹出这一项的授权（那台前的人点允许）
 //!   ultralinking release                 键鼠回到本机（和 Ctrl+Alt+Esc 一样）
 //!   ultralinking lock [on|off]           光标锁在它此刻所在的电脑上（推到屏边不走）/ 放开；不带参数就切换
+//!   ultralinking buttons release         系统里卡着（一直按着）的鼠标键补一个松开；协同关着也行
 //!   ultralinking shot <id|名字> [屏] [--out 文件.png]   截那台（或本机）的一块屏，全分辨率放进本机剪贴板（要有「看」的授权）
 //!   ultralinking clipboard               本机剪贴板上现在有什么（种类、大小、图片宽高、文件）
 //!   ultralinking clipboard put [--text T] [--html 文件] [--rtf 文件] [--png 文件] [--files 路径…]   测试：像在本机复制了这些
@@ -77,7 +78,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | update [status|latest|preview|build.N] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | buttons release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | update [status|latest|preview|build.N] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
     2
 }
 
@@ -402,6 +403,7 @@ pub fn main(args: &[String]) -> i32 {
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),
+        ["buttons", "release"] => live("releaseButtons", serde_json::json!({})),
         ["lock"] => live("lock", serde_json::json!({})),
         ["lock", on @ ("on" | "off")] => live("lock", serde_json::json!({ "on": *on == "on" })),
         ["agent"] | ["agent", "access"] => live("agentAccess", serde_json::json!({})),

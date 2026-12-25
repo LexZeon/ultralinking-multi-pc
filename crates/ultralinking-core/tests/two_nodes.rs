@@ -1282,6 +1282,37 @@ async fn mouse_races_over_bluetooth_standby_without_doubling() {
     b.h.shutdown();
 }
 
+/// 系统里右键一直按着（共用的鼠标/接收器丢了松开）：协同关着也看得出来，只提示一次、不自己松；
+/// 人按「松开」才补发松开。替别的电脑按着的键不算卡住；左键长按要更久才算
+#[tokio::test(flavor = "multi_thread")]
+async fn stuck_button_is_reported_and_released_on_request() {
+    ultralinking_core::engine::STUCK_TEST_MS.store(1500, std::sync::atomic::Ordering::Relaxed);
+    let a = node("A", tmpdir("stuck-a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    assert!(!a.h.status().collab);
+    let told = |n: &Node| n.notes.lock().unwrap().iter().filter_map(|x| if let Notice::ButtonStuck { buttons } = x { Some(buttons.clone()) } else { None }).collect::<Vec<_>>();
+    // 短按不算
+    *a.v.sys_buttons.lock().unwrap() = Some(0b010);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    *a.v.sys_buttons.lock().unwrap() = Some(0);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(told(&a).is_empty(), "短按不该提示：{:?}", told(&a));
+    // 一直按着：提示一次
+    *a.v.sys_buttons.lock().unwrap() = Some(0b010);
+    until("提示右键卡住", || told(&a) == vec![vec![1u8]]).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(told(&a), vec![vec![1u8]], "同一次只提示一次");
+    assert_eq!(a.h.status().stuck_buttons, vec![1]);
+    assert!(!a.v.log().iter().any(|e| matches!(e, Injected::Button { .. })), "不能自己松开");
+    // 人按「松开」
+    let r = a.h.release_stuck_buttons().await;
+    assert_eq!(r, vec![1]);
+    assert!(a.v.log().contains(&Injected::Button { b: 1, down: false }));
+    *a.v.sys_buttons.lock().unwrap() = Some(0); // 系统收到松开
+    until("提示收起", || told(&a).last() == Some(&vec![])).await;
+    assert!(a.h.status().stuck_buttons.is_empty());
+    a.h.shutdown();
+}
+
 /// 按着右键时主连接断了、换到蓝牙备用：松开可能丢在断掉的那条上。控制方换线路时补发没按着的键的松开，
 /// 被控方不会一直以为右键按着（12-24 两台都点不动就是右键卡着）；也不会多松一次
 #[tokio::test(flavor = "multi_thread")]

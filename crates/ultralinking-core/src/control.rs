@@ -80,6 +80,12 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
+                        } else if cmd == "releaseButtons" {
+                            // 系统里卡着的鼠标键补一个松开（status.stuckButtons 列着哪些可能卡住了）
+                            match tokio::time::timeout(Duration::from_secs(3), h.release_stuck_buttons()).await {
+                                Ok(v) => json!({ "ok": true, "released": v }),
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
                         } else if cmd == "send" {
                             // 把文件放到那台电脑某块屏的 (nx, ny) 处（和总览里拖过去一样）
                             let paths: Vec<std::path::PathBuf> = args.get("paths").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect()).unwrap_or_default();

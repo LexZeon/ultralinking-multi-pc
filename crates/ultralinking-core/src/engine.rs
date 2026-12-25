@@ -22,6 +22,10 @@ mod clip_impl;
 use clip_impl::ClipReq;
 #[path = "engine_power.rs"]
 mod power_impl;
+#[path = "engine_stuck.rs"]
+mod stuck_impl;
+#[doc(hidden)]
+pub use stuck_impl::STUCK_TEST_MS;
 #[path = "engine_skip.rs"]
 mod skip_impl;
 #[path = "engine_displays.rs"]
@@ -164,6 +168,8 @@ pub enum Notice {
     Update,
     /// 新版已下好、安装脚本已起来：应用马上退出（脚本等它退出才换文件）
     UpdateRestart { tag: String },
+    /// 系统里这些鼠标键一直按着，可能卡住了（0 左 1 右 2 中；空 = 已经松开了）。界面提示并给一个「松开」
+    ButtonStuck { buttons: Vec<u8> },
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -269,6 +275,9 @@ pub struct Status {
     pub controlled_by: Option<String>,
     /// 光标锁在当前所在的那台电脑上（推到屏边不走）
     pub locked: bool,
+    /// 系统里一直按着、可能卡住的鼠标键（0 左 1 右 2 中）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stuck_buttons: Vec<u8>,
     /// 本机亮过几次圈、最近一次是什么（find / here / lock / unlock），真机测试看找光标有没有亮在对的电脑上
     pub rings: u64,
     pub last_ring: String,
@@ -322,6 +331,7 @@ enum Cmd {
     SetPref(String, serde_json::Value),
     /// 锁住 / 放开光标（None = 切换）
     Lock(Option<bool>),
+    ReleaseStuck(tokio::sync::oneshot::Sender<Vec<u8>>),
     /// 别的电脑交过来的光标在边上停够了没有
     DwellCheck,
     /// 本机状态可能变了（系统说要睡了 / 醒了）：马上看一眼、告诉别的电脑
@@ -557,6 +567,12 @@ impl Handle {
     /// 把光标锁在它此刻所在的电脑上（推到屏边不走）/ 放开；None = 切换
     pub fn set_lock(&self, on: Option<bool>) {
         self.cmd(Cmd::Lock(on))
+    }
+    /// 系统里卡着的鼠标键都补一个松开（面板「松开」按钮、`ultralinking buttons release`）。返回松开了哪些
+    pub async fn release_stuck_buttons(&self) -> Vec<u8> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd(Cmd::ReleaseStuck(tx));
+        rx.await.unwrap_or_default()
     }
 
     /// 热键编号（修饰键 + 数字 → 电脑 id）
@@ -959,6 +975,7 @@ struct Engine {
     in_gate: EdgeGate,
     /// 亮过几次圈、最近一次的种类（诊断）
     rings: (u64, String),
+    stuck: stuck_impl::Stuck,
     /// 本机键盘跟去了哪台（那台的人刚用它自己的鼠标点过；本机鼠标留在本机）
     kb_to: Option<String>,
     /// 只把键盘交给本机的电脑（它们的键打进本机；本机光标不归它们管），各自按着哪些键：
@@ -1375,6 +1392,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         lock_from: None,
         in_gate: EdgeGate::default(),
         rings: (0, String::new()),
+        stuck: Default::default(),
         kb_to: None,
         kb_from: HashMap::new(),
         cmd_tap: None,
@@ -2068,6 +2086,7 @@ impl Engine {
             },
             controlled_by: self.controlled_by.clone(),
             locked: self.locked,
+            stuck_buttons: self.stuck.told.clone(),
             rings: self.rings.0,
             last_ring: self.rings.1.clone(),
             keyboard: self.kb_to.clone(),
@@ -2426,6 +2445,9 @@ impl Engine {
             self.update_tick();
         }
         let now = Instant::now();
+        if n.is_multiple_of(4) {
+            self.stuck_tick();
+        }
         let t = Instant::now();
         self.agent_tick();
         self.clip_tick();
@@ -2635,6 +2657,9 @@ impl Engine {
                 self.update_tick();
             }
             Cmd::Lock(on) => self.set_lock(on.unwrap_or(!self.locked)),
+            Cmd::ReleaseStuck(tx) => {
+                let _ = tx.send(self.release_stuck("asked"));
+            }
             Cmd::DwellCheck => self.dwell_check(),
             Cmd::SkipTick => self.skip_tick(),
             Cmd::LocalPref(key, value) => self.notify(Notice::LocalPref { key, value }),

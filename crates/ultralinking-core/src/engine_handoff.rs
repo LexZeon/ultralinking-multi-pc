@@ -499,6 +499,7 @@ impl Engine {
                 }
             }
             Captured::Escape => {
+                self.release_stuck("escape");
                 self.release_local(None, "escape");
                 self.end_view("released");
                 if self.locked {

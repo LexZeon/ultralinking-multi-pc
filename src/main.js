@@ -712,6 +712,30 @@ function showToast(text, ms = 2600, action = null) {
   toastTimer = setTimeout(() => (toast.hidden = true), ms);
 }
 
+// 系统里某个鼠标键一直按着（点不动）：提示并给一个「松开」，面板弹出来时按钮已经选中，按回车就行（鼠标可能点不了）
+function showStuck(buttons) {
+  const toast = $("toast");
+  if (!buttons.length) {
+    if (toast.dataset.stuck) {
+      delete toast.dataset.stuck;
+      toast.hidden = true;
+    }
+    return;
+  }
+  const names = buttons.map((b) => t(["stuckLeft", "stuckRight", "stuckMiddle"][b] || "stuckRight")).join(t("listSep"));
+  showToast(t("stuckButton", { b: names }), 120000, {
+    label: t("stuckRelease"),
+    run: async () => {
+      await api.releaseStuckButtons();
+      delete toast.dataset.stuck;
+      showToast(t("stuckReleased"));
+    },
+  });
+  toast.dataset.stuck = "1";
+  const btn = toast.querySelector("button");
+  if (btn) setTimeout(() => btn.focus(), 50);
+}
+
 async function controlFromMap(dev) {
   const d = devices[devIndex(dev)];
   if (!selected.has(dev) || selected.size > 1) {
@@ -1955,6 +1979,8 @@ async function onEngine(n) {
       return;
     case "agentAccessRequested":
       return showAgentRequest(n);
+    case "buttonStuck":
+      return showStuck(n.buttons || []);
     case "agentStopped":
       showToast(t("agentStopped"), 5000);
       if (!$("ai-sheet").hidden) renderAgent();

@@ -351,5 +351,11 @@
   "updateSign": "新版签名没成功，没装（避免权限失效）",
   "updateUnsupported": "这台系统不支持自动更新",
   "updateOther": "出错了（{e}）",
-  "updateRolledBack": "{v} 没装成功，已退回原版本"
+  "updateRolledBack": "{v} 没装成功，已退回原版本",
+  "stuckButton": "鼠标{b}好像一直按着，所以点不动。按回车松开。",
+  "stuckRelease": "松开",
+  "stuckReleased": "已松开",
+  "stuckLeft": "左键",
+  "stuckRight": "右键",
+  "stuckMiddle": "中键"
 }

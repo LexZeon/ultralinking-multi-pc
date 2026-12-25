@@ -351,5 +351,11 @@
   "updateSign": "couldn't sign the new version, so it wasn't installed (permissions would have been lost)",
   "updateUnsupported": "automatic updates aren't supported on this system",
   "updateOther": "something went wrong ({e})",
-  "updateRolledBack": "{v} didn't install; the previous version was restored"
+  "updateRolledBack": "{v} didn't install; the previous version was restored",
+  "stuckButton": "The {b} mouse button seems stuck down, so clicks don't work. Press Return to release it.",
+  "stuckRelease": "Release",
+  "stuckReleased": "Released",
+  "stuckLeft": "left",
+  "stuckRight": "right",
+  "stuckMiddle": "middle"
 }

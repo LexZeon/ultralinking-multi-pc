@@ -200,6 +200,11 @@ export async function relinkDisplay(id) {
   if (inTauri) return tauri.core.invoke("relink_display", { id });
 }
 
+export async function releaseStuckButtons() {
+  if (inTauri) return tauri.core.invoke("release_stuck_buttons");
+  return [1];
+}
+
 export async function refreshMonitors() {
   if (inTauri) return tauri.core.invoke("refresh_monitors");
 }

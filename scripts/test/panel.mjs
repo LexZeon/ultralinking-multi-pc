@@ -236,6 +236,23 @@ await test("moving the mouse just before leaving does not take over again", asyn
   check(sent.at(-1) === "end", `last sent: ${sent}`);
 });
 
+await test("a stuck mouse button can be released with the keyboard alone", async (page) => {
+  await emit(page, { type: "buttonStuck", buttons: [1] });
+  await settle(page);
+  const text = await page.locator("#toast").textContent();
+  check(/right/.test(text), `toast: ${text}`);
+  check(await page.evaluate(() => document.activeElement?.closest("#toast") != null), "the Release button should have the keyboard focus");
+  await clear(page);
+  await page.keyboard.press("Enter");
+  await settle(page);
+  check((await calls(page, "release_stuck_buttons")).length === 1, "Enter should release");
+  await emit(page, { type: "buttonStuck", buttons: [1] });
+  await settle(page);
+  await emit(page, { type: "buttonStuck", buttons: [] });
+  await settle(page);
+  check(await page.locator("#toast").isHidden(), "the prompt goes away once the button is up");
+});
+
 await test("keys held with Command are let go (a Mac browser reports no key-up for them)", async (page) => {
   await openViewer(page, "operate");
   await clear(page);
