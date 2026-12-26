@@ -441,6 +441,13 @@ impl Engine {
         let _ = c.tx.send(m);
     }
 
+    /// 发给这台的过边、移动，最早一次还没得到反馈的等了多久。老版本没有反馈：一直是 None
+    pub(super) fn lane_waiting(&self, peer: &str) -> Option<Duration> {
+        let c = self.sessions.get(peer).and_then(|c| self.conns.get(c)).filter(|c| c.version >= VERSION_LANE)?;
+        let l = c.sent.lock().unwrap();
+        l.q.front().map(|x| x.2.elapsed())
+    }
+
     /// 给 status：每台的移动反馈
     pub(super) fn lane_status(&self) -> Vec<Feedback> {
         let mut v: Vec<Feedback> = self

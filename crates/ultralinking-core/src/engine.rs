@@ -25,6 +25,8 @@ mod power_impl;
 #[path = "engine_lane.rs"]
 mod lane_impl;
 pub use lane_impl::Feedback;
+#[path = "engine_follow.rs"]
+mod follow_impl;
 #[path = "engine_stuck.rs"]
 mod stuck_impl;
 #[doc(hidden)]
@@ -173,6 +175,8 @@ pub enum Notice {
     UpdateRestart { tag: String },
     /// 系统里这些鼠标键一直按着，可能卡住了（0 左 1 右 2 中；空 = 已经松开了）。界面提示并给一个「松开」
     ButtonStuck { buttons: Vec<u8> },
+    /// 键鼠交过去的那台迟迟没有跟着动（太忙或者网络卡住）。back：已经把键鼠还给本机；dev 为 None：没事了
+    PeerSlow { dev: Option<String>, name: Option<String>, back: bool },
 }
 
 /// 总览画面上的操作（界面 → 核心）
@@ -1134,6 +1138,7 @@ struct Engine {
     loop_stats: LoopStats,
     /// 局域网为主、蓝牙热备用连着时，鼠标位移两条路同时发、用先到的（`ultralinking bt-race on|off`，默认开）
     bt_race: bool,
+    follow: follow_impl::Follow,
     lane_logged: Option<Instant>,
     /// 上次回反馈时系统光标在哪
     lane_cursor: Option<(i32, i32)>,
@@ -1523,6 +1528,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         wifi_tried: false,
         loop_stats: LoopStats::default(),
         bt_race: true,
+        follow: Default::default(),
         lane_logged: None,
         lane_cursor: None,
         files: files_impl::FilesState::new(),
@@ -2583,6 +2589,7 @@ impl Engine {
         self.clip_tick();
         self.loop_stats.record("tick.agent", t);
         self.check_handoff();
+        self.follow_tick();
         self.files_sync_trusted();
         // 断线检测和测延迟
         if n.is_multiple_of(4) {

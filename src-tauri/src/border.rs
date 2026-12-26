@@ -11,6 +11,8 @@ struct State {
     controlled: Option<String>,
     /// 本机的键鼠交给了哪台电脑（光标在本机藏起来了，要告诉人它去哪了、怎么回来）
     away: Option<String>,
+    /// 键鼠交过去的那台没跟上（名字, 是不是已经还给本机了）
+    slow: Option<(String, bool)>,
     /// 只有键盘跟去了别的电脑（那台刚被它自己的鼠标点过），鼠标还在本机
     keyboard: Option<String>,
     /// AI 助手正经由这台电脑操作本机（不管蓝框开关，总是亮）
@@ -44,6 +46,7 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
         Some(Notice::Watched { names }) => st.watched = names,
         Some(Notice::ControlledBy { name, .. }) => st.controlled = name,
         Some(Notice::Focus { dev, name }) => st.away = dev.map(|d| name.unwrap_or(d)),
+        Some(Notice::PeerSlow { dev, name, back }) => st.slow = dev.map(|d| (name.unwrap_or(d), back)),
         Some(Notice::Keyboard { dev, name }) => st.keyboard = dev.map(|d| name.unwrap_or(d)),
         Some(Notice::AgentHere { by }) => st.agent_here = by,
         Some(Notice::AgentDriving { dev, name, local }) => st.agent_driving = dev.map(|d| (name.unwrap_or(d), local)),
@@ -63,7 +66,15 @@ pub fn update(app: &AppHandle, n: Option<Notice>) {
         (None, Some((name, false))) => Some((t("borderAgentDriving").replace("{name}", name), t("borderAgentStop").replace("{keys}", keys), true)),
         _ => None,
     };
-    let (text, hint, away) = if let Some(a) = agent { a } else { match (&controlled, &st.away, !watched_any) {
+    // 那台没跟上：比「键鼠在哪」更要紧，先说这个
+    let slow = st.slow.as_ref().map(|(name, back)| {
+        if *back {
+            (t("borderSlowBack").replace("{name}", name), t("borderSlowBackHint"), true)
+        } else {
+            (t("borderSlow").replace("{name}", name), t("borderAwayHint").replace("{keys}", keys), true)
+        }
+    });
+    let (text, hint, away) = if let Some(a) = slow.or(agent) { a } else { match (&controlled, &st.away, !watched_any) {
         (Some(c), _, _) => (t("borderControlled").replace("{name}", c), t("borderHint"), false),
         (None, Some(a), _) => (t("borderAway").replace("{name}", a), t("borderAwayHint").replace("{keys}", keys), true),
         (None, None, false) => (t("borderWatched").replace("{names}", &st.watched.join("、")), t("borderHint"), false),

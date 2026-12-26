@@ -211,15 +211,23 @@ async fn pair_cross_and_return() {
     // —— 延迟：1000 次移动，从钩子到对方注入 ——
     b.v.clear_log();
     let mut sent = Vec::new();
-    for i in 0..1000 {
-        let dx = if i % 2 == 0 { 3.0 } else { -3.0 };
+    for _ in 0..1000 {
         sent.push(Instant::now());
-        hub.on_motion(0, 0, dx, 0.0);
+        hub.on_motion(0, 0, 1.5, 0.0); // 对方正好走 1 点
         tokio::time::sleep(Duration::from_micros(500)).await;
     }
-    until("1000 次都到了", || b.v.timed_log().len() >= 1000).await;
+    // 忙的时候积着的移动会合成一次注入：看光标走到了哪，不数注入了几次
+    let at = |e: &Injected| if let Injected::Move { x, .. } = e { *x } else { i32::MIN };
+    until("1000 次都走到了", || b.v.timed_log().last().is_some_and(|g| at(&g.1) == 1010)).await;
     let got = b.v.timed_log();
-    let mut lat: Vec<f64> = sent.iter().zip(got.iter()).map(|(s, g)| (g.0 - *s).as_secs_f64() * 1000.0).collect();
+    let mut next = got.iter().peekable();
+    let mut lat: Vec<f64> = Vec::new();
+    for (i, s) in sent.iter().enumerate() {
+        while next.peek().is_some_and(|g| at(&g.1) < 11 + i as i32) {
+            next.next();
+        }
+        lat.push((next.peek().expect("走到了").0 - *s).as_secs_f64() * 1000.0);
+    }
     lat.sort_by(|x, y| x.total_cmp(y));
     let p50 = lat[lat.len() / 2];
     let p99 = lat[lat.len() * 99 / 100];
@@ -228,7 +236,7 @@ async fn pair_cross_and_return() {
     // 每次位移 TCP、UDP 各一份，用先到的；另一份丢掉，不会重复移动
     let ls = b.h.status().loop_stats;
     println!("位移先到：UDP {} 次，TCP {} 次，等点击 {} 次", ls.udp_first, ls.tcp_first, ls.udp_held);
-    assert!(ls.udp_first + ls.tcp_first >= 1000 && ls.udp_first > 0, "{ls:?}");
+    assert!(ls.udp_first > 0, "{ls:?}");
 
     // —— 推回左边 → 回到 A ——
     hub.on_motion(0, 0, -3000.0, 0.0);
@@ -1414,6 +1422,51 @@ async fn a_busy_computer_is_not_a_lost_one() {
     })
     .await;
     until("B 收到进入", || b.v.log().iter().any(|e| matches!(e, Injected::Move { .. }))).await;
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+/// 交过去的那台一直没反应：先提示，3 秒后键鼠还给本机、连接不断；它缓过来后再推照常过去，旧的操作不补放
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_feedback_gives_the_pointer_back() {
+    let a = node("A", tmpdir("fb-a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("fb-b"), vec![disp("1", 1920, 1080, 1920, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    let push = || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    };
+    until("A 推到 B", push).await;
+    until("B 收到进入", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    let slow = |back: bool| a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::PeerSlow { dev: Some(_), back: x, .. } if *x == back));
+    // 手不动，一直没有新的移动：不算没反应
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!slow(false) && ha.grabbed(), "没在动就不该说它没跟上");
+    b.v.clear_log();
+    b.h.test_stall(Duration::from_secs(6));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t = Instant::now();
+    ha.on_motion(0, 0, 40.0, 0.0);
+    until("先提示", || slow(false)).await;
+    assert!(ha.grabbed() && t.elapsed() < Duration::from_secs(2));
+    until("再还给本机", || !ha.grabbed()).await;
+    assert!(t.elapsed() > Duration::from_millis(2900) && t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    until("说已经还了", || slow(true)).await;
+    assert_eq!(a.h.status().focus, None);
+    assert_eq!(a.v.cursor(), (1919, 500), "回到出去的地方");
+    assert!(online(&a, &bid) && online(&b, &aid), "连接不断");
+    // 它缓过来：先放开控制，再推照常过去，提示也收掉
+    until("B 不再被控", || b.h.status().controlled_by.is_none()).await;
+    until("再推过去", push).await;
+    until("B 又被 A 控制", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(ha.grabbed(), "缓过来了就不该再还回来");
+    until("提示收掉", || matches!(a.notes.lock().unwrap().iter().rfind(|n| matches!(n, Notice::PeerSlow { .. })), Some(Notice::PeerSlow { dev: None, .. }))).await;
     a.h.shutdown();
     b.h.shutdown();
 }
