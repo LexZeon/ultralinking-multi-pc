@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: mask-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   probe:
     strategy:
@@ -25,19 +28,27 @@ jobs:
       - if: runner.os == 'macOS'
         run: ./probe-target/debug/examples/mask_probe
       - if: runner.os == 'Windows'
+        timeout-minutes: 4
         shell: pwsh
         run: |
           # 底下放一个亮色大窗口
           $form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.WindowState = "Maximized"; $f.FormBorderStyle = "None"; $f.BackColor = "Orange"; $f.TopMost = $true; [void]$f.ShowDialog()'
-          Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $form
+          $w = Start-Process pwsh -ArgumentList '-NoProfile', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($form))) -PassThru
           Start-Sleep 5
           ./probe-target/debug/examples/mask_probe.exe
-          if ($LASTEXITCODE) { exit 1 }
-          # Windows Graphics Capture（OBS、Teams、很多 AI 助手用的那种）
+          $r = $LASTEXITCODE
+          Stop-Process -Id $w.Id -Force
+          exit $r
+      # Windows Graphics Capture（OBS、Teams、很多 AI 助手用的那种）
+      - if: runner.os == 'Windows' && !cancelled()
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
           pip install --quiet windows-capture opencv-python numpy
-          $p = Start-Process ./probe-target/debug/examples/mask_probe.exe -ArgumentList 25 -PassThru -NoNewWindow
+          python scripts/test/wgc_mean.py
+          $p = Start-Process ./probe-target/debug/examples/mask_probe.exe -ArgumentList 25 -PassThru -RedirectStandardOutput probe.txt
           Start-Sleep 6
           python scripts/test/wgc_mean.py
           $r = $LASTEXITCODE
-          $p.WaitForExit()
+          Stop-Process -Id $p.Id -Force
           exit $r

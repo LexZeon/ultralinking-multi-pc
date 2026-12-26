@@ -330,6 +330,7 @@ body.live-on .live-hint-off, body:not(.live-on) .live-hint-on { display: none; }
 .mon-menu p { margin: 5px 10px 6px; font-size: 11px; line-height: 1.45; color: var(--label-2); }
 /* 遮着的屏：排列页里画成一块熄着的屏（总览照常看得到实时画面） */
 .monitor.masked .art { filter: brightness(.16) saturate(.5); }
+.monitor.masked .off-pill { color: rgba(255,255,255,.85); background: rgba(255,255,255,.14); border-color: rgba(255,255,255,.18); }
 .monitor.masked .off-pill ~ .num, .monitor.masked:has(.off-pill) .num { opacity: 0; }
 
 /* —— 矮窗口：说明文字收起，底部按钮不被挤出去 —— */
