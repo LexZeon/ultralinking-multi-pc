@@ -22,6 +22,9 @@ mod clip_impl;
 use clip_impl::ClipReq;
 #[path = "engine_power.rs"]
 mod power_impl;
+#[path = "engine_lane.rs"]
+mod lane_impl;
+pub use lane_impl::Feedback;
 #[path = "engine_stuck.rs"]
 mod stuck_impl;
 #[doc(hidden)]
@@ -36,7 +39,7 @@ mod handoff_impl;
 #[path = "engine_update.rs"]
 mod update_impl;
 
-use crate::proto::{Msg, SwitchMsg, VERSION_SWITCH, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
+use crate::proto::{Msg, SwitchMsg, VERSION_SWITCH, VERSION, VERSION_COLLAB, VERSION_KB_FOLLOW, VERSION_KB_ONLY, VERSION_LANE, VERSION_PERMS, VERSION_RACE, VERSION_SHOWING, VERSION_UDP, VERSION_WATCH};
 use crate::screen::{self, Frame, Screen, Stream, Want};
 use crate::store::{device_id, hex, now_ms, PeerRecord, Store};
 use serde::Serialize;
@@ -302,6 +305,8 @@ pub struct Status {
     pub wifi_low_latency: Option<u32>,
     /// 鼠标位移同时从蓝牙热备用发一份（`ultralinking bt-race`）
     pub bt_race: bool,
+    /// 移动反馈：每台电脑的光标多久跟上、慢在路上还是慢在那台
+    pub feedback: Vec<Feedback>,
     /// 拖放传文件最近几步（诊断）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drag: Vec<String>,
@@ -328,6 +333,8 @@ struct Shared {
 }
 
 enum Cmd {
+    /// 补回最后一次移动反馈
+    LaneAck(lane_impl::Slot),
     SetPref(String, serde_json::Value),
     /// 锁住 / 放开光标（None = 切换）
     Lock(Option<bool>),
@@ -692,7 +699,7 @@ enum Ev {
     Bt(BtEvent),
     Up(Box<Up>),
     Failed { conn: u64, peer: Option<String>, reason: String, bt: bool },
-    Msg { conn: u64, msg: Msg },
+    Msg { conn: u64, msg: Msg, at: Instant },
     Down { conn: u64 },
     /// 剪贴板线程打包好的本机剪贴板，要发给 peer
     ClipData { peer: String, data: Box<crate::proto::ClipData> },
@@ -704,7 +711,7 @@ enum Ev {
     /// 剪贴板已经换好：按粘贴键
     PasteKeys { mac: bool },
     /// 局域网 UDP 快速通道收到的（已解密、只会是 Mv / Ping / Pong）
-    Udp { conn: u64, msg: Msg },
+    Udp { conn: u64, msg: Msg, at: Instant },
     /// 取文件的进度
     Xfer(crate::files::Progress),
     /// 本机发起的系统拖放结束了
@@ -788,16 +795,24 @@ fn latest_moves(evs: Vec<Ev>) -> Vec<Ev> {
     let mut out: Vec<Option<Ev>> = Vec::with_capacity(evs.len());
     // 哪条连接、走哪条路（UDP 的副本可能被扣着等 TCP，两条路分开合）→ 上一条位移在 out 里的位置
     let mut last: HashMap<(u64, bool), usize> = HashMap::new();
-    for ev in evs {
+    for mut ev in evs {
         let key = match &ev {
-            Ev::Msg { conn, msg: Msg::Mv { .. } } => Some((*conn, false)),
-            Ev::Udp { conn, msg: Msg::Mv { .. } } => Some((*conn, true)),
+            Ev::Msg { conn, msg: Msg::Mv { .. } | Msg::MvCopy { .. }, .. } => Some((*conn, false)),
+            Ev::Udp { conn, msg: Msg::Mv { .. }, .. } => Some((*conn, true)),
+            // 移动反馈和位置先后无关
+            Ev::Msg { msg: Msg::MvAck { .. }, .. } | Ev::Udp { msg: Msg::MvAck { .. }, .. } => {
+                out.push(Some(ev));
+                continue;
+            }
             _ => None,
         };
         match key {
             Some(k) => {
                 if let Some(i) = last.insert(k, out.len()) {
-                    out[i] = None;
+                    // 收到的时刻留最早那条的：反馈里「本机处理了多久」要算上它们排队的时间
+                    if let (Some(Ev::Msg { at: old, .. } | Ev::Udp { at: old, .. }), Ev::Msg { at, .. } | Ev::Udp { at, .. }) = (out[i].take(), &mut ev) {
+                        *at = old;
+                    }
                 }
             }
             None => last.clear(),
@@ -813,6 +828,7 @@ struct Up {
     cipher: net::Cipher,
     udp: UdpSlot,
     mirror: MirrorSlot,
+    sent: lane_impl::SentRef,
     public: Vec<u8>,
     hh: Vec<u8>,
     hello: Msg,
@@ -844,10 +860,12 @@ struct Conn {
     udp: UdpSlot,
     /// 本机给这条连接的 UDP 令牌（连接没了就注销）
     udp_token: Option<(UdpTokens, u64)>,
-    /// 这条 TCP 连接上处理过的非 Mv 消息数（和对方的 Mv.b 对照）
-    rx_ord: u32,
-    /// 已经用过的位移：序号、累计 x、累计 y
-    mv: (u32, f64, f64),
+    /// 这条连接上键鼠消息用到哪了（次序、去重）
+    ord: lane_impl::Order,
+    /// 这条蓝牙接了哪条断掉的主连接的班：那条的次序。对方可能还没发现断了，副本还按旧连接发过来
+    prev: Option<Box<lane_impl::Order>>,
+    /// 发出去的移动和对方的反馈
+    sent: lane_impl::SentRef,
     /// 这条连接发出的每个 Mv 另抄一份（MvAlt）到这里：对方的蓝牙热备用连接
     mirror: MirrorSlot,
     /// mirror 现在抄到哪条连接（没变就不去碰锁）
@@ -1116,6 +1134,9 @@ struct Engine {
     loop_stats: LoopStats,
     /// 局域网为主、蓝牙热备用连着时，鼠标位移两条路同时发、用先到的（`ultralinking bt-race on|off`，默认开）
     bt_race: bool,
+    lane_logged: Option<Instant>,
+    /// 上次回反馈时系统光标在哪
+    lane_cursor: Option<(i32, i32)>,
     /// 拖放传文件
     files: files_impl::FilesState,
     /// 保持唤醒、一起锁屏
@@ -1171,6 +1192,9 @@ enum MvPath {
 /// 蓝牙热备用上两条鼠标副本（MvAlt）之间至少隔多久。实测蓝牙来回 p50 27~30ms，一秒能稳稳送三四十个小包
 const ALT_PACE: Duration = Duration::from_millis(25);
 
+/// 收到后积压超过这么久才轮到的按下、滚轮不再执行
+const STALE_PRESS: Duration = Duration::from_secs(2);
+
 /// 测量用的 Ping：最高位做记号，回来的 Pong 归到 probe 里（老版本照样原样回 Pong）
 const PROBE_BIT: u64 = 1 << 63;
 /// probe 结果里 UDP 那条路的键：连接号加上这个
@@ -1195,6 +1219,10 @@ pub struct LoopStats {
     pub bt_first: u64,
     /// UDP 先到、但前面的点击按键还没到，只好等 TCP 那份
     pub udp_held: u64,
+    /// 点击、按键、滚轮、过边的副本（UDP / 蓝牙）比主连接先到
+    pub copy_first: u64,
+    /// 积压太久没执行的按下、滚轮
+    pub stale_dropped: u64,
     /// 蓝牙副本先到、但前面的点击按键还没到
     pub bt_held: u64,
     /// 蓝牙副本晚到（局域网那份已经用过了）
@@ -1495,6 +1523,8 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         wifi_tried: false,
         loop_stats: LoopStats::default(),
         bt_race: true,
+        lane_logged: None,
+        lane_cursor: None,
         files: files_impl::FilesState::new(),
         power: Default::default(),
         skip: Default::default(),
@@ -1542,7 +1572,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
                 let Some(token) = net::udp_token(pkt) else { continue };
                 let Some((conn, cipher)) = tokens.lock().unwrap().get(&token).cloned() else { continue };
                 let Some(msg) = cipher.open(pkt) else { continue };
-                if matches!(msg, Msg::Mv { .. } | Msg::Ping { .. } | Msg::Pong { .. }) && fwd.send(Ev::Udp { conn, msg }).is_err() {
+                if matches!(msg, Msg::Mv { .. } | Msg::Ping { .. } | Msg::Pong { .. } | Msg::InCopy { .. } | Msg::MvAck { .. }) && fwd.send(Ev::Udp { conn, msg, at: Instant::now() }).is_err() {
                     break;
                 }
             }
@@ -1719,11 +1749,11 @@ impl Engine {
     /// Mv：TCP、UDP 各到一份，只用序号更新的那份；丢了几个由累计值补上
     fn on_mv(&mut self, conn: u64, s: u32, x: f64, y: f64, path: MvPath) {
         let Some(c) = self.conns.get_mut(&conn) else { return };
-        if s <= c.mv.0 {
+        if s <= c.ord.mv.0 {
             return;
         }
-        let (dx, dy) = (x - c.mv.1, y - c.mv.2);
-        c.mv = (s, x, y);
+        let (dx, dy) = (x - c.ord.mv.1, y - c.ord.mv.2);
+        c.ord.mv = (s, x, y);
         let peer = c.peer.clone();
         match path {
             MvPath::Udp => self.loop_stats.udp_first += 1,
@@ -1733,16 +1763,24 @@ impl Engine {
         self.motion_in(&peer, dx as f32, dy as f32);
     }
 
-    fn on_udp(&mut self, conn: u64, msg: Msg) {
+    fn on_udp(&mut self, conn: u64, msg: Msg, at: Instant) {
+        if self.lane_copy(conn, &msg, MvPath::Udp, at) {
+            return;
+        }
         let Some(c) = self.conns.get(&conn) else { return };
+        if let (Msg::Mv { s, b, x, y }, true) = (&msg, c.version >= VERSION_LANE) {
+            let m = Msg::MvCopy { k: c.ord.k, s: *s, b: *b, x: *x, y: *y };
+            self.lane_copy(conn, &m, MvPath::Udp, at);
+            return;
+        }
         match msg {
             Msg::Mv { s, b, x, y } => {
                 if self.sessions.get(&c.peer) != Some(&conn) {
                     return;
                 }
                 // 它前面的点击、按键还没从 TCP 到：先不用，等 TCP 那份（次序不能乱）
-                if b > c.rx_ord {
-                    if s > c.mv.0 {
+                if b > c.ord.applied {
+                    if s > c.ord.mv.0 {
                         self.loop_stats.udp_held += 1;
                     }
                     return;
@@ -2186,6 +2224,7 @@ impl Engine {
             inject: self.injector.stats,
             loop_stats: self.loop_stats.clone(),
             bt_race: self.bt_race,
+            feedback: self.lane_status(),
             power: self.power_status(),
             skip: self.skip_status(),
             wifi_low_latency: self.wifi.as_ref().map(|w| w.interfaces),
@@ -2249,8 +2288,8 @@ impl Engine {
     fn handle(&mut self, ev: Ev) {
         match ev {
             Ev::Input(c) => self.on_input(c),
-            Ev::Msg { conn, msg } => self.on_msg(conn, msg),
-            Ev::Udp { conn, msg } => self.on_udp(conn, msg),
+            Ev::Msg { conn, msg, at } => self.on_msg(conn, msg, at),
+            Ev::Udp { conn, msg, at } => self.on_udp(conn, msg, at),
             Ev::Cmd(c) => self.on_cmd(c),
             Ev::Seen(s) => self.on_seen(s),
             Ev::Accepted(s) => self.spawn_conn(Some(s), None, false, None, false),
@@ -2416,7 +2455,7 @@ impl Engine {
     }
 
     fn close(&mut self, conn: u64) {
-        if let Some(c) = self.conns.remove(&conn) {
+        if let Some(mut c) = self.conns.remove(&conn) {
             c.task.abort();
             if self.standby.get(&c.peer) == Some(&conn) {
                 self.standby.remove(&c.peer);
@@ -2427,6 +2466,9 @@ impl Engine {
                 // 另一条路还连着：立刻换过去，键鼠不断
                 if let Some(alt) = self.standby.remove(&c.peer).filter(|a| self.conns.contains_key(a)) {
                     self.sessions.insert(c.peer.clone(), alt);
+                    if let Some(a) = self.conns.get_mut(&alt) {
+                        a.prev = Some(Box::new(std::mem::take(&mut c.ord)));
+                    }
                     let via = self.conns[&alt].via;
                     log::info!("{} 换到{}", self.name_of(&c.peer), if via.is_bluetooth() { "蓝牙" } else { "局域网" });
                     if via.is_bluetooth() {
@@ -2765,6 +2807,7 @@ impl Engine {
                     self.close(c);
                 }
             }
+            Cmd::LaneAck(t) => self.lane_ack_due(t),
             Cmd::TestStall(d) => std::thread::sleep(d),
             Cmd::BtRace(on) => {
                 self.bt_race = on;
@@ -3175,6 +3218,7 @@ impl Engine {
             task.abort();
             return;
         }
+        let tag_hh = up.hh.clone();
         let conn = Conn {
             peer: peer.clone(),
             tx: up.tx,
@@ -3193,8 +3237,9 @@ impl Engine {
             cipher: up.cipher,
             udp: up.udp,
             udp_token: None,
-            rx_ord: 0,
-            mv: (0, 0.0, 0.0),
+            ord: lane_impl::Order::new(&tag_hh),
+            prev: None,
+            sent: up.sent,
             mirror: up.mirror,
             mirror_to: None,
         };
@@ -3337,18 +3382,23 @@ impl Engine {
     }
 
     // —— 消息 ——
-    fn on_msg(&mut self, conn: u64, msg: Msg) {
+    fn on_msg(&mut self, conn: u64, msg: Msg, at: Instant) {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         let peer = c.peer.clone();
         // 次序只数会和鼠标位移抢先后的消息。版本 12 起心跳（Ping/Pong）不算：Wi-Fi 卡住时心跳到不了，
         // 不该把 UDP / 蓝牙先到的位移一直扣着
         let beat = c.version >= VERSION_RACE && matches!(msg, Msg::Ping { .. } | Msg::Pong { .. });
-        if !matches!(msg, Msg::Mv { .. } | Msg::MvAlt { .. }) && !beat {
-            c.rx_ord = c.rx_ord.wrapping_add(1);
+        let lane = c.version >= VERSION_LANE;
+        if !lane && !matches!(msg, Msg::Mv { .. } | Msg::MvAlt { .. }) && !beat {
+            c.ord.applied = c.ord.applied.wrapping_add(1);
         }
         if c.pair {
             return self.pair_msg(conn, msg);
         }
+        if lane && self.lane_copy(conn, &msg, MvPath::Bt, at) {
+            return;
+        }
+        let Some(c) = self.conns.get_mut(&conn) else { return };
         // 热备用连接上也回 Pong：probe 要分别测每条路
         match msg {
             Msg::UdpHello { token, port } => {
@@ -3375,11 +3425,11 @@ impl Engine {
                 }
                 let Some(&main) = self.sessions.get(&peer) else { return };
                 let Some(m) = self.conns.get(&main) else { return };
-                if s <= m.mv.0 {
+                if s <= m.ord.mv.0 {
                     self.loop_stats.bt_late += 1;
                     return;
                 }
-                if b > m.rx_ord {
+                if b > m.ord.applied {
                     self.loop_stats.bt_held += 1;
                     return;
                 }
@@ -3423,6 +3473,13 @@ impl Engine {
             }
             self.notify(Notice::Devices);
         }
+        // 对方是新版：主连接和热备用上直接来的键鼠消息都按各自连接的次序用（换路那一瞬间两边看法不一致也不丢）
+        if lane {
+            if self.sessions.get(&peer) == Some(&conn) || (self.standby.get(&peer) == Some(&conn) && (matches!(msg, Msg::Mv { .. }) || lane_impl::ordered(&msg))) {
+                self.lane_direct(conn, msg, at);
+            }
+            return;
+        }
         if self.sessions.get(&peer) != Some(&conn) {
             // 换路的那一瞬间，对方还在把这条当主连接发鼠标位移：按这条连接自己的序号用上（只有这一份，不会重复），
             // 不然这几下移动就丢了，光标会差几个像素
@@ -3431,8 +3488,18 @@ impl Engine {
             }
             return;
         }
+        self.apply(conn, peer, msg, at);
+    }
+
+    /// 主连接上的一条消息，次序和去重都过了：照做
+    fn apply(&mut self, conn: u64, peer: String, msg: Msg, at: Instant) {
+        // 这台忙得很久才轮到处理：人早就以为没点上了（控制方可能已经收回键鼠），旧的按下、滚轮不再做；松开照做
+        if at.elapsed() > STALE_PRESS && matches!(msg, Msg::Button { down: true, .. } | Msg::Key { down: true, .. } | Msg::Wheel { .. }) {
+            self.loop_stats.stale_dropped += 1;
+            return;
+        }
         match msg {
-            Msg::Ping { .. } | Msg::Pong { .. } | Msg::UdpHello { .. } | Msg::MvAlt { .. } => {}
+            Msg::Ping { .. } | Msg::Pong { .. } | Msg::UdpHello { .. } | Msg::MvAlt { .. } | Msg::MvCopy { .. } | Msg::InCopy { .. } | Msg::MvAck { .. } | Msg::Nop { .. } => {}
             Msg::Prefs { rev, json } => {
                 let mine = self.prefs.get("rev").and_then(|r| r.as_u64()).unwrap_or(0);
                 if rev > mine {
@@ -4297,11 +4364,26 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
     let slot = udp.clone();
     let mirror: MirrorSlot = Arc::default();
     let alt = mirror.clone();
+    let sent: lane_impl::SentRef = Arc::default();
+    let mut lane = matches!(their, Msg::Hello { version, .. } if version >= VERSION_LANE).then(|| lane_impl::Stamper {
+        k: lane_impl::tag(&link.handshake_hash),
+        udp: udp.clone(),
+        mirror: mirror.clone(),
+        sent: sent.clone(),
+        ord: 0,
+        clips: 0,
+        seq: 0,
+        cum: (0.0, 0.0),
+    });
+    let laned = lane.is_some();
     // 发送：把排着队的消息合成一次写入。
     // 对方认 Mv 时把鼠标位移改成累计位置，局域网上同时从 UDP 发一份（TCP 遇到丢包要等重传，UDP 不等）
     tokio::spawn(async move {
         let (mut ord, mut seq, mut cum) = (0u32, 0u32, (0f64, 0f64));
         let mut stamp = |m: Msg| -> Msg {
+            if let Some(l) = &mut lane {
+                return l.stamp(m);
+            }
             match m {
                 Msg::Motion { dx, dy } if mv => {
                     seq = seq.wrapping_add(1);
@@ -4334,6 +4416,8 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                 match (batch.last_mut(), m) {
                     (Some(last @ Msg::Mv { .. }), m @ Msg::Mv { .. }) => *last = m,
                     (Some(last @ Msg::MvAlt { .. }), m @ Msg::MvAlt { .. }) => *last = m,
+                    (Some(last @ Msg::MvCopy { .. }), m @ Msg::MvCopy { .. }) => *last = m,
+                    (Some(last @ Msg::MvAck { .. }), m @ Msg::MvAck { .. }) => *last = m,
                     (Some(Msg::Motion { dx, dy }), Msg::Motion { dx: x, dy: y }) => {
                         *dx += x;
                         *dy += y;
@@ -4341,14 +4425,14 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                     (_, m) => batch.push(m),
                 }
             }
-            let alt = batch.iter().any(|m| matches!(m, Msg::MvAlt { .. }));
+            let alt = batch.iter().any(|m| matches!(m, Msg::MvAlt { .. } | Msg::MvCopy { .. }));
             for m in batch.drain(..) {
                 match w.queue(&m) {
                     Ok(()) => {}
                     // 只丢这一条，连接不断。发一条对方会忽略的顶替它：两边数的消息数要一致，不然 UDP 先到的位移会一直被扣着
                     Err(e) if e == net::TOO_BIG => {
                         log::warn!("有一条消息超过上限，没发");
-                        let _ = w.queue(&Msg::FileErr { reason: "tooBig".into() });
+                        let _ = w.queue(&if laned { Msg::Nop { clip: lane_impl::clip(&m) } } else { Msg::FileErr { reason: "tooBig".into() } });
                     }
                     Err(_) => break 'run,
                 }
@@ -4367,7 +4451,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
     let seen = Alive::new();
     // 弱引用：主循环丢掉这条连接时发送任务照样能结束
     let pong = tx.downgrade();
-    let up = Up { conn: id, seen: seen.clone(), cipher: link.cipher, udp, mirror, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
+    let up = Up { conn: id, seen: seen.clone(), cipher: link.cipher, udp, mirror, sent, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
     if ev.send(Ev::Up(Box::new(up))).is_err() {
         return;
     }
@@ -4383,7 +4467,7 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                     }
                     continue;
                 }
-                if ev.send(Ev::Msg { conn: id, msg }).is_err() {
+                if ev.send(Ev::Msg { conn: id, msg, at: Instant::now() }).is_err() {
                     return;
                 }
             }
@@ -4404,19 +4488,19 @@ mod backlog_tests {
         let mv = |s: u32| Msg::Mv { s, b: 0, x: s as f64, y: 0.0 };
         let mut evs = Vec::new();
         for s in 1..=500 {
-            evs.push(Ev::Udp { conn: 1, msg: mv(s) });
-            evs.push(Ev::Msg { conn: 1, msg: mv(s) });
+            evs.push(Ev::Udp { conn: 1, msg: mv(s), at: Instant::now() });
+            evs.push(Ev::Msg { conn: 1, msg: mv(s), at: Instant::now() });
         }
-        evs.push(Ev::Msg { conn: 1, msg: Msg::Button { b: 0, down: true } });
+        evs.push(Ev::Msg { conn: 1, msg: Msg::Button { b: 0, down: true }, at: Instant::now() });
         for s in 501..=900 {
-            evs.push(Ev::Msg { conn: 1, msg: mv(s) });
-            evs.push(Ev::Msg { conn: 2, msg: mv(s) });
+            evs.push(Ev::Msg { conn: 1, msg: mv(s), at: Instant::now() });
+            evs.push(Ev::Msg { conn: 2, msg: mv(s), at: Instant::now() });
         }
         let got: Vec<String> = latest_moves(evs)
             .iter()
             .map(|e| match e {
-                Ev::Udp { conn, msg: Msg::Mv { s, .. } } => format!("u{conn}:{s}"),
-                Ev::Msg { conn, msg: Msg::Mv { s, .. } } => format!("t{conn}:{s}"),
+                Ev::Udp { conn, msg: Msg::Mv { s, .. }, .. } => format!("u{conn}:{s}"),
+                Ev::Msg { conn, msg: Msg::Mv { s, .. }, .. } => format!("t{conn}:{s}"),
                 _ => "click".into(),
             })
             .collect();

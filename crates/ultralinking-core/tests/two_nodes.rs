@@ -2639,3 +2639,96 @@ async fn refresh_monitors_reaches_every_computer() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!((refreshed(&a), refreshed(&b)), (1, 1));
 }
+
+/// 点击、按键、滚轮夹在移动中间，TCP、UDP、蓝牙三条路一起走：不重、不漏、不乱序，点的位置也对
+#[tokio::test(flavor = "multi_thread")]
+async fn input_over_three_paths_keeps_order_without_doubling() {
+    let a = node("A", tmpdir("lane-a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("lane-b"), vec![disp("1", 1920, 1080, 1920, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    a.h.test_bluetooth_link(&b.h, 2);
+    until("蓝牙热备用连上", || a.h.devices().iter().any(|d| d.id == bid && d.backup) && b.h.devices().iter().any(|d| d.id == aid && d.backup)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 收到进入", || b.v.log().iter().any(|e| matches!(e, Injected::Move { .. }))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (x0, y0) = b.v.log().iter().rev().find_map(|e| if let Injected::Move { x, y } = e { Some((*x, *y)) } else { None }).unwrap();
+    b.v.clear_log();
+    // 每组：走一步，在新位置点一下、滚一格、按一个键
+    let n = 60;
+    for i in 0..n {
+        ha.on_motion(0, 0, 3.0, 0.0);
+        ha.on_button(0, true);
+        ha.on_button(0, false);
+        ha.on_wheel(0, 120 + i);
+        ha.on_key(0x04 + (i % 20) as u16, true);
+        ha.on_key(0x04 + (i % 20) as u16, false);
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    until("都到了", || b.v.log().iter().filter(|e| matches!(e, Injected::Key { down: false, .. })).count() == n as usize).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut want = Vec::new();
+    for i in 0..n {
+        want.push(Injected::Move { x: x0 + 3 * (i + 1), y: y0 });
+        want.push(Injected::Button { b: 0, down: true });
+        want.push(Injected::Button { b: 0, down: false });
+        want.push(Injected::Wheel { dx: 0, dy: 120 + i });
+        want.push(Injected::Key { hid: 0x04 + (i % 20) as u16, down: true });
+        want.push(Injected::Key { hid: 0x04 + (i % 20) as u16, down: false });
+    }
+    assert_eq!(b.v.log(), want);
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+/// 移动反馈：对方光标动了就回；对方忙的时候看得出是它忙，忙太久才轮到的点击不再执行，但松开照做
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_feedback_tells_a_busy_computer_and_stale_clicks_are_dropped() {
+    let a = node("A", tmpdir("fb-a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("fb-b"), vec![disp("1", 1920, 1080, 1920, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 收到进入", || b.v.log().iter().any(|e| matches!(e, Injected::Move { .. }))).await;
+    ha.on_motion(0, 0, 5.0, 0.0);
+    until("有反馈、没有欠着的", || a.h.status().feedback.iter().any(|f| f.name == "B" && f.ms.is_some() && f.moved && f.waiting_ms.is_none())).await;
+    assert_eq!(a.h.status().feedback[0].late_busy, 0);
+    // 不动就没有「在等」
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(a.h.status().feedback[0].waiting_ms, None);
+
+    ha.on_button(1, true);
+    until("右键按下", || b.v.log().contains(&Injected::Button { b: 1, down: true })).await;
+    b.v.clear_log();
+    b.h.test_stall(Duration::from_millis(2600));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ha.on_motion(0, 0, 5.0, 0.0);
+    ha.on_button(0, true);
+    ha.on_button(0, false);
+    ha.on_button(1, false);
+    until("B 忙完，松开右键", || b.v.log().contains(&Injected::Button { b: 1, down: false })).await;
+    assert!(!b.v.log().contains(&Injected::Button { b: 0, down: true }), "积压的左键不该再点下去：{:?}", b.v.log());
+    until("看得出是 B 忙", || a.h.status().feedback[0].late_busy == 1).await;
+    assert_eq!(a.h.status().feedback[0].late_net, 0);
+    // 之后正常
+    ha.on_button(0, true);
+    until("新的点击照常", || b.v.log().contains(&Injected::Button { b: 0, down: true })).await;
+    a.h.shutdown();
+    b.h.shutdown();
+}

@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 25;
+pub const VERSION: u16 = 26;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -46,6 +46,8 @@ pub const VERSION_DARK_WHY: u16 = 19;
 /// 从这一版起发 Idle：本机接着但没启用的显示器（型号名）。别的电脑才知道同一块显示器也接在这台上，
 /// 把它当共享屏（面板能选「仅这台」，归属判断算上这一份）
 pub const VERSION_IDLE: u16 = 20;
+/// 从这一版起点击、按键、滚轮、过边也从 UDP 和蓝牙热备用各抄一份（InCopy），注入后回移动反馈（MvAck）
+pub const VERSION_LANE: u16 = 26;
 /// 起：Msg::MyInputs（每块显示器切到本机用哪个输入编码）
 pub const VERSION_INPUTS: u16 = 21;
 /// 起：Msg::WakeNow（显示器刚被切到你那一路，再启用一次试试）
@@ -249,6 +251,17 @@ pub enum Msg {
     // —— 版本 25 ——
     /// 有人按了「刷新显示器」：按现在的归属，归你的共享屏切到你那一路、降一档分辨率再拉回（只读时不做）
     RefreshMonitors,
+
+    // —— 版本 26：键鼠消息多路抄送、移动反馈（见 engine_lane.rs）——
+    /// 主连接上那条 Mv 的副本，从蓝牙热备用发（取代 MvAlt）。k = 主连接的标记，换过连接后旧副本不会认错
+    MvCopy { k: u32, s: u32, b: u32, x: f64, y: f64 },
+    /// 主连接上第 o 条键鼠消息的副本，从 UDP 和蓝牙热备用各发一份。n = 之前发过几条剪贴板；
+    /// s/x/y = 之前最后一次位移的累计值（那次位移正好丢了也能先走到位再点）
+    InCopy { k: u32, o: u32, n: u32, s: u32, x: f64, y: f64, m: Box<Msg> },
+    /// 移动反馈：序号 s 的位移、第 o 条键鼠消息已经用上了；q = 从收到到注入隔了多少毫秒；moved = 系统光标读回来跟上了
+    MvAck { k: u32, s: u32, o: u32, q: u16, moved: bool },
+    /// 顶替一条太大没发的消息，让两头数的条数一致
+    Nop { clip: bool },
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道
