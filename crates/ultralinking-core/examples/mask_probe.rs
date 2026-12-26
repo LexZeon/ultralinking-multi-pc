@@ -43,7 +43,8 @@ fn main() {
     println!("遮之前 {before:?}");
     check(before.iter().any(|s| s.1 > 20.0), "遮之前画面不是黑的".into());
     set(ds.iter().map(|d| d.id.clone()).collect());
-    check(failed.lock().unwrap().is_none(), format!("遮上了 {:?}", failed.lock().unwrap()));
+    let why = *failed.lock().unwrap();
+    check(why.is_none(), format!("遮上了 {why:?}"));
     let during = shots();
     println!("遮着时 {during:?}");
     for (a, b) in before.iter().zip(&during) {

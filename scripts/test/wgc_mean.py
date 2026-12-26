@@ -1,5 +1,6 @@
 # 用 Windows Graphics Capture 截一帧，画面不能是黑的（CI 里遮罩开着时跑）
 import sys, threading, os
+sys.stdout.reconfigure(encoding="utf-8")
 from windows_capture import WindowsCapture
 
 cap = WindowsCapture(cursor_capture=False, draw_border=None, monitor_index=1, window_name=None)
