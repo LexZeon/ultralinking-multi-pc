@@ -2668,7 +2668,7 @@ impl Engine {
                     if self.bt_dialing.contains(&id) || !(self.me.id < id || self.found.get(&id).and_then(|f| f.bt.as_ref()).is_some_and(|b| b.1.elapsed() > Duration::from_secs(20))) {
                         continue;
                     }
-                    self.alt_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(30))));
+                    self.alt_try.insert(id.clone(), (now + backoff, (backoff * 2).min(Duration::from_secs(120))));
                     self.dial_bt(id, dev);
                 }
             }
