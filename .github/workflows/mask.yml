@@ -9,7 +9,7 @@ permissions:
   contents: read
 concurrency:
   group: mask-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   probe:
     strategy:
@@ -26,7 +26,13 @@ jobs:
           workspaces: crates/ultralinking-core
       - run: cargo build --example mask_probe --manifest-path crates/ultralinking-core/Cargo.toml --target-dir probe-target
       - if: runner.os == 'macOS'
-        run: ./probe-target/debug/examples/mask_probe
+        timeout-minutes: 4
+        run: |
+          # 桌面换成亮的纯色，好看出变没变黑
+          ls "/System/Library/Desktop Pictures/Solid Colors" || true
+          osascript -e 'tell application "System Events" to tell every desktop to set picture to "/System/Library/Desktop Pictures/Solid Colors/Yellow.png"' || true
+          sleep 3
+          ./probe-target/debug/examples/mask_probe
       - if: runner.os == 'Windows'
         timeout-minutes: 4
         shell: pwsh
