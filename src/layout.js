@@ -16,8 +16,14 @@ function clamp(v, lo, hi) {
 
 // 一块屏的实际大小（排列单位）。系统报的物理尺寸不可信（0、比例对不上）时按「1 逻辑点 ≈ 0.25 毫米」估。
 // 和 geometry.rs 的 base_size 一致。
-export function baseSize(s) {
+// 竖着用的屏：有的系统按面板（横的）报毫米数，像素竖、毫米横就对调（和 geometry.rs 一致）
+function mmOf(s) {
   const [pw, ph] = s.physicalMm ?? [0, 0];
+  return (ph > pw) !== (s.height > s.width) && pw !== ph ? [ph, pw] : [pw, ph];
+}
+
+export function baseSize(s) {
+  const [pw, ph] = mmOf(s);
   const ar = Math.max(1, s.height) / Math.max(1, s.width);
   const trusted = pw >= 80 && ph >= 40 && Math.abs(ph / pw / ar - 1) < 0.15;
   const w = trusted ? pw * UNITS_PER_MM : s.width / Math.max(0.1, s.scale ?? 1);
@@ -26,7 +32,7 @@ export function baseSize(s) {
 
 // 对角线英寸（显示在屏上），没有可信的物理尺寸就不显示
 export function inches(s) {
-  const [pw, ph] = s.physicalMm ?? [0, 0];
+  const [pw, ph] = mmOf(s);
   const ar = Math.max(1, s.height) / Math.max(1, s.width);
   if (!(pw >= 80 && ph >= 40 && Math.abs(ph / pw / ar - 1) < 0.15)) return null;
   return Math.round(Math.hypot(pw, ph) / 25.4);

@@ -1,6 +1,12 @@
 //! 引擎里剪贴板和跨电脑截屏那一部分。
 //!
-//! 剪贴板跟着键鼠走（和以前一样）：键鼠交给哪台，本机剪贴板就在那一刻送过去。现在除了纯文字，
+//! 剪贴板跟着人走，规则两条：
+//! 1. 键鼠（推边、热键、地图总览直接操控、总览大图上「操作」）交给哪台，本机剪贴板就在那一刻送过去。
+//! 2. 控制方手里永远是最新的：一台电脑正被别的电脑操作（键鼠或只有键盘）时，它的剪贴板一变就送给操作它的那台；
+//!    控制方收到后，键鼠此刻要是已经在第三台上，再接着送过去。所以不管从哪条路回来、跳到哪台，
+//!    在哪台复制的都跟着。没人在操作的电脑自己复制，不送给谁。
+//!
+//! 现在除了纯文字，
 //! 还带 HTML / RTF（带格式的文字）、图片、复制的文件。小的直接放在消息里；大的（大图、大段带格式文字）
 //! 和复制的文件走拖放传文件那条加密数据连接，不和键鼠排队。对方取完再一次性放进它的剪贴板，
 //! 这期间对方要是自己又复制了别的，就不覆盖。
@@ -21,12 +27,18 @@ const PART_MIN: usize = 32 * 1024;
 const FETCH_MAX: u64 = 2 << 30;
 /// 超过这么大才在屏幕下方显示进度（小图一闪而过的提示只会打扰）
 const HUD_MIN: u64 = 8 << 20;
+/// 被操作时复制的文件，合计不超过这么多就马上送给控制方；更大的等人离开这台时再送
+const EAGER_FILES_MAX: u64 = 64 << 20;
 /// 请别的电脑截屏，多久没回音算失败
 const SHOT_WAIT: Duration = Duration::from_secs(20);
 
 pub(super) enum ClipReq {
     /// 读本机剪贴板，打包好发给 peer
     Read { peer: String },
+    /// 每 0.25 秒：本机正被 peers 操作。剪贴板从上次看过之后变了（不是别的电脑写进来的）就发给它们。
+    /// peers 为空 = 没人在操作，下次有人操作时从那一刻的内容算起（之前的旧内容不送）
+    /// leaving = 人正离开本机（最后一次）：复制的大文件也送；平时大文件等人离开时再送，免得复制了只在本机用也传一遍
+    Poll { peers: Vec<String>, leaving: bool },
     /// 只有文字（老版本的电脑发来的、AI 助手写的）
     Set(String),
     /// 读给 AI 助手（peer 为空 = 本机的助手要）
@@ -74,119 +86,170 @@ pub(super) fn clipboard_thread(ev: UnboundedSender<Ev>, ctx: ClipCtx) -> std::sy
         // 本机最后一次写入后的变化计数和那份内容的指纹：读回来时用原来的指纹，不会被当成新内容发回去
         let mut written: Option<(u64, u64)> = None;
         let mut marks: HashMap<u64, u64> = HashMap::new();
+        // Poll 上次看到的变化计数（None = 没人在操作本机）
+        let mut polled: Option<u64> = None;
+        let mut cb_bad = false;
         while let Ok(req) = rx.recv() {
             if cb.is_none() {
-                cb = match &ctx.memory {
-                    Some(m) => Some(Box::new(m.clone())),
-                    None => clipboard::native().ok(),
-                };
+                cb = fresh(&ctx);
             }
             let Some(c) = cb.as_mut() else { continue };
-            match req {
-                ClipReq::Read { peer } => {
-                    let seq = c.seq();
-                    if cache.as_ref().map(|x| x.0) != Some(seq) {
-                        let content = match c.read() {
-                            Ok(v) => v,
-                            Err(e) => {
-                                log::info!("读剪贴板失败：{e}");
-                                cb = None;
-                                continue;
-                            }
-                        };
-                        let sum = match written {
-                            Some((s, sum)) if s == seq => sum,
-                            _ => content.sum(),
-                        };
-                        cache = Some((seq, package(&ctx, content, sum)));
+            let (peers, poll, leaving) = match req {
+                ClipReq::Read { peer } => (vec![peer], false, false),
+                ClipReq::Poll { peers, leaving } => (peers, true, leaving),
+                other => {
+                    handle(c.as_mut(), other, &ev, &mut cb_bad, &mut written, &mut marks);
+                    if cb_bad {
+                        cb = None;
+                        cb_bad = false;
                     }
-                    let data = cache.as_ref().unwrap().1.clone();
-                    if ev.send(Ev::ClipData { peer, data: Box::new(data) }).is_err() {
-                        break;
+                    continue;
+                }
+            };
+            let seq = c.seq();
+            let last_seen = polled;
+            if poll {
+                polled = (!peers.is_empty()).then_some(seq);
+                // 刚开始被操作（从这一刻算起）、没变、或者是别的电脑刚写进来的：都不用送
+                if peers.is_empty() || last_seen.is_none_or(|l| l == seq) || written.is_some_and(|w| w.0 == seq) {
+                    continue;
+                }
+            }
+            if cache.as_ref().map(|x| x.0) != Some(seq) {
+                // Windows 上剪贴板偶尔被别的程序占着：重建一次再读，读不到这次就算了（不能让对方一直拿不到）
+                let mut got = c.read();
+                if got.is_err() {
+                    if let Some(n) = fresh(&ctx) {
+                        cb = Some(n);
+                        got = cb.as_mut().unwrap().read();
                     }
                 }
-                ClipReq::Set(t) => {
-                    if c.set_text(&t).is_err() {
-                        cb = None; // 下次重建（Windows 上剪贴板偶尔被别的程序占着）
-                    }
-                }
-                ClipReq::Fetch { peer } => {
-                    let mut text = c.get_text().unwrap_or_default();
-                    if text.len() > net::MAX_MSG / 2 {
-                        let mut cut = net::MAX_MSG / 2;
-                        while !text.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        text.truncate(cut);
-                    }
-                    if ev.send(Ev::Fetched { peer, text }).is_err() {
-                        break;
-                    }
-                }
-                ClipReq::Paste { text, mac } => {
-                    // 原来的内容整份留着（图片、文件也算），粘贴完放回去
-                    let old = c.read().ok().filter(|o| !o.is_empty());
-                    if c.set_text(&text).is_err() {
+                let content = match got {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::info!("读剪贴板失败：{e}");
                         cb = None;
                         continue;
                     }
-                    if ev.send(Ev::PasteKeys { mac }).is_err() {
-                        break;
-                    }
-                    // 等目标程序读完再换回原来的内容（有的程序粘贴时才异步去读）
-                    std::thread::sleep(Duration::from_millis(1500));
-                    if let Some(old) = old {
-                        if c.get_text().as_deref() == Some(text.as_str()) {
-                            let _ = c.write(&old);
-                        }
-                    }
-                }
-                ClipReq::Info(reply) => {
-                    let seq = c.seq();
-                    let _ = reply.send(match c.read() {
-                        Ok(content) => describe(seq, &content),
-                        Err(e) => serde_json::json!({ "ok": false, "error": e }),
-                    });
-                }
-                ClipReq::Mark(id) => {
-                    marks.insert(id, c.seq());
-                }
-                ClipReq::Write { mut content, parts, sum, guard, tag } => {
-                    let res = (|| {
-                        if let Some(g) = guard {
-                            if marks.remove(&g).is_some_and(|s| s != c.seq()) {
-                                return Err("superseded".to_string());
-                            }
-                        }
-                        for p in &parts {
-                            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                            let b = std::fs::read(p).map_err(|e| e.to_string())?;
-                            match ext.as_str() {
-                                "png" => content.png = Some(b),
-                                "html" => content.html = Some(String::from_utf8_lossy(&b).to_string()),
-                                "rtf" => content.rtf = Some(String::from_utf8_lossy(&b).to_string()),
-                                _ => {}
-                            }
-                        }
-                        c.write(&content)?;
-                        Ok(())
-                    })();
-                    match &res {
-                        Ok(()) => written = Some((c.seq(), sum)),
-                        Err(e) if e != "superseded" => {
-                            log::info!("写剪贴板失败：{e}");
-                            cb = None;
-                        }
-                        Err(_) => {}
-                    }
-                    if tag != 0 && ev.send(Ev::ClipWritten { tag, res }).is_err() {
-                        break;
-                    }
-                }
+                };
+                let sum = match written {
+                    Some((s, sum)) if s == seq => sum,
+                    _ => content.sum(),
+                };
+                cache = Some((seq, package(&ctx, content, sum)));
+            }
+            let data = &cache.as_ref().unwrap().1;
+            if poll && !leaving && data.files && data.offer.as_ref().is_some_and(|o| o.total() > EAGER_FILES_MAX) {
+                polled = last_seen; // 大文件：等人离开时那次再送
+                continue;
+            }
+            if poll {
+                log::info!("本机正被 {peers:?} 操作，剪贴板变了：送过去");
+            }
+            if peers.into_iter().any(|peer| ev.send(Ev::ClipData { peer, data: Box::new(data.clone()) }).is_err()) {
+                break;
             }
         }
     });
     tx
+}
+
+fn fresh(ctx: &ClipCtx) -> Option<Box<dyn Board>> {
+    match &ctx.memory {
+        Some(m) => Some(Box::new(m.clone())),
+        None => clipboard::native().ok(),
+    }
+}
+
+/// 读、写以外的请求。bad=true：剪贴板对象坏了，下次重建
+fn handle(c: &mut dyn Board, req: ClipReq, ev: &UnboundedSender<Ev>, bad: &mut bool, written: &mut Option<(u64, u64)>, marks: &mut HashMap<u64, u64>) {
+    match req {
+        ClipReq::Read { .. } | ClipReq::Poll { .. } => {}
+        ClipReq::Set(t) => {
+            // 别的电脑 / AI 写进来的，不算本机复制（不会被 Poll 当成新内容送回去）
+            match c.set_text(&t) {
+                Ok(()) => *written = Some((c.seq(), Content { text: Some(t), ..Default::default() }.sum())),
+                Err(_) => *bad = true, // 下次重建（Windows 上剪贴板偶尔被别的程序占着）
+            }
+        }
+        ClipReq::Fetch { peer } => {
+            let mut text = c.get_text().unwrap_or_default();
+            if text.len() > net::MAX_MSG / 2 {
+                let mut cut = net::MAX_MSG / 2;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+            }
+            if ev.send(Ev::Fetched { peer, text }).is_err() {
+                return;
+            }
+        }
+        ClipReq::Paste { text, mac } => {
+            // 原来的内容整份留着（图片、文件也算），粘贴完放回去
+            let old = c.read().ok().filter(|o| !o.is_empty());
+            if c.set_text(&text).is_err() {
+                *bad = true;
+                return;
+            }
+            if ev.send(Ev::PasteKeys { mac }).is_err() {
+                return;
+            }
+            // 等目标程序读完再换回原来的内容（有的程序粘贴时才异步去读）
+            std::thread::sleep(Duration::from_millis(1500));
+            if let Some(old) = old {
+                if c.get_text().as_deref() == Some(text.as_str()) {
+                    let _ = c.write(&old);
+                }
+            }
+            // 临时换上又换回来的不算本机复制
+            if let Ok(now) = c.read() {
+                *written = Some((c.seq(), now.sum()));
+            }
+        }
+        ClipReq::Info(reply) => {
+            let seq = c.seq();
+            let _ = reply.send(match c.read() {
+                Ok(content) => describe(seq, &content),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }),
+            });
+        }
+        ClipReq::Mark(id) => {
+            marks.insert(id, c.seq());
+        }
+        ClipReq::Write { mut content, parts, sum, guard, tag } => {
+            let res = (|| {
+                if let Some(g) = guard {
+                    if marks.remove(&g).is_some_and(|s| s != c.seq()) {
+                        return Err("superseded".to_string());
+                    }
+                }
+                for p in &parts {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let b = std::fs::read(p).map_err(|e| e.to_string())?;
+                    match ext.as_str() {
+                        "png" => content.png = Some(b),
+                        "html" => content.html = Some(String::from_utf8_lossy(&b).to_string()),
+                        "rtf" => content.rtf = Some(String::from_utf8_lossy(&b).to_string()),
+                        _ => {}
+                    }
+                }
+                c.write(&content)?;
+                Ok(())
+            })();
+            match &res {
+                Ok(()) => *written = Some((c.seq(), sum)),
+                Err(e) if e != "superseded" => {
+                    log::info!("写剪贴板失败：{e}");
+                    *bad = true;
+                }
+                Err(_) => {}
+            }
+            if tag != 0 && ev.send(Ev::ClipWritten { tag, res }).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// 把本机剪贴板的内容打包成一条消息：小的放进去，大的写成文件登记给对方取
@@ -245,7 +308,9 @@ fn package(ctx: &ClipCtx, c: Content, sum: u64) -> ClipData {
 }
 
 /// 走蓝牙时只发放得下的部分（蓝牙每秒只有几十 KB）
-fn for_bluetooth(mut d: ClipData) -> Option<ClipData> {
+/// 返回（要发的，记在 clip_known 里的指纹）：删减过就用另一个指纹，换回局域网后同一份内容还会完整送一次
+fn for_bluetooth(mut d: ClipData) -> Option<(ClipData, u64)> {
+    let before = d.clone();
     d.offer = None;
     d.files = false;
     let rich = d.html.as_ref().map_or(0, String::len) + d.rtf.as_ref().map_or(0, String::len) + d.png.as_ref().map_or(0, Vec::len);
@@ -258,7 +323,10 @@ fn for_bluetooth(mut d: ClipData) -> Option<ClipData> {
     if text > BT_CLIP_MAX {
         d.text = None;
     }
-    (d.text.is_some() || d.png.is_some() || d.html.is_some() || d.rtf.is_some()).then_some(d)
+    (d.text.is_some() || d.png.is_some() || d.html.is_some() || d.rtf.is_some()).then(|| {
+        let mark = if d == before { d.sum } else { !d.sum };
+        (d, mark)
+    })
 }
 
 /// 正在取的剪贴板内容（同一时间只取最新的一份）
@@ -292,6 +360,8 @@ pub(super) struct ShotWait {
 pub(super) struct ClipState {
     pub fetch: Option<ClipFetch>,
     pub shots: HashMap<u64, ShotWait>,
+    /// 上个 tick 有电脑在操作本机（剪贴板线程在看变化）
+    pub polling: bool,
 }
 
 fn rand_id() -> u64 {
@@ -319,18 +389,22 @@ impl Engine {
             }
             return;
         }
-        if self.clip_known.get(&peer) == Some(&d.sum) {
+        let full = d.sum;
+        if self.clip_known.get(&peer) == Some(&full) {
             return;
         }
-        let sum = d.sum;
-        let d = if self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
+        let (d, sum) = if self.via(&peer).is_some_and(|v| v.is_bluetooth()) {
             match for_bluetooth(d) {
-                Some(d) => d,
+                Some(v) => v,
                 None => return,
             }
         } else {
-            d
+            (d, full)
         };
+        // 走蓝牙时这份删减过的已经送过
+        if self.clip_known.get(&peer) == Some(&sum) {
+            return;
+        }
         if d.text.is_none() && d.html.is_none() && d.rtf.is_none() && d.png.is_none() && d.offer.is_none() {
             return;
         }
@@ -363,6 +437,7 @@ impl Engine {
         let Some(offer) = d.offer.filter(|o| o.total() <= FETCH_MAX) else {
             if !content.is_empty() {
                 let _ = c.send(ClipReq::Write { content, parts: vec![], sum: d.sum, guard: None, tag: 0 });
+                self.clip_onward(&peer);
             }
             return;
         };
@@ -371,6 +446,7 @@ impl Engine {
         let (Ok(paths), false) = (staged, addrs.is_empty()) else {
             if !content.is_empty() && !d.files {
                 let _ = c.send(ClipReq::Write { content, parts: vec![], sum: d.sum, guard: None, tag: 0 });
+                self.clip_onward(&peer);
             }
             return;
         };
@@ -406,6 +482,7 @@ impl Engine {
                     if let Some(c) = &self.clip {
                         let _ = c.send(ClipReq::Write { content, parts, sum: f.sum, guard: Some(p.id), tag: 0 });
                     }
+                    self.clip_onward(&f.from);
                 }
                 State::Failed | State::Cancelled => {
                     let f = self.clipst.fetch.take().unwrap();
@@ -414,6 +491,7 @@ impl Engine {
                         if let Some(c) = &self.clip {
                             let _ = c.send(ClipReq::Write { content: f.content, parts: vec![], sum: f.sum, guard: Some(p.id), tag: 0 });
                         }
+                        self.clip_onward(&f.from);
                     }
                 }
                 _ => {}
@@ -628,8 +706,58 @@ impl Engine {
         }
     }
 
-    /// 每个 tick：等太久的截屏算失败
+    /// 正在操作本机的电脑（键鼠过来的、只有键盘过来的）：本机剪贴板一变就送给它们
+    fn clip_drivers(&self) -> Vec<String> {
+        if !self.collab {
+            return vec![];
+        }
+        let mut v: Vec<String> = self.kb_from.keys().cloned().collect();
+        v.extend(self.controlled_by.clone());
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// 别的电脑送来的内容写进本机后：键鼠此刻在另一台上（推边经过本机到了下一台、热键跳走、总览里在操作），
+    /// 接着送过去，让人在哪台都拿到最新复制的。from = 送来的那台，不送回去
+    pub(super) fn clip_onward(&self, from: &str) {
+        let Some(c) = &self.clip else { return };
+        let mut to: Vec<&str> = Vec::new();
+        if let Focus::Remote { peer, .. } = &self.focus {
+            to.push(peer);
+        }
+        to.extend(self.view_ctl.as_deref());
+        for p in to {
+            if p != from {
+                let _ = c.send(ClipReq::Read { peer: p.to_string() });
+            }
+        }
+    }
+
+    /// 本机正被操作时看剪贴板变没变（每个 tick；刚开始被操作时马上一次，记下从哪一刻算起）
+    pub(super) fn clip_poll(&mut self) {
+        self.clip_poll_as(false);
+    }
+
+    /// 人正离开本机：最后看一眼，复制的大文件也送
+    pub(super) fn clip_poll_leaving(&mut self) {
+        self.clip_poll_as(true);
+    }
+
+    fn clip_poll_as(&mut self, leaving: bool) {
+        if let Some(c) = &self.clip {
+            let peers = self.clip_drivers();
+            // 没人操作时只在刚停下那一次说一声（清掉起点），不用每 0.25 秒问
+            if !peers.is_empty() || self.clipst.polling {
+                self.clipst.polling = !peers.is_empty();
+                let _ = c.send(ClipReq::Poll { peers, leaving });
+            }
+        }
+    }
+
+    /// 每个 tick：看剪贴板；等太久的截屏算失败
     pub(super) fn clip_tick(&mut self) {
+        self.clip_poll();
         let late: Vec<u64> = self.clipst.shots.iter().filter(|(_, s)| s.dl.is_none() && s.at.elapsed() > SHOT_WAIT).map(|(k, _)| *k).collect();
         for k in late {
             self.shot_done(k, Err("timeout".into()));
@@ -704,7 +832,10 @@ mod tests {
     #[test]
     fn bluetooth_gets_only_what_fits() {
         let d = ClipData { sum: 1, text: Some("x".into()), png: Some(vec![0; 100_000]), offer: Some(DragOffer { id: 1, src: "a".into(), port: 1, items: vec![] }), files: true, ..Default::default() };
-        let b = for_bluetooth(d).unwrap();
+        let (b, mark) = for_bluetooth(d).unwrap();
+        assert_ne!(mark, 1, "删减过的不能记成整份送过了");
+        let whole = ClipData { sum: 5, text: Some("x".into()), ..Default::default() };
+        assert_eq!(for_bluetooth(whole.clone()), Some((whole, 5)));
         assert!(b.png.is_none() && b.offer.is_none() && !b.files);
         assert_eq!(b.text.as_deref(), Some("x"));
         let only_files = ClipData { sum: 1, offer: Some(DragOffer { id: 1, src: "a".into(), port: 1, items: vec![] }), files: true, ..Default::default() };

@@ -37,6 +37,9 @@ export async function listDevices() {
   // 性能测试用：?stress=30 生成 30 台各带 1~3 块屏的电脑
   const n = Number(new URLSearchParams(location.search).get("stress"));
   if (n > 0) return stressDevices(n);
+  // 预览用户真实的三台（外星人接 Mac+TD、ASUS 接三台）：?real=1；?real=td 外星人归 TD
+  const real = new URLSearchParams(location.search).get("real");
+  if (real) return realDevices(real);
   const list = structuredClone(MOCK_DEVICES);
   // 预览「暂时不在被跳过」：?absent=macbook:locked
   for (const kv of (new URLSearchParams(location.search).get("absent") ?? "").split(",").filter(Boolean)) {
@@ -45,6 +48,21 @@ export async function listDevices() {
     if (d) d.absent = why || "locked";
   }
   return list;
+}
+
+function realDevices(who) {
+  const aw = (id, x) => ({ id, name: "AW2726DL", width: 2560, height: 1440, x, y: 0, physicalMm: [597, 336] });
+  const asus = (id, x) => ({ id, name: "ASUS PA279", width: 2560, height: 1440, x, y: 0, physicalMm: [597, 336] });
+  const awOwner = who === "td" ? "td" : "mac";
+  const own = (pairs) => Object.fromEntries(pairs);
+  return [
+    { id: "mac", name: "Mac Studio", os: "macos", online: true, local: true, displays: [aw("4", 0), asus("5", 2560)],
+      owners: own([["4", awOwner], ["5", "lex"]]), elsewhere: [awOwner === "mac" ? null : "4", "5"].filter(Boolean) },
+    { id: "td", name: "TRUE_DRAGON", os: "windows", online: true, local: false, displays: [{ id: "DISPLAY1", name: "Display 1", width: 2560, height: 1600, x: 0, y: 0, physicalMm: [344, 215] }, aw("DISPLAY6", 2560), asus("DISPLAY5", 5120)],
+      owners: own([["DISPLAY6", awOwner], ["DISPLAY5", "lex"]]), elsewhere: [awOwner === "td" ? null : "DISPLAY6", "DISPLAY5"].filter(Boolean) },
+    { id: "lex", name: "LEXZEON", os: "windows", online: true, local: false, displays: [{ id: "DISPLAY1", name: "Display 1", width: 2880, height: 1920, x: 0, y: 0, physicalMm: [285, 190] }, asus("DISPLAY2", -2560)],
+      owners: own([["DISPLAY2", "lex"]]) },
+  ];
 }
 
 function stressDevices(n) {
@@ -123,6 +141,15 @@ export async function setSharedPref(key, value) {
   const p = await sharedPrefs();
   store.set("ul.prefs", JSON.stringify({ ...p, [key]: value }));
 }
+// 自更新：本机版本和状态；手点「检查更新」（want：latest / preview / 标签）
+export async function updateStatus() {
+  if (inTauri) return tauri.core.invoke("update_status");
+  return { build: "dev", phase: "idle", done: 0, total: 0, checkedAt: 0, manual: false };
+}
+export async function updateNow(want = "latest") {
+  if (inTauri) return tauri.core.invoke("update_now", { want });
+  return { ok: false, error: "unsupported" };
+}
 export function onPrefsChanged(cb) {
   if (inTauri) tauri.event.listen("prefs-changed", (e) => cb(e.payload ?? {}));
 }
@@ -167,6 +194,30 @@ export async function pairCode(code) {
 
 export async function pairCancel() {
   if (inTauri) return tauri.core.invoke("pair_cancel");
+}
+
+export async function relinkDisplay(id) {
+  if (inTauri) return tauri.core.invoke("relink_display", { id });
+}
+
+export async function releaseStuckButtons() {
+  if (inTauri) return tauri.core.invoke("release_stuck_buttons");
+  return [1];
+}
+
+export async function refreshMonitors() {
+  if (inTauri) return tauri.core.invoke("refresh_monitors");
+}
+
+// 遮罩：那块屏只在人眼里变黑。预览里只改画面上的状态
+export async function maskDisplay(dev, display, on) {
+  if (inTauri) return tauri.core.invoke("mask_display", { dev, display, on });
+  const d = MOCK_DEVICES.find((x) => x.id === dev);
+  if (d) d.masked = on ? [...new Set([...(d.masked ?? []), display])] : (d.masked ?? []).filter((x) => x !== display);
+}
+export async function unmaskAll() {
+  if (inTauri) return tauri.core.invoke("unmask_all");
+  for (const d of MOCK_DEVICES) d.masked = [];
 }
 
 export async function enableIdleMonitors() {

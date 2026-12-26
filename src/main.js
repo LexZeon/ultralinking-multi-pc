@@ -67,6 +67,7 @@ async function init() {
   setupWelcome();
   if (!api.inTauri) setupFakeTray();
   setupMap();
+  setupMonMenu();
   const pb = $("pref-border");
   pb.checked = await api.getBorderPref();
   pb.addEventListener("change", () => api.setBorderPref(pb.checked));
@@ -79,9 +80,39 @@ async function init() {
   const pk = $("pref-keep-awake");
   pk.checked = shared.keepAwake !== false;
   pk.addEventListener("change", () => api.setSharedPref("keepAwake", pk.checked));
+  // 自动更新（默认开，所有电脑共用）
+  const pu = $("pref-auto-update");
+  pu.checked = shared.autoUpdate !== false;
+  pu.addEventListener("change", () => api.setSharedPref("autoUpdate", pu.checked));
+  $("update-btn").addEventListener("click", async () => {
+    $("update-btn").disabled = true;
+    const r = await api.updateNow("latest");
+    if (r && !r.ok && r.error !== "busy") showToast(t("updateFailed", { why: updateWhy(r.error) }), 5000);
+    renderUpdate();
+  });
   const pl = $("pref-lock-together");
   pl.checked = shared.lockTogether === true;
   pl.addEventListener("change", () => api.setSharedPref("lockTogether", pl.checked));
+  // 显示器操控：只读 / 读写（默认读写，所有电脑共用）
+  setMonMode(shared.monitorControl);
+  // 刷新显示器：主页工具栏上，只读时灰掉
+  $("refresh-mon").addEventListener("click", async () => {
+    const b = $("refresh-mon");
+    b.disabled = true;
+    b.classList.add("spin");
+    await api.refreshMonitors();
+    showToast(t("refreshMonitorsDone"), 4000);
+    // 切输入 + 降分辨率再拉回大约要 8 秒，这期间别重复按
+    setTimeout(() => {
+      b.classList.remove("spin");
+      b.disabled = monMode === "read";
+    }, 8000);
+  });
+  for (const b of document.querySelectorAll("#mon-mode button"))
+    b.addEventListener("click", () => {
+      setMonMode(b.dataset.mode);
+      api.setSharedPref("monitorControl", b.dataset.mode);
+    });
   live.init({
     stage,
     mode: () => mode,
@@ -104,10 +135,23 @@ async function init() {
   }).observe(stage);
 }
 
+// 手上正在改（拖屏、调大小、给分组起名）：这时重画会把手里的东西换掉、把改到一半的样子存出去。
+// 先记着有通知来过，改完再读
+let holding = false; // 正在拖屏或调大小
+let refreshLater = false;
+const editing = () => holding || !!document.querySelector(".group-input");
+function editDone() {
+  if (!refreshLater || editing()) return;
+  refreshLater = false;
+  refreshDevices();
+}
+
 // 面板没有未保存的改动时，重新读一遍布局（命令行或别的地方可能改过）
 async function reloadIfClean() {
-  if (key() !== saved || saveTimer || stage.querySelector(".dragging")) return;
+  const dirty = () => key() !== saved || saveTimer || editing();
+  if (dirty()) return;
   const stored = await api.loadLayout();
+  if (dirty()) return; // 读的这一会儿里用户动了手
   const next = mergeLayout(stored, devices);
   const nextGroups = loadGroups(stored);
   const nextDisabled = new Set(stored?.links?.disabled ?? []);
@@ -218,7 +262,7 @@ function setupViews() {
     $(`tab-${next}`).focus();
   });
   window.addEventListener("hashchange", () => viewFromHash() && setView(viewFromHash(), false));
-  api.onOpenView((v) => (v === "ai" ? openAi() : VIEWS.includes(v) && setView(v)));
+  api.onOpenView((v) => (v === "ai" ? openAi() : v === "update" ? openSettings() : VIEWS.includes(v) && setView(v)));
   setView(viewFromHash() ?? "arrange", false, true);
 }
 
@@ -419,7 +463,9 @@ function build() {
     el.classList.toggle("offline", !usable(d));
     // 自动识别：同一块显示器接在两台电脑上，此刻切到了另一台（读显示器的输入源得知）
     const shows = showsElsewhere(d, s);
-    el.classList.toggle("away", away.has(r.id) || !!shows);
+    // 显示器关着 / 待机（读显示器得知）：像拔掉一样，光标跳过它
+    const dark = !!d.dark?.includes(s.id);
+    el.classList.toggle("away", away.has(r.id) || !!shows || dark);
     el.classList.toggle("elsewhere", !!shows);
     el.dataset.id = r.id;
     el.innerHTML = `<span class="art a${(n - 1) % 5}"></span><span class="num"></span>
@@ -438,15 +484,32 @@ function build() {
       pill.textContent = shows === true ? t("elsewhereAny") : t("elsewhereTag", { name: shows });
       el.append(pill);
       el.title = t("elsewhereTip", { screen: s.name });
+    } else if (dark && usable(d)) {
+      const pill = document.createElement("span");
+      pill.className = "off-pill";
+      pill.textContent = t("darkTag");
+      el.append(pill);
+      el.title = t("darkTip", { screen: s.name });
+    }
+    // 遮罩开着：人眼里是黑的，电脑照常干活
+    if (d.online && d.masked?.includes(s.id)) {
+      el.classList.add("masked");
+      if (!el.querySelector(".off-pill")) {
+        const pill = document.createElement("span");
+        pill.className = "off-pill";
+        pill.textContent = t("maskTag");
+        el.append(pill);
+      }
+      el.title = t("maskTag");
     }
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
-    const twin = twinOf(r); // 同一块显示器在另一台电脑上的那份（叠在它下面）
+    const twins = copiesOf(r); // 同一块显示器在别的电脑上的那几份（叠在它下面）
     const inch = inches(s);
     const pct = Math.round((r.w / baseSize(s).w) * 100);
     el.querySelector(".meta").textContent =
-      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) && !shows ? " · " + t("awayTag") : ""}${twin && !isOff(r) ? " · " + t("twinAlso", { name: devices[devIndex(twin.dev)].name }) : ""}`;
+      `${r.di === 0 ? (OS_LABEL[d.os] ?? d.os) + " · " : ""}${inch ? inch + "″ · " : ""}${s.width}×${s.height}${pct !== 100 ? " · " + pct + "%" : ""}${away.has(r.id) && !shows ? " · " + t("awayTag") : ""}${twins.length && !isOff(r) ? " · " + t("twinAlso", { name: twins.map((x) => devices[devIndex(x.dev)].name).join("、") }) : ""}`;
     el.querySelector(".meta").title = el.querySelector(".meta").textContent; // 屏小被截断时，悬停看全
     // 左上角：「这块屏现在给别的电脑用」开关（显示器切到了另一台电脑的输入）
     const ab = document.createElement("button");
@@ -661,6 +724,30 @@ function showToast(text, ms = 2600, action = null) {
   toastTimer = setTimeout(() => (toast.hidden = true), ms);
 }
 
+// 系统里某个鼠标键一直按着（点不动）：提示并给一个「松开」，面板弹出来时按钮已经选中，按回车就行（鼠标可能点不了）
+function showStuck(buttons) {
+  const toast = $("toast");
+  if (!buttons.length) {
+    if (toast.dataset.stuck) {
+      delete toast.dataset.stuck;
+      toast.hidden = true;
+    }
+    return;
+  }
+  const names = buttons.map((b) => t(["stuckLeft", "stuckRight", "stuckMiddle"][b] || "stuckRight")).join(t("listSep"));
+  showToast(t("stuckButton", { b: names }), 120000, {
+    label: t("stuckRelease"),
+    run: async () => {
+      await api.releaseStuckButtons();
+      delete toast.dataset.stuck;
+      showToast(t("stuckReleased"));
+    },
+  });
+  toast.dataset.stuck = "1";
+  const btn = toast.querySelector("button");
+  if (btn) setTimeout(() => btn.focus(), 50);
+}
+
 async function controlFromMap(dev) {
   const d = devices[devIndex(dev)];
   if (!selected.has(dev) || selected.size > 1) {
@@ -690,6 +777,60 @@ function isMac() {
   return /Mac/.test(navigator.platform || navigator.userAgent);
 }
 const escKey = () => (isMac() ? "⌃⌥⎋" : "Ctrl+Alt+Esc");
+
+// —— 右键点显示器：遮罩 ——
+// 同一块显示器接着几台电脑：几份一起遮，切到哪台的输入都是黑的
+const maskTargets = (r) => [r, ...copiesOf(r)].map((x) => ({ d: devices[devIndex(x.dev)], s: devices[devIndex(x.dev)]?.displays[x.di] })).filter((x) => x.d?.online && x.s);
+const isMasked = ({ d, s }) => !!d.masked?.includes(s.id);
+const allScreens = () => devices.filter((d) => d.online).flatMap((d) => d.displays.map((s) => ({ d, s })));
+
+function setupMonMenu() {
+  const menu = $("mon-menu");
+  let target = [];
+  const close = () => (menu.hidden = true);
+  stage.addEventListener("contextmenu", (e) => {
+    const el = e.target.closest(".monitor");
+    if (!el) return;
+    e.preventDefault();
+    const r = rects.find((x) => x.id === el.dataset.id);
+    target = r ? maskTargets(r) : [];
+    if (!target.length) return close();
+    $("mask-one").firstElementChild.textContent = t(target.some(isMasked) ? "maskOff" : "maskOn");
+    $("mask-one").lastElementChild.textContent = target.some(isMasked) ? "Shift+Esc" : "";
+    $("mask-all").firstElementChild.textContent = t(allScreens().every(isMasked) ? "maskAllOff" : "maskAll");
+    menu.hidden = false;
+    menu.style.left = `${Math.max(8, Math.min(e.clientX, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(e.clientY, innerHeight - menu.offsetHeight - 8))}px`;
+    $("mask-one").focus({ preventScroll: true });
+  });
+  const run = async (list, on) => {
+    close();
+    // 面板所在的这台放最后：先把别的屏都交代好
+    for (const { d, s } of [...list].sort((a, b) => a.d.local - b.d.local)) if (isMasked({ d, s }) !== on) await api.maskDisplay(d.id, s.id, on);
+    // Windows 的通知在普通窗口够不着的一层，遮不住：趁开的时候说一声
+    if (on) list.some(({ d }) => d.os === "windows") ? showToast(t("maskDoneWindows"), 9000) : showToast(t("maskDone"), 5000);
+    if (!api.inTauri) refreshDevices();
+  };
+  $("mask-one").addEventListener("click", () => run(target, !target.some(isMasked)));
+  $("mask-all").addEventListener("click", async () => {
+    if (!allScreens().every(isMasked)) return run(allScreens(), true);
+    close();
+    await api.unmaskAll();
+    if (!api.inTauri) refreshDevices();
+  });
+  // 点别处、Esc、滚动、窗口失去焦点就收起
+  document.addEventListener("pointerdown", (e) => !menu.contains(e.target) && close(), true);
+  stage.addEventListener("wheel", close, { passive: true });
+  window.addEventListener("blur", close);
+  menu.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") close();
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") $(document.activeElement === $("mask-one") ? "mask-all" : "mask-one").focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  if (!api.inTauri) document.addEventListener("keydown", async (e) => e.key === "Escape" && e.shiftKey && (await api.unmaskAll(), refreshDevices()));
+}
 
 // —— 选择 ——
 function select(dev, additive) {
@@ -721,13 +862,14 @@ function startDrag(e, r) {
   const whole = e.altKey || u !== r.dev;
   const base = whole ? rects.filter((x) => unit(x) === u) : [r];
   // 同一块显示器接在两台电脑上（已经分清给谁用了）：两份叠在一起，一起挪
-  const group = [...base, ...base.map(twinOf).filter((t) => t && !base.includes(t))];
+  const group = [...new Set([...base, ...base.flatMap(copiesOf)])];
   const others = rects.filter((x) => !group.includes(x));
   const gEls = group.map((g) => els.get(g.id));
   els.forEach((m, id) => m.classList.toggle("selected", selected.has(rects.find((x) => x.id === id)?.dev)));
   stage.classList.add("dragging-any");
   const target = e.currentTarget;
   target.setPointerCapture(e.pointerId);
+  holding = true;
   const start = { px: e.clientX, py: e.clientY, pos: group.map((g) => ({ x: g.x, y: g.y })) };
   let movedAny = false;
   const move = (ev) => {
@@ -750,11 +892,13 @@ function startDrag(e, r) {
     target.removeEventListener("pointerup", up);
     target.removeEventListener("pointercancel", up);
     stage.classList.remove("dragging-any");
+    holding = false;
     guides = [];
     gEls.forEach((el) => el.classList.remove("dragging"));
     if (!movedAny) {
       // 只是点了一下：不重建元素，否则双击的第二下会落到新元素上，双击就失效了
       renderSide();
+      editDone();
       return;
     }
     // 松手时没贴着任何屏，就贴到最近的边上
@@ -771,6 +915,7 @@ function startDrag(e, r) {
     buildOverlays();
     place();
     renderSide();
+    editDone();
   };
   target.addEventListener("pointermove", move);
   target.addEventListener("pointerup", up);
@@ -788,6 +933,7 @@ function startResize(e, r) {
   const el = els.get(r.id);
   const target = e.currentTarget;
   target.setPointerCapture(e.pointerId);
+  holding = true;
   el.classList.add("resizing");
   const move = (ev) => {
     const dx = (ev.clientX - start.px) / view.scale;
@@ -804,10 +950,12 @@ function startResize(e, r) {
     target.removeEventListener("pointerup", up);
     target.removeEventListener("pointercancel", up);
     el.classList.remove("resizing");
+    holding = false;
     const others = rects.filter((x) => x !== r);
     if (others.some((o) => overlaps(r, o))) shift([r], snapGroup([r], others));
     build();
     renderSide();
+    editDone();
   };
   target.addEventListener("pointermove", move);
   target.addEventListener("pointerup", up);
@@ -871,9 +1019,13 @@ function renameGroup(g, nameEl) {
   nameEl.replaceWith(input);
   input.focus();
   input.select();
+  let closed = false; // 按 Esc 后输入框被拿掉，还会再来一次 blur：只算第一次
   const done = (ok) => {
+    if (closed) return;
+    closed = true;
     if (ok && input.value.trim()) g.name = input.value.trim();
     render();
+    editDone();
   };
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") done(true);
@@ -936,7 +1088,7 @@ function deviceRow(d) {
   li.setAttribute("aria-selected", String(selected.has(d.id)));
   li.innerHTML = `<span class="swatch a${i % 5}"></span><span class="dn"></span><span class="dot ${usable(d) ? "on" : d.online ? "away" : ""}" title="${usable(d) ? t("online") : skipText(d)}"></span>`;
   li.querySelector(".dn").textContent = d.name;
-  li.title = d.name;
+  li.title = d.build ? `${d.name} · ${shortBuild(d.build)}` : d.name;
   if (d.online && d.rttMs != null) li.querySelector(".dot").title += ` · ${d.rttMs < 1 ? d.rttMs.toFixed(1) : Math.round(d.rttMs)} ms`;
   // 走蓝牙：在线圆点换成同样绿色的蓝牙记号（不占地方）；局域网带蓝牙热备用只在提示里说
   if (usable(d) && d.link === "bluetooth") {
@@ -1152,41 +1304,38 @@ function sameMonitor(a, b) {
   return x === y || x.endsWith(y) || y.endsWith(x);
 }
 
-// 这块屏此刻在显示别的电脑吗（自动识别的）：返回在显示谁的名字，不知道是谁时 true，没有就 false
+// 这块屏此刻在显示别的电脑吗：返回在显示谁的名字，不知道是谁时 true，没有就 false。
+// 归属只由引擎判断（owners，见 core shared.rs），这里只照着显示
 function showsElsewhere(d, s) {
-  if (!d?.elsewhere?.includes(s.id) || pinOf(s.name)) return false;
-  const who = devices.filter((o) => o.id !== d.id && o.online && o.displays.some((x) => sameMonitor(x.name, s.name) && !o.elsewhere?.includes(x.id)));
-  return who.length === 1 ? who[0].name : true;
+  const o = d?.owners?.[s.id];
+  if (o) return o === d.id ? false : nameOf(o);
+  return d?.elsewhere?.includes(s.id) ? true : false;
 }
 
-// 另一台电脑上同一块显示器的那份（每台各只有一块这个型号时才认），而且已经分清了现在给谁用
-// （一边标了「给别的电脑用」或自动认出来了）。这样的两份在排列里叠在同一个位置
-function twinOf(r) {
-  const d = devices[devIndex(r.dev)];
-  const s = d?.displays[r.di];
-  if (!s) return null;
-  for (const [a, b] of sharedMonitors()) {
-    const [me, other] = a.id === r.id ? [a, b] : b.id === r.id ? [b, a] : [null, null];
-    if (!me) continue;
-    if (sharedMonitors().filter(([x, y]) => [x.id, y.id].includes(me.id) || [x.id, y.id].includes(other.id)).length !== 1) return null;
-    const t = rects.find((x) => x.id === other.id);
-    if (t && (isOff(r) !== isOff(t))) return t;
-  }
-  return null;
+// 同一块显示器在别的电脑上的那几份（每台各只有一块这个型号时才认；接几台都一样）。
+// 真实世界里就是同一块屏：排列里所有份叠在同一个位置、一起挪，正在用的那份画在最上面
+function copiesOf(r) {
+  const g = monitorGroups().find((g) => g.copies.some((c) => c.id === r.id));
+  if (!g) return [];
+  return g.copies.filter((c) => c.id !== r.id).map((c) => rects.find((x) => x.id === c.id)).filter(Boolean);
 }
 
-// 分清了给谁用的同一块显示器，两份放到同一个位置（真实世界里本来就是同一块）。
 // 放到哪份的位置：没和别的屏叠着、贴着别的电脑的屏多的那份（用户当初认真摆过的那份），一样就按电脑顺序
 function alignTwins() {
-  const score = (r, t) =>
-    -1000 * rects.filter((o) => o !== r && o !== t && !isOff(o) && overlaps(r, o)).length +
-    rects.filter((o) => o !== r && o !== t && o.dev !== r.dev && !isOff(o) && touches(r, o)).length;
+  const score = (r, group) =>
+    -1000 * rects.filter((o) => !group.includes(o) && !isOff(o) && overlaps(r, o)).length +
+    rects.filter((o) => !group.includes(o) && o.dev !== r.dev && !isOff(o) && touches(r, o)).length;
+  const done = new Set();
   for (const r of rects) {
-    const t = twinOf(r);
-    if (!t || rects.indexOf(t) < rects.indexOf(r)) continue;
-    if (r.x === t.x && r.y === t.y && r.w === t.w && r.h === t.h) continue;
-    const [from, to] = score(t, r) > score(r, t) ? [t, r] : [r, t];
-    Object.assign(to, { x: from.x, y: from.y, w: from.w, h: from.h });
+    if (done.has(r)) continue;
+    const others = copiesOf(r);
+    if (!others.length) continue;
+    const group = [r, ...others];
+    group.forEach((g) => done.add(g));
+    let from = group[0];
+    for (const g of group) if (score(g, group) > score(from, group)) from = g;
+    for (const to of group)
+      if (to !== from && !(to.x === from.x && to.y === from.y && to.w === from.w && to.h === from.h)) Object.assign(to, { x: from.x, y: from.y, w: from.w, h: from.h });
   }
 }
 
@@ -1196,32 +1345,24 @@ const touches = (a, b) => {
   return ((a.x + a.w === b.x || b.x + b.w === a.x) && v > 0) || ((a.y + a.h === b.y || b.y + b.h === a.y) && h > 0);
 };
 
-function sharedMonitors() {
-  const out = [];
-  const all = devices.flatMap((d) => d.displays.map((s) => ({ id: `${d.id}/${s.id}`, dev: d, s })));
-  for (let i = 0; i < all.length; i++)
-    for (let j = i + 1; j < all.length; j++) {
-      const a = all[i];
-      const b = all[j];
-      if (a.dev.id !== b.dev.id && sameMonitor(a.s.name, b.s.name)) out.push([a, b]);
-    }
-  return out;
-}
-
 // —— 显示器给谁用 ——
 // 同一块显示器接在几台电脑上（每台各一份）。每块可以设成「自动」或「仅某台电脑」：
 // 仅某台 = 别的电脑上的那份一律算「给别的电脑用」（不连边、光标不进；Windows 从桌面摘掉，能 DDC/CI 的显示器顺便切输入源）；
 // 自动 = 跟着显示器读到的输入源走，读不出就问一句
 function monitorGroups() {
   const out = [];
-  for (const d of devices)
-    for (const s of d.displays) {
-      const c = { id: `${d.id}/${s.id}`, dev: d, s };
+  for (const d of devices) {
+    // 系统里现在没有、但接着没启用或以前当过共享屏的显示器也是这台的一份（核心给的 known）：屏 id 用 "idle:型号"，和核心一致。
+    // 显示器切到别的输入时有的接口（DP）连这块屏都看不到，「给谁用」里照样要能选这台
+    const idle = (d.known ?? []).filter((n) => !d.displays.some((s) => sameMonitor(s.name, n))).map((n) => ({ id: `idle:${n}`, name: n, idle: true }));
+    for (const s of [...d.displays, ...idle]) {
+      const c = { id: `${d.id}/${s.id}`, dev: d, s, idle: !!s.idle };
       const g = out.find((g) => sameMonitor(g.name, s.name));
       if (!g) out.push({ key: monitorKey(s.name), name: s.name, copies: [c] });
       else if (g.copies.some((x) => x.dev.id === d.id)) g.twins = true;
       else g.copies.push(c);
     }
+  }
   // 同一台电脑上有两块同型号的：分不清哪块是哪块，不管
   return out.filter((g) => g.copies.length > 1 && !g.twins);
 }
@@ -1256,8 +1397,23 @@ function setPin(g, dev) {
     for (const c of g.copies) away.delete(c.id);
   }
   render();
-  const off = dev ? g.copies.filter((c) => c.dev.id !== dev && c.dev.os === "windows") : [];
+  const off = dev ? g.copies.filter((c) => !c.idle && c.dev.id !== dev && (c.dev.os === "windows" || c.dev.os === "macos")) : [];
   if (off.length) showToast(t("awayWin", { name: off.map((c) => c.dev.name).join("、") }), 5000);
+}
+
+let monMode = "write";
+function setMonMode(m) {
+  monMode = m === "read" ? "read" : "write";
+  const box = $("mon-mode");
+  box.classList.toggle("read", monMode === "read");
+  for (const b of box.querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.mode === monMode));
+  const rb = $("refresh-mon");
+  if (rb && !rb.classList.contains("spin")) rb.disabled = monMode === "read";
+  try {
+    renderShared();
+  } catch {
+    // 设备列表还没载入：载入后会画
+  }
 }
 
 function renderShared() {
@@ -1269,6 +1425,12 @@ function renderShared() {
   const h = document.createElement("h2");
   h.textContent = t("monitorsTitle");
   box.append(h);
+  if (monMode === "read") {
+    const p = document.createElement("p");
+    p.className = "hint mon-note ask";
+    p.textContent = t("monitorReadNote");
+    box.append(p);
+  }
   for (const g of list) {
     const pin = pinOf(g.name);
     const row = document.createElement("div");
@@ -1295,14 +1457,41 @@ function renderShared() {
     // 现在的状态：仅某台 / 自动认出了在显示谁 / 自动但读不出
     const note = document.createElement("p");
     note.className = "hint mon-note";
-    const seen = g.copies.find((c) => !c.dev.elsewhere?.includes(c.s.id) && g.copies.some((o) => o !== c && o.dev.elsewhere?.includes(o.s.id)));
-    if (pin) note.textContent = t("monitorPinned", { name: nameOf(pin) });
-    else if (seen) note.textContent = t("monitorSeen", { name: seen.dev.name });
+    const owner = g.copies.map((c) => c.dev.owners?.[c.s.id]).find(Boolean);
+    let fix = null;
+    if (pin && owner && owner !== pin) {
+      // 指定给 A，显示器却在显示 B：一键改成 B
+      note.textContent = t("monitorPinOther", { name: nameOf(pin), other: nameOf(owner) });
+      note.classList.add("ask");
+      fix = owner;
+    } else if (pin && g.copies.some((c) => c.dev.id === pin && ["userSet", "pinned"].includes(c.dev.why?.[c.s.id]))) {
+      // 照你的选择给了 X，但没有哪台读得出显示器真的切过去了（有的显示器只有正在显示那台才能通话）：提醒按输入键
+      note.textContent = t("monitorPinUnconfirmed", { name: nameOf(pin) });
+      note.classList.add("ask");
+    } else if (pin) note.textContent = t("monitorPinned", { name: nameOf(pin) });
+    else if (owner) note.textContent = t("monitorSeen", { name: nameOf(owner) });
     else {
       note.textContent = t("monitorUnknown");
       note.classList.add("ask");
     }
     row.append(head, note);
+    if (fix) {
+      const b = document.createElement("button");
+      b.className = "mon-fix";
+      b.textContent = t("monitorUseOther", { name: nameOf(fix) });
+      b.addEventListener("click", () => setPin(g, fix));
+      row.append(b);
+    }
+    // 本机（Windows）那份归本机：黑屏时一键重新点亮
+    const mine = g.copies.find((c) => c.dev.local && c.dev.os === "windows");
+    if (monMode === "write" && mine && (owner ?? pin) === mine.dev.id) {
+      const b = document.createElement("button");
+      b.className = "mon-fix";
+      b.textContent = t("monitorRelink");
+      b.title = t("monitorRelinkTip");
+      b.addEventListener("click", () => api.relinkDisplay(mine.s.id));
+      row.append(b);
+    }
     box.append(row);
   }
 }
@@ -1325,7 +1514,7 @@ function toggleAway(id, on = !away.has(id)) {
   } else away.delete(id);
   render();
   const d = devices[devIndex(rects.find((x) => x.id === id)?.dev)];
-  if (on && d?.os === "windows") showToast(t("awayWin", { name: d.name }), 5000);
+  if (on && (d?.os === "windows" || d?.os === "macos")) showToast(t("awayWin", { name: d.name }), 5000);
 }
 
 // 把没挨着的电脑就近贴到本机这一群的边上（和第一次排列用的同一套规则）
@@ -1389,9 +1578,9 @@ function autosave() {
   lastSnap = snapshot();
   saved = key();
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    await api.saveLayout(layoutJson());
+  saveTimer = setTimeout(() => {
     saveTimer = 0;
+    api.saveLayout(layoutJson());
   }, 250);
 }
 
@@ -1457,6 +1646,7 @@ $("identify").addEventListener("click", () => {
 function openSettings() {
   $("settings-sheet").hidden = false;
   refreshAutostart();
+  renderUpdate();
   renderSwitchPrefs();
   $("settings-close").focus();
 }
@@ -1608,7 +1798,9 @@ async function setupLang() {
       renderSwitchPrefs();
     }
     if (typeof p.keepAwake === "boolean") $("pref-keep-awake").checked = p.keepAwake;
+    if (typeof p.autoUpdate === "boolean") $("pref-auto-update").checked = p.autoUpdate;
     if (typeof p.lockTogether === "boolean") $("pref-lock-together").checked = p.lockTogether;
+    if (typeof p.monitorControl === "string") setMonMode(p.monitorControl);
   });
 }
 
@@ -1618,7 +1810,12 @@ let pairPeer = null; // 正在配对的电脑名（本机发起）
 function setupPairing() {
   $("add-btn").addEventListener("click", openAdd);
   $("add-close").addEventListener("click", closeAdd);
-  $("add-sheet").addEventListener("pointerdown", (e) => e.target === $("add-sheet") && closeAdd());
+  $("add-sheet").addEventListener("pointerdown", (e) => {
+    if (e.target !== $("add-sheet")) return;
+    // 正等着输入配对码：点旁边关掉 = 取消，对方屏幕上的码也要收起来
+    if (!$("add-code").hidden) api.pairCancel();
+    closeAdd();
+  });
   $("code-cancel").addEventListener("click", () => (api.pairCancel(), closeAdd()));
   const input = $("code-input");
   input.addEventListener("input", () => {
@@ -1750,9 +1947,40 @@ function showCodeEntry(peer) {
 
 const PAIR_REASON = { wrongCode: "pairWrong", timeout: "pairTimeout", unreachable: "pairUnreachable", cancelled: "pairCancelled" };
 
+// —— 自更新：设置里显示每台的版本和本机的进度 ——
+const shortBuild = (tag) => (tag ?? "").replace(/^v0\.1\.0-/, "").replace(/^v/, "");
+const UPDATE_WHY = { offline: "updateOffline", noAsset: "updateNoAsset", checksum: "updateChecksum", size: "updateChecksum", notFound: "updateNotFound", noHealth: "updateNoHealth", sign: "updateSign", unsupported: "updateUnsupported" };
+const updateWhy = (e) => t(UPDATE_WHY[e] ?? "updateOther", { e });
+async function renderUpdate() {
+  if ($("settings-sheet").hidden) return;
+  const u = await api.updateStatus();
+  if (!u) return;
+  const busy = ["checking", "downloading", "ready", "installing"].includes(u.phase);
+  $("update-btn").disabled = busy;
+  let state = "";
+  if (u.phase === "checking") state = t("updateChecking");
+  else if (u.phase === "downloading") state = t("updateDownloading", { v: shortBuild(u.target), p: u.total ? Math.round((u.done / u.total) * 100) : 0 });
+  else if (u.phase === "ready") state = t(u.manual ? "updateInstalling" : "updateReady", { v: shortBuild(u.target) });
+  else if (u.phase === "installing") state = t("updateInstalling", { v: shortBuild(u.target) });
+  else if (u.phase === "upToDate") state = t("updateUpToDate");
+  else if (u.phase === "failed") state = updateWhy(u.error);
+  else if (u.last && u.last.ok === false && u.last.tag !== u.build) state = t("updateRolledBack", { v: shortBuild(u.last.tag) });
+  const others = devices.filter((d) => !d.local && d.build).map((d) => `${d.name} ${shortBuild(d.build)}`);
+  $("update-tip").textContent = [t("updateThis", { v: shortBuild(u.build) }), ...others, state].filter(Boolean).join(" · ");
+  if (u.phase === "downloading") setTimeout(renderUpdate, 1000);
+}
+
 async function onEngine(n) {
   switch (n.type) {
+    case "update":
+      return renderUpdate();
+    case "maskNote":
+      return showToast(t(`maskNote_${n.why}`, { name: n.name }), 8000);
+    case "updateRestart":
+      return showToast(t("updateInstalling", { v: shortBuild(n.tag) }), 8000);
     case "devices":
+      await refreshDevices();
+      return renderUpdate();
     case "layout":
     case "perms":
       return refreshDevices();
@@ -1790,12 +2018,13 @@ async function onEngine(n) {
         renderNearby();
         return showPlaced(n.peer);
       }
+      renderNearby(); // 没配上：「连接」按钮要能再点
       if (n.reason === "cancelled" && $("add-sheet").hidden) return;
       if (!$("add-code").hidden && n.reason === "wrongCode") {
         // 码只能试一次：回到列表重新发起
         $("code-error").textContent = t("pairWrong");
         $("code-error").hidden = false;
-        setTimeout(openAdd, 1600);
+        setTimeout(() => !$("add-sheet").hidden && openAdd(), 1600);
         return;
       }
       closeAdd();
@@ -1818,6 +2047,8 @@ async function onEngine(n) {
       return;
     case "agentAccessRequested":
       return showAgentRequest(n);
+    case "buttonStuck":
+      return showStuck(n.buttons || []);
     case "agentStopped":
       showToast(t("agentStopped"), 5000);
       if (!$("ai-sheet").hidden) renderAgent();
@@ -1911,8 +2142,13 @@ function openWelcome() {
 
 // 电脑列表或排列变了（新配对、上下线、别的电脑改了排列）
 async function refreshDevices() {
+  if (editing()) return void (refreshLater = true);
   await flushSave();
   const next = await api.listDevices();
+  const stored = await api.loadLayout();
+  // 读的这一会儿里用户动了手：读到的是改之前的，等改完（或存完）再读
+  if (editing()) return void (refreshLater = true);
+  if (saveTimer) return refreshDevices();
   const changedSet = next.map((d) => d.id).join() !== devices.map((d) => d.id).join();
   const sameGeo = JSON.stringify(next.map((d) => d.displays)) === JSON.stringify(devices.map((d) => d.displays));
   if (key() === saved || changedSet || !sameGeo) {
@@ -1920,7 +2156,6 @@ async function refreshDevices() {
     const clean = key() === saved;
     const keep = clean ? null : positionsOf(rects);
     devices = next;
-    const stored = await api.loadLayout();
     if (clean) {
       groups = loadGroups(stored);
       disabled = new Set(stored?.links?.disabled ?? []);
@@ -1940,7 +2175,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""])]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.why ?? {}, d.dark ?? [], d.masked ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""]), d.known ?? []]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

@@ -131,6 +131,20 @@ body.live-on .live-hint-off, body:not(.live-on) .live-hint-on { display: none; }
 .switch:active input:checked + .track .thumb { transform: translateX(6px); }
 .switch input:focus-visible + .track { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 2px; }
 
+/* —— 显示器操控：只读 / 读写（分段按钮，当前那段高亮） —— */
+.mon-mode { display: flex; align-items: center; gap: 8px; color: var(--label-2); margin-right: 14px; user-select: none; }
+.mon-mode .seg { display: flex; padding: 2px; border-radius: 9px; gap: 2px; }
+.mon-mode .seg button { font: inherit; font-size: 12px; border: 0; background: none; color: var(--label-2); padding: 3px 10px; border-radius: 7px; cursor: pointer; }
+.mon-mode .seg button[aria-checked="true"] { background: var(--accent); color: #fff; }
+.mon-mode .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mon-mode.read .seg button[aria-checked="true"] { background: var(--orange, #ff9f0a); }
+.refresh-mon { display: flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; font-weight: 600; border: 0; border-radius: 9px; padding: 5px 12px; margin-right: 14px; background: var(--accent); color: #fff; cursor: pointer; }
+.refresh-mon:hover { filter: brightness(1.08); }
+.refresh-mon:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.refresh-mon:disabled { opacity: .45; cursor: default; filter: none; }
+.refresh-mon.spin svg { animation: refresh-spin .8s linear infinite; }
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
+
 /* —— 展厅 —— */
 .stage {
   position: relative; flex: 1; margin: 14px 24px 20px; min-height: 300px; overflow: hidden; touch-action: none;
@@ -306,6 +320,18 @@ body.live-on .live-hint-off, body:not(.live-on) .live-hint-on { display: none; }
 .tray-menu button:hover:not(:disabled) { background: var(--accent); color: #fff; }
 .tray-menu button:disabled { color: var(--label-3); }
 .tray-menu hr { border: 0; border-top: 1px solid var(--sep); margin: 4px 8px; }
+
+/* —— 右键点显示器的菜单 —— */
+.mon-menu { position: fixed; z-index: 30; width: 236px; padding: 5px; border-radius: 12px; }
+.mon-menu[hidden] { display: none; }
+.mon-menu button { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; height: 28px; padding: 0 10px; border: 0; background: none; border-radius: 7px; color: var(--label); font-size: 13px; text-align: left; cursor: default; }
+.mon-menu button:hover, .mon-menu button:focus-visible { background: var(--accent); color: #fff; outline: none; }
+.mon-menu kbd { font: inherit; font-size: 12px; opacity: .6; }
+.mon-menu p { margin: 5px 10px 6px; font-size: 11px; line-height: 1.45; color: var(--label-2); }
+/* 遮着的屏：排列页里画成一块熄着的屏（总览照常看得到实时画面） */
+.monitor.masked .art { filter: brightness(.16) saturate(.5); }
+.monitor.masked .off-pill { color: rgba(255,255,255,.85); background: rgba(255,255,255,.14); border-color: rgba(255,255,255,.18); }
+.monitor.masked .off-pill ~ .num, .monitor.masked:has(.off-pill) .num { opacity: 0; }
 
 /* —— 矮窗口：说明文字收起，底部按钮不被挤出去 —— */
 @media (max-height: 620px) {
@@ -558,6 +584,7 @@ body.view-arrange .monitor.tiny .away-btn { width: 18px; height: 18px; left: 3px
 .mon-sel:focus-visible { outline: 2px solid var(--accent); }
 .mon-note { margin: 4px 0 0; }
 .mon-note.ask { color: var(--accent); }
+.mon-fix { margin: 6px 0 0; font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--accent); background: transparent; color: var(--accent); cursor: pointer; }
 
 /* 侧栏里离线电脑：上次在线时间代替点不了的「操控」 */
 .ctl.seen:disabled { background: transparent; border-color: transparent; color: var(--label-3); font-size: 11px; cursor: default; }

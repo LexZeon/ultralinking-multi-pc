@@ -16,13 +16,21 @@ use tokio::sync::{
 };
 
 /// Mac 的扫描同一台设备只报一次：每隔这么久重开一次扫描，好知道它还在
+#[cfg(not(windows))]
 const SCAN_ROUND: Duration = Duration::from_secs(6);
+/// Windows 会一直报，不用重开；到点只是看一眼蓝牙还开着没有
+#[cfg(windows)]
+const SCAN_ROUND: Duration = Duration::from_secs(30);
+/// 这么久没再看到的设备就忘掉（蓝牙地址会换，不清的话整天越攒越多）
+const FORGET: Duration = Duration::from_secs(300);
 /// 同一台设备最多这么久报一次「看到了」
 const SEEN_EVERY: Duration = Duration::from_secs(3);
 /// 读过的 INFO 用这么久（名字改了也能跟上）
 const INFO_TTL: Duration = Duration::from_secs(600);
 /// 读 INFO 失败后隔这么久再试（可能不是本程序，或对方蓝牙忙）
 const PROBE_RETRY: Duration = Duration::from_secs(20);
+/// 一直读不到就越隔越久，最长这么久
+const PROBE_RETRY_MAX: Duration = Duration::from_secs(300);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn uuid(s: &str) -> Uuid {
@@ -36,6 +44,13 @@ struct Known {
     probing: bool,
     failed_at: Option<Instant>,
     emitted: Option<Instant>,
+    /// 连着几次读不到 INFO
+    fails: u32,
+    seen: Instant,
+}
+
+fn probe_wait(fails: u32) -> Duration {
+    (PROBE_RETRY * (1 << fails.saturating_sub(1).min(4))).min(PROBE_RETRY_MAX)
 }
 
 enum Inner {
@@ -181,7 +196,10 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
     let (inner_tx, mut inner_rx) = unbounded_channel::<Inner>();
     let mut known: HashMap<String, Known> = HashMap::new();
     let active: Arc<Mutex<HashSet<String>>> = Arc::default();
+    #[cfg(not(windows))]
     let services = [uuid(SERVICE)];
+    #[cfg(windows)]
+    let mut cache = super::win_scan::Cache::default();
     'power: loop {
         // 等蓝牙打开
         loop {
@@ -201,7 +219,11 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
         }
         // 一轮一轮地扫
         loop {
-            let mut scan = match adapter.scan(&services).await {
+            #[cfg(not(windows))]
+            let scan = adapter.scan(&services).await;
+            #[cfg(windows)]
+            let scan = super::win_scan::Scan::start(uuid(SERVICE).as_u128(), &cache);
+            let mut scan = match scan {
                 Ok(s) => s,
                 Err(e) => {
                     log::info!("蓝牙扫描失败：{e}");
@@ -209,6 +231,7 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
                     continue 'power;
                 }
             };
+            let began = Instant::now();
             let round = tokio::time::sleep(SCAN_ROUND);
             tokio::pin!(round);
             loop {
@@ -220,8 +243,13 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
                     }
                     a = scan.next() => {
                         let Some(a) = a else { break };
-                        let dev = a.device.id().to_string();
-                        let k = known.entry(dev.clone()).or_insert(Known { device: a.device.clone(), beacon: None, info_at: None, probing: false, failed_at: None, emitted: None });
+                        #[cfg(not(windows))]
+                        let device = a.device;
+                        #[cfg(windows)]
+                        let Some(device) = super::win_scan::device(&adapter, &mut cache, a).await else { continue };
+                        let dev = device.id().to_string();
+                        let k = known.entry(dev.clone()).or_insert(Known { device: device.clone(), beacon: None, info_at: None, probing: false, failed_at: None, emitted: None, fails: 0, seen: Instant::now() });
+                        k.seen = Instant::now();
                         let fresh = k.info_at.is_some_and(|t| t.elapsed() < INFO_TTL);
                         if fresh {
                             if let Some(b) = &k.beacon {
@@ -230,9 +258,9 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
                                     let _ = events.send(BtEvent::Seen { beacon: b.clone(), dev: dev.clone() });
                                 }
                             }
-                        } else if !k.probing && k.failed_at.is_none_or(|t| t.elapsed() >= PROBE_RETRY) {
+                        } else if !k.probing && k.failed_at.is_none_or(|t| t.elapsed() >= probe_wait(k.fails)) {
                             k.probing = true;
-                            let (adapter, device, tx, active) = (adapter.clone(), a.device.clone(), inner_tx.clone(), active.clone());
+                            let (adapter, device, tx, active) = (adapter.clone(), device.clone(), inner_tx.clone(), active.clone());
                             tokio::spawn(async move {
                                 let r = read_info(&adapter, &device).await;
                                 if let Err(e) = &r {
@@ -254,12 +282,16 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
                                 Some(b) if b.id != my_id => {
                                     k.info_at = Some(Instant::now());
                                     k.failed_at = None;
+                                    k.fails = 0;
                                     k.emitted = Some(Instant::now());
                                     k.beacon = Some(b.clone());
                                     let _ = events.send(BtEvent::Seen { beacon: b, dev });
                                 }
                                 Some(_) => k.info_at = Some(Instant::now()), // 是本机自己
-                                None => k.failed_at = Some(Instant::now()),
+                                None => {
+                                    k.failed_at = Some(Instant::now());
+                                    k.fails += 1;
+                                }
                             }
                         }
                     }
@@ -269,6 +301,7 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
                             for k in known.values_mut() {
                                 k.info_at = None;
                                 k.failed_at = None;
+                                k.fails = 0;
                             }
                         }
                         Some(Cmd::Connect { dev, reply }) => {
@@ -289,6 +322,16 @@ pub(crate) async fn run(my_id: String, events: UnboundedSender<BtEvent>, mut cmd
                 }
             }
             drop(scan);
+            {
+                let a = active.lock().unwrap();
+                known.retain(|dev, k| k.probing || a.contains(dev) || k.seen.elapsed() < FORGET);
+            }
+            #[cfg(windows)]
+            cache.prune(FORGET);
+            // 扫描一开就停（驱动出错之类）：别空转
+            if began.elapsed() < Duration::from_secs(1) {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
             if !adapter.is_available().await.unwrap_or(false) {
                 continue 'power;
             }

@@ -99,6 +99,9 @@ impl Engine {
         if !locked && self.power.locked {
             log::info!("本机解锁了");
         }
+        if locked && !self.power.locked {
+            self.mask_locked();
+        }
         self.power.locked = locked;
         self.power.last_idle = (!locked).then_some(idle);
 
@@ -113,16 +116,28 @@ impl Engine {
 
         // 别的电脑上有人在用：本机保持唤醒
         self.power.peer_active.retain(|p, t| t.elapsed() < HOLD_FOR && self.sessions.contains_key(p));
-        let want = self.collab && !locked && self.pref_bool("keepAwake", true) && !self.power.peer_active.is_empty();
+        // 本机遮着屏：电脑要接着干活，显示器不能睡
+        let masked = !self.mask_here().is_empty();
+        let want = !locked && (masked || self.collab && self.pref_bool("keepAwake", true) && !self.power.peer_active.is_empty());
         if want && self.power.awake.is_none() {
             self.power.awake = self.cfg.platform.keep_awake();
-            log::info!("保持唤醒：{}（{} 那边有人在用）", if self.power.awake.is_some() { "拿着" } else { "拿不到" }, self.power.peer_active.keys().map(|p| self.name_of(p)).collect::<Vec<_>>().join("、"));
+            log::info!("保持唤醒：{}（{}{} 那边有人在用）", if self.power.awake.is_some() { "拿着" } else { "拿不到" }, if masked { "本机遮着屏；" } else { "" }, self.power.peer_active.keys().map(|p| self.name_of(p)).collect::<Vec<_>>().join("、"));
             self.publish();
         } else if !want && self.power.awake.is_some() {
             self.power.awake = None;
             log::info!("保持唤醒：放开");
             self.publish();
         }
+    }
+
+    /// 本机多久没人动键鼠（系统闲置时间和钩子截到的真键鼠取近的那个）
+    pub(super) fn power_idle(&self) -> Duration {
+        self.local_idle(self.cfg.platform.idle_ms())
+    }
+
+    /// 那台电脑上最近有人在用（它说过「有人在用」，还没过期）
+    pub(super) fn power_peer_active(&self, peer: &str) -> bool {
+        self.power.peer_active.get(peer).is_some_and(|t| t.elapsed() < HOLD_FOR)
     }
 
     /// 本机锁着屏（上一次每秒检查的结果）

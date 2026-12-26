@@ -279,6 +279,14 @@ extern "C" fn tap_cb(_proxy: CGEventTapProxy, ty: u32, ev: CGEventRef, _user: *m
     }
 }
 
+/// 别的程序合成的事件（CGEventPost：自动化工具、AI 的 computer use），不是本机的人按的：
+/// 发事件的进程号不是 0、而且不是用硬件那一路的事件源（HIDSystemState = 1）发的。两条都满足才算，拿不准就当本机的人
+fn foreign(ev: CGEventRef) -> bool {
+    const F_SOURCE_PID: u32 = 41;
+    const F_SOURCE_STATE: u32 = 45;
+    unsafe { CGEventGetIntegerValueField(ev, F_SOURCE_PID) != 0 && CGEventGetIntegerValueField(ev, F_SOURCE_STATE) != 1 }
+}
+
 fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
     unsafe {
         if ty == TAP_DISABLED_TIMEOUT || ty == TAP_DISABLED_USER {
@@ -291,6 +299,10 @@ fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
         let Some(hub) = HUB.get() else { return ev };
         if CGEventGetIntegerValueField(ev, F_USER_DATA) == MAGIC as i64 {
             return ev;
+        }
+        // 显示器遮罩开着时的 Shift+Esc（只读原子变量）
+        if crate::mask::mac_key(ty, ev) {
+            return std::ptr::null_mut();
         }
         let swallow = match ty {
             MOVED | LEFT_DRAGGED | RIGHT_DRAGGED | OTHER_DRAGGED => {
@@ -312,17 +324,21 @@ fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
             }
             LEFT_DOWN => {
                 super::drag_mac::note_left(true);
-                hub.on_button(0, true)
+                hub.on_button_from(0, true, foreign(ev))
             }
             LEFT_UP => {
                 super::drag_mac::note_left(false);
                 hub.on_button(0, false)
             }
-            RIGHT_DOWN => hub.on_button(1, true),
+            RIGHT_DOWN => hub.on_button_from(1, true, foreign(ev)),
             RIGHT_UP => hub.on_button(1, false),
             OTHER_DOWN | OTHER_UP => {
                 let b = CGEventGetIntegerValueField(ev, F_BUTTON).clamp(2, 7) as u8;
-                hub.on_button(b, ty == OTHER_DOWN)
+                if ty == OTHER_DOWN {
+                    hub.on_button_from(b, true, foreign(ev))
+                } else {
+                    hub.on_button(b, false)
+                }
             }
             SCROLL => {
                 // 定点数「行」，换成 1/120 格；Mac 的横向正数是向左，线上约定向右为正
@@ -527,12 +543,37 @@ impl Platform for Mac {
         super::mac_ddc::read_vcp(id, 0x60).map(|(cur, _)| cur)
     }
 
+    fn ddc_power(&self, id: &str) -> Option<u16> {
+        super::mac_ddc::read_vcp(id, 0xD6).map(|(cur, _)| cur)
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         super::mac_ddc::write_vcp(id, 0x60, code)
     }
 
+    fn ddc_capabilities(&self, id: &str) -> Option<String> {
+        super::mac_ddc::capabilities(id)
+    }
+
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         super::mac_ddc::link(id)
+    }
+
+    fn can_detach(&self) -> bool {
+        super::mac_display::available()
+    }
+
+    fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
+        super::mac_display::detach(ids)
+    }
+
+    fn restore_displays(&self) -> Result<(), String> {
+        super::mac_display::restore()
+    }
+
+    fn appear_is_operation(&self) -> bool {
+        // 经转接头接的屏：显示器换输入、开菜单、待机时线路会断一下再接上，接着的时候也不一定在显示 Mac（12-17 ASUS）
+        false
     }
 
     fn watch_displays(&self, changed: Arc<dyn Fn() + Send + Sync>) -> bool {
@@ -615,6 +656,11 @@ impl Platform for Mac {
         // 游戏在 Info.plist 里标了 LSApplicationCategoryType = public.app-category.*games
         // （英雄联盟对局本体就是这样标的）；藏起或锁住光标的游戏另由 edge_blocked 拦
         fullscreen_at(x as f64, y as f64) && front_app_is_game()
+    }
+
+    fn button_down(&self, b: u8) -> Option<bool> {
+        // 硬件那一路（HIDSystemState）的状态：只算真鼠标，不受本程序注入影响
+        (b < 5).then(|| unsafe { CGEventSourceButtonState(1, b as u32) } != 0)
     }
 
     fn edge_blocked(&self) -> bool {

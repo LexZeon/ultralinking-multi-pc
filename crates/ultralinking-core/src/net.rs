@@ -67,6 +67,8 @@ const TAG: usize = 16;
 const CHUNK: usize = MAX_FRAME - TAG;
 /// 单条消息上限（剪贴板文字等）
 pub const MAX_MSG: usize = 8 << 20;
+/// 超过 MAX_MSG 时 [`LinkWriter::queue`] 的错误（这条没写进去，连接照常能用）
+pub const TOO_BIG: &str = "消息太大";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -216,7 +218,7 @@ impl LinkWriter {
     pub fn queue(&mut self, m: &Msg) -> Result<()> {
         let body = m.encode();
         if body.len() > MAX_MSG {
-            return Err("消息太大".into());
+            return Err(TOO_BIG.into());
         }
         let mut plain = Vec::with_capacity(body.len() + 4);
         plain.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -265,7 +267,7 @@ impl LinkReader {
             if self.plain.len() >= 4 {
                 let n = u32::from_le_bytes(self.plain[..4].try_into().unwrap()) as usize;
                 if n > MAX_MSG {
-                    return Err("消息太大".into());
+                    return Err(TOO_BIG.into());
                 }
                 if self.plain.len() >= 4 + n {
                     let m = Msg::decode(&self.plain[4..4 + n]);

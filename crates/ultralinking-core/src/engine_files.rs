@@ -260,7 +260,7 @@ impl Engine {
         self.cfg.platform.inject_button(0, false, x, y);
         self.cfg.platform.grab(x, y);
         self.hub.swallow_up(0);
-        self.park = None;
+        self.set_park(None);
     }
 
     /// 被控方：光标要从本机屏边出去了，左键按着 → 返回拖着的文件（随 Leave 之后发给控制方）

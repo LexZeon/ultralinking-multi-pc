@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_PAUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CopyIcon, PostThreadMessageW, UnhookWindowsHookEx, WM_APP, CreateCursor, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
+    CallNextHookEx, CopyIcon, PostThreadMessageW, UnhookWindowsHookEx, WM_APP, CreateCursor, DispatchMessageW, GetMessageW, GetPhysicalCursorPos, GetSystemMetrics, SetCursorPos, SetSystemCursor, SetWindowsHookExW, SystemParametersInfoW,
     TranslateMessage, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_SETCURSORS, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
@@ -49,9 +49,12 @@ fn unpack(v: i64) -> (i32, i32) {
     ((v >> 32) as i32, v as i32)
 }
 
+/// 光标的实际像素位置（和钩子报的 pt、显示器列表同一套坐标）。
+/// 不用 GetCursorPos：12-17 True_Dragon 实测，钩子回调里 GetCursorPos 可能给按缩放换算过的坐标
+/// （ASUS 250%、笔记本 125% 时 x 只有实际的 0.8 倍左右），和 pt 一减算出的移动方向、来自哪块屏就错了
 fn cursor_pos() -> (i32, i32) {
     let mut p = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut p) };
+    unsafe { GetPhysicalCursorPos(&mut p) };
     (p.x, p.y)
 }
 
@@ -71,18 +74,20 @@ unsafe fn mouse_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if m.dwExtraInfo != MAGIC {
                 let msg = w as u32;
                 let hi = (m.mouseData >> 16) as u16;
+                // 别的程序用 SendInput 合成的（LLMHF_INJECTED / LLMHF_LOWER_IL_INJECTED），不是本机的人
+                let foreign = m.flags & 0x3 != 0;
                 let swallow = match msg {
                     WM_MOUSEMOVE => {
                         let (bx, by) = if hub.grabbed() { unpack(PARK.load(Ordering::Acquire)) } else { cursor_pos() };
                         hub.on_motion(m.pt.x, m.pt.y, (m.pt.x - bx) as f64, (m.pt.y - by) as f64)
                     }
-                    WM_LBUTTONDOWN => hub.on_button(0, true),
+                    WM_LBUTTONDOWN => hub.on_button_from(0, true, foreign),
                     WM_LBUTTONUP => hub.on_button(0, false),
-                    WM_RBUTTONDOWN => hub.on_button(1, true),
+                    WM_RBUTTONDOWN => hub.on_button_from(1, true, foreign),
                     WM_RBUTTONUP => hub.on_button(1, false),
-                    WM_MBUTTONDOWN => hub.on_button(2, true),
+                    WM_MBUTTONDOWN => hub.on_button_from(2, true, foreign),
                     WM_MBUTTONUP => hub.on_button(2, false),
-                    WM_XBUTTONDOWN => hub.on_button(if hi == 1 { 3 } else { 4 }, true),
+                    WM_XBUTTONDOWN => hub.on_button_from(if hi == 1 { 3 } else { 4 }, true, foreign),
                     WM_XBUTTONUP => hub.on_button(if hi == 1 { 3 } else { 4 }, false),
                     WM_MOUSEWHEEL => hub.on_wheel(0, hi as i16 as i32),
                     WM_MOUSEHWHEEL => hub.on_wheel(hi as i16 as i32, 0),
@@ -112,6 +117,10 @@ unsafe fn key_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let k = &*(l as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != MAGIC {
                 let down = k.flags & LLKHF_UP == 0;
+                // 显示器遮罩开着时的 Shift+Esc（只读原子变量）
+                if crate::mask::win_key(k.vkCode, down, k.flags & (LLKHF_INJECTED | 0x02) != 0, k.time as u64) {
+                    return 1;
+                }
                 if down {
                     super::note_raw(((k.vkCode as u64) << 24) | ((k.scanCode as u64 & 0xFFFF) << 8) | (k.flags as u64 & 0xFF));
                 }
@@ -155,6 +164,7 @@ fn cursor_thread() -> mpsc::Sender<bool> {
             while let Ok(h) = rx.try_recv() {
                 hide = h; // 只做最后一次
             }
+            log::info!("系统光标{}", if hide { "换成透明（键鼠交出）" } else { "恢复" });
             unsafe {
                 if hide {
                     let and = [0xFFu8; 128];
@@ -417,13 +427,29 @@ impl Platform for Win {
         fullscreen_at(x, y) && foreground_is_game()
     }
 
+    fn button_down(&self, b: u8) -> Option<bool> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON;
+        // GetAsyncKeyState 按物理键报：左右键对调过（左手习惯）时逻辑左键 = 物理右键
+        let swap = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let vk = match (b, swap) {
+            (0, false) | (1, true) => 0x01,
+            (1, false) | (0, true) => 0x02,
+            (2, _) => 0x04,
+            (3, _) => 0x05,
+            (4, _) => 0x06,
+            _ => return None,
+        };
+        Some(unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0)
+    }
+
     fn edge_blocked(&self) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
         unsafe {
             // 光标藏起来了（游戏里）
             let mut ci: CURSORINFO = std::mem::zeroed();
             ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
-            if GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING == 0 {
+            if !crate::mask::cursor_hidden() && GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING == 0 {
                 return true;
             }
             // 光标被锁在一块区域里（游戏、远程桌面全屏）：比整个虚拟桌面小就算
@@ -455,8 +481,24 @@ impl Platform for Win {
         super::win_display::get_input(id)
     }
 
+    fn ddc_power(&self, id: &str) -> Option<u16> {
+        super::win_display::get_vcp(id, 0xD6)
+    }
+
+    fn relink_display(&self, id: &str) -> bool {
+        super::win_display::relink(id)
+    }
+
+    fn can_relink(&self) -> bool {
+        true
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         super::win_display::set_input(id, code)
+    }
+
+    fn ddc_capabilities(&self, id: &str) -> Option<String> {
+        super::win_display::capabilities(id)
     }
 
     fn can_read_input(&self) -> bool {

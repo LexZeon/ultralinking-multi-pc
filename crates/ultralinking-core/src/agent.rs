@@ -18,6 +18,7 @@ use std::path::Path;
 
 pub const ACCESS_FILE: &str = "agent-access.json";
 pub const LOG_FILE: &str = "agent-log.jsonl";
+const LOG_OLD: &str = "agent-log.old.jsonl";
 /// 助手截屏的默认大小：长边不超过这么多像素（AI 看图的甜点区；坐标也按这张图算）
 pub const SHOT_MAX: u32 = 1400;
 /// 助手多久没动作就把那台电脑的键鼠还回去（那台的人就不再看到「AI 正在操作」）
@@ -69,14 +70,10 @@ pub struct Access {
 
 impl Access {
     pub fn load(dir: &Path) -> Access {
-        std::fs::read(dir.join(ACCESS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        crate::disk::read(&dir.join(ACCESS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
     pub fn save(&self, dir: &Path) {
-        let path = dir.join(ACCESS_FILE);
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        crate::disk::replace(&dir.join(ACCESS_FILE), serde_json::to_vec_pretty(self).unwrap_or_default());
     }
     pub fn expired(&self, now: u64) -> bool {
         self.until_ms.is_some_and(|u| now >= u)
@@ -125,25 +122,16 @@ impl Access {
     }
 }
 
-/// 记一行日志。文件太大时只留最近的一半
+/// 记一行日志。文件满 512 KB 换到 agent-log.old.jsonl 再重写
 pub fn log(dir: &Path, entry: serde_json::Value) {
-    use std::io::Write;
-    let path = dir.join(LOG_FILE);
-    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
-        if let Ok(s) = std::fs::read_to_string(&path) {
-            let lines: Vec<&str> = s.lines().collect();
-            let keep = lines[lines.len() / 2..].join("\n") + "\n";
-            let _ = std::fs::write(&path, keep);
-        }
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{entry}");
-    }
+    crate::disk::append_line(&dir.join(LOG_FILE), format!("{entry}\n"), 512 * 1024, &dir.join(LOG_OLD));
 }
 
 /// 最近 n 条日志，新的在前
 pub fn read_log(dir: &Path, n: usize) -> Vec<serde_json::Value> {
-    let s = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap_or_default();
+    crate::disk::flush(std::time::Duration::from_secs(1));
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let s = read(LOG_OLD) + &read(LOG_FILE);
     s.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(n).collect()
 }
 

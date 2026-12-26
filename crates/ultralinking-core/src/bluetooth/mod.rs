@@ -30,6 +30,8 @@ mod central;
 mod mac;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win_scan;
 
 /// GATT 服务和特征的 UUID（随机生成，固定不变）
 pub const SERVICE: &str = "c86e94eb-e6c8-4c55-8cdc-ad1f02e022cd";

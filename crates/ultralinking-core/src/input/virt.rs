@@ -6,6 +6,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// 切到某一路时调用（测试里模拟「显示器切过去，那台电脑有信号了」）
+pub type OnSwitch = (String, u16, Box<dyn Fn() + Send + Sync>);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Injected {
     Move { x: i32, y: i32 },
@@ -34,12 +37,31 @@ pub struct Virtual {
     pub cursor_locked: std::sync::atomic::AtomicBool,
     /// 模拟「从桌面上摘掉」的屏
     detached: Mutex<Vec<Display>>,
+    /// 显示器不在本机这一路（没信号）的屏：「全部扩展」也接不回来（12-17 TD 外星人）
+    pub no_signal: Mutex<std::collections::HashSet<String>>,
     /// 模拟显示器的输入源（DDC/CI）：屏 id → 现在的输入源。测试里设
     pub inputs: Mutex<std::collections::HashMap<String, u16>>,
+    /// 模拟显示器切过去后自己跳回别的输入（自动找信号源）：屏 id → (跳回哪一路, 还会跳几次)。切一次后下一次读就跳回
+    pub bounce: Mutex<std::collections::HashMap<String, (u16, u32)>>,
+    bounce_due: Mutex<std::collections::HashSet<String>>,
+    /// 显示器电源状态（VCP 0xD6），测试用：没有 = 读不到
+    pub powers: Mutex<std::collections::HashMap<String, u16>>,
+    /// 问过显示器几次（DDC 读输入源）：测试看平时有没有勤问、打断显示器的菜单
+    pub ddc_reads: std::sync::atomic::AtomicU64,
+    /// 重新协商过几次（降一档再升回）
+    pub relinks: std::sync::atomic::AtomicU64,
+    /// 接下来这么多次读显示器输入读不到（像刚接回的屏系统还没准备好）
+    pub ddc_mute: std::sync::atomic::AtomicU64,
     /// 模拟本机用什么接口接每块屏
     pub links: Mutex<std::collections::HashMap<String, crate::monitor::Link>>,
+    /// 显示器的 DDC 能力字符串（按屏 id）
+    pub caps: Mutex<std::collections::HashMap<String, String>>,
+    /// 切到哪个输入源时，哪台别的电脑会接上（屏 id → [(编码, 回调)]）：测试里模拟「显示器切过去那台就启用」
+    pub on_switch: Mutex<Vec<OnSwitch>>,
     /// 模拟前台有全屏程序（游戏）
     pub fullscreen: std::sync::atomic::AtomicBool,
+    /// 系统眼里按着的鼠标键（位图）；None = 系统说不知道（button_down 返回 None）
+    pub sys_buttons: Mutex<Option<u8>>,
     os: &'static str,
     /// 模拟系统光标比注入慢几拍：读到的是倒数第 N+1 次注入的位置
     pub cursor_lag: std::sync::atomic::AtomicUsize,
@@ -61,6 +83,11 @@ pub struct Virtual {
     pub idle_time: std::sync::atomic::AtomicU64,
     /// 模拟锁屏状态（lock_screen 会把它设成 true）
     pub locked: std::sync::atomic::AtomicBool,
+    /// 显示器遮罩：现在遮着哪些屏、在不在听 Shift+Esc；mask_key() 模拟真键盘按下它
+    pub mask: Mutex<crate::mask::Want>,
+    mask_key: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// 模拟这台遮不了（原因）
+    pub mask_fail: Mutex<Option<&'static str>>,
     /// 保持唤醒现在有没有拿着
     pub awake: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -94,14 +121,27 @@ impl Virtual {
             grabbed: Mutex::new(false),
             cursor_locked: std::sync::atomic::AtomicBool::new(false),
             detached: Mutex::new(Vec::new()),
+            no_signal: Mutex::default(),
             inputs: Mutex::new(std::collections::HashMap::new()),
+            bounce: Mutex::default(),
+            bounce_due: Mutex::default(),
+            ddc_reads: Default::default(),
+            relinks: Default::default(),
+            ddc_mute: Default::default(),
+            powers: Default::default(),
             links: Mutex::default(),
+            caps: Mutex::default(),
+            on_switch: Mutex::default(),
             changed: Mutex::default(),
             idle: Mutex::default(),
             detach_fail: Default::default(),
             display_events: std::sync::atomic::AtomicBool::new(true),
             sleep_cb: Mutex::default(),
+            mask: Mutex::default(),
+            mask_key: Mutex::default(),
+            mask_fail: Mutex::default(),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
+            sys_buttons: Mutex::new(None),
             idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
             locked: std::sync::atomic::AtomicBool::new(false),
             awake: Arc::default(),
@@ -114,6 +154,21 @@ impl Virtual {
 
     pub fn timed_log(&self) -> Vec<(Instant, Injected)> {
         self.log.lock().unwrap().clone()
+    }
+
+    pub fn ddc_reads(&self) -> u64 {
+        self.ddc_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 模拟本机真键盘按 Shift+Esc。没在听时返回 false（按键照常给程序）
+    pub fn press_shift_esc(&self) -> bool {
+        if !self.mask.lock().unwrap().watch {
+            return false;
+        }
+        if let Some(f) = self.mask_key.lock().unwrap().as_ref() {
+            f();
+        }
+        true
     }
 
     pub fn clear_log(&self) {
@@ -213,11 +268,17 @@ impl Platform for Virtual {
     fn warp(&self, x: i32, y: i32) {
         self.set_cursor(x, y);
     }
+    fn button_down(&self, b: u8) -> Option<bool> {
+        self.sys_buttons.lock().unwrap().map(|m| m & (1 << b) != 0)
+    }
     fn edge_blocked(&self) -> bool {
         self.cursor_locked.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn can_detach(&self) -> bool {
         true
+    }
+    fn appear_is_operation(&self) -> bool {
+        self.os() != "macos"
     }
     fn detach_displays(&self, ids: &[String]) -> Result<(), String> {
         if self.detach_fail.load(std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -234,10 +295,34 @@ impl Platform for Virtual {
         self.notify_displays();
         Ok(())
     }
+    fn ddc_power(&self, id: &str) -> Option<u16> {
+        if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
+            return None;
+        }
+        self.powers.lock().unwrap().get(id).copied()
+    }
+    fn can_relink(&self) -> bool {
+        true
+    }
+    fn relink_display(&self, _id: &str) -> bool {
+        self.relinks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     fn ddc_input(&self, id: &str) -> Option<u16> {
+        self.ddc_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 和真的一样：摘掉的屏够不着
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
             return None;
+        }
+        if self.ddc_mute.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            return None;
+        }
+        if self.bounce_due.lock().unwrap().remove(id) {
+            if let Some((code, n)) = self.bounce.lock().unwrap().get_mut(id).filter(|(_, n)| *n > 0) {
+                *n -= 1;
+                self.inputs.lock().unwrap().insert(id.to_string(), *code);
+            }
         }
         self.inputs.lock().unwrap().get(id).copied()
     }
@@ -248,7 +333,11 @@ impl Platform for Virtual {
         self.idle.lock().unwrap().iter().map(|d| super::IdleMonitor { name: d.name.clone(), link: None }).collect()
     }
     fn enable_idle_monitors(&self) -> Result<(), String> {
-        let back: Vec<Display> = self.idle.lock().unwrap().drain(..).collect();
+        let dark = self.no_signal.lock().unwrap().clone();
+        let mut idle = self.idle.lock().unwrap();
+        let (back, stay): (Vec<Display>, Vec<Display>) = idle.drain(..).partition(|d| !dark.contains(&d.id));
+        *idle = stay;
+        drop(idle);
         self.displays.lock().unwrap().extend(back);
         self.notify_displays();
         Ok(())
@@ -270,6 +359,13 @@ impl Platform for Virtual {
         self.locked.store(true, std::sync::atomic::Ordering::Relaxed);
         true
     }
+    fn set_mask(&self, want: crate::mask::Want, on_key: Box<dyn Fn() + Send + Sync>, fail: crate::mask::Fail) {
+        if let Some(why) = self.mask_fail.lock().unwrap().filter(|_| !want.ids.is_empty()) {
+            return fail(why);
+        }
+        *self.mask.lock().unwrap() = want;
+        *self.mask_key.lock().unwrap() = Some(on_key);
+    }
     fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
         struct Held(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for Held {
@@ -283,15 +379,31 @@ impl Platform for Virtual {
     fn monitor_link(&self, id: &str) -> Option<crate::monitor::Link> {
         self.links.lock().unwrap().get(id).copied()
     }
+    fn ddc_capabilities(&self, id: &str) -> Option<String> {
+        self.caps.lock().unwrap().get(id).cloned()
+    }
+
     fn ddc_set_input(&self, id: &str, code: u16) -> bool {
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
             return false;
         }
+        for (i, c, f) in self.on_switch.lock().unwrap().iter() {
+            if i == id && *c == code {
+                f();
+            }
+        }
         self.inputs.lock().unwrap().insert(id.to_string(), code);
+        self.bounce_due.lock().unwrap().insert(id.to_string());
         true
     }
     fn restore_displays(&self) -> Result<(), String> {
-        let back: Vec<Display> = self.detached.lock().unwrap().drain(..).collect();
+        let dark = self.no_signal.lock().unwrap().clone();
+        let back: Vec<Display> = {
+            let mut det = self.detached.lock().unwrap();
+            let (stay, back): (Vec<Display>, Vec<Display>) = det.drain(..).partition(|d| dark.contains(&d.id));
+            *det = stay;
+            back
+        };
         // 和真的一样：已经启用着的屏（系统自己又启用了的）不会多出一份
         let mut ds = self.displays.lock().unwrap();
         for d in back {

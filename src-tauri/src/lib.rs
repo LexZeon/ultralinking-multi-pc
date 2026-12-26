@@ -33,6 +33,7 @@ struct TrayItems {
     open: MenuItem<Wry>,
     overview: MenuItem<Wry>,
     ai: MenuItem<Wry>,
+    update: MenuItem<Wry>,
     quit: MenuItem<Wry>,
 }
 
@@ -130,6 +131,38 @@ fn pair_cancel(app: AppHandle) {
     }
 }
 
+/// 黑屏时重新点亮本机这块屏（降一档分辨率再升回）
+#[tauri::command]
+fn relink_display(app: AppHandle, id: String) {
+    if let Some(e) = engine(&app) {
+        e.relink_display(&id);
+    }
+}
+
+/// 「刷新显示器」：所有电脑按现在的归属，把归自己的共享屏切过来、降分辨率再拉回
+#[tauri::command]
+fn refresh_monitors(app: AppHandle) {
+    if let Some(e) = engine(&app) {
+        e.refresh_monitors();
+    }
+}
+
+/// 显示器遮罩：那块屏只在人眼里变黑，截图和远程画面照常。dev 可以是任何一台连着的电脑
+#[tauri::command]
+fn mask_display(app: AppHandle, dev: String, display: String, on: bool) {
+    if let Some(e) = engine(&app) {
+        e.mask(&dev, &display, on);
+    }
+}
+
+/// 关掉所有电脑的遮罩（和按 Shift+Esc 一样）
+#[tauri::command]
+fn unmask_all(app: AppHandle) {
+    if let Some(e) = engine(&app) {
+        e.unmask_all();
+    }
+}
+
 /// 接着但没启用的显示器：在本机启用（扩展到它们）
 #[tauri::command]
 fn enable_idle_monitors(app: AppHandle) {
@@ -201,6 +234,22 @@ fn apply_border(app: &AppHandle, on: bool) {
     }
     let h = app.clone();
     let _ = app.run_on_main_thread(move || border::update(&h, None));
+}
+
+/// 本机版本和自更新状态（面板设置里显示）
+#[tauri::command]
+fn update_status(app: AppHandle) -> serde_json::Value {
+    engine(&app).map(|e| serde_json::json!(e.update_status())).unwrap_or(serde_json::Value::Null)
+}
+
+/// 面板「更新」按钮：want = latest（GitHub 上的最新版）/ preview / 标签。下好马上重启安装，别的电脑会跟上
+#[tauri::command]
+fn update_now(app: AppHandle, want: String) -> serde_json::Value {
+    let Some(e) = engine(&app) else { return serde_json::json!({ "ok": false, "error": "notRunning" }) };
+    match e.update(ultralinking_core::update::Want::from_arg(&want)) {
+        Ok(()) | Err("busy") => serde_json::json!({ "ok": true, "update": e.update_status() }),
+        Err(err) => serde_json::json!({ "ok": false, "error": err, "update": e.update_status() }),
+    }
 }
 
 /// 所有电脑共用的偏好（语言、边框）
@@ -283,6 +332,13 @@ fn refresh_perms(app: AppHandle) {
 async fn fix_firewall(app: AppHandle) -> firewall::State {
     let _ = tauri::async_runtime::spawn_blocking(firewall::setup).await;
     firewall_status(app).await
+}
+
+/// 系统里卡着的鼠标键补一个松开（面板上「好像卡住了」提示里的按钮）
+#[tauri::command]
+async fn release_stuck_buttons(app: AppHandle) -> Vec<u8> {
+    let Some(e) = engine(&app) else { return vec![] };
+    e.release_stuck_buttons().await
 }
 
 /// 给 AI 助手的授权：每台电脑 off / view / control（面板「连接 AI 助手」里的「助手能做什么」）
@@ -441,9 +497,11 @@ fn relaunch(app: AppHandle) {
         let pid = std::process::id();
         let script = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; open \"$0\"");
         let _ = std::process::Command::new("/bin/sh").arg("-c").arg(script).arg(&bundle).spawn();
+        ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
         app.exit(0);
         return;
     }
+    ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
     app.restart();
 }
 
@@ -503,16 +561,27 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             // 本机键鼠交给别的电脑时，本机屏幕顶上说明它去了哪、怎么回来
             // 收文件：屏幕下方的进度提示
             Notice::Transfer { .. } => transfer::update(&h, &n2),
-            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } | Notice::Keyboard { .. } | Notice::AgentDriving { .. } | Notice::AgentHere { .. } => border::update(&h, Some(n2)),
+            Notice::Watched { .. } | Notice::ControlledBy { .. } | Notice::Focus { .. } | Notice::Keyboard { .. } | Notice::PeerSlow { .. } | Notice::AgentDriving { .. } | Notice::AgentHere { .. } => border::update(&h, Some(n2)),
             // 别的电脑想看，但本机还没给屏幕录制：把面板叫出来说明
             Notice::ScreenPermissionNeeded { .. } => show_panel(&h),
             // 别的电脑请本机弹授权：把面板叫出来，说明是谁请求的、要打开什么
             Notice::PermRequested { .. } => show_panel(&h),
             // 助手请求授权：把面板叫出来，打开「助手能做什么」
             Notice::AgentAccessRequested { .. } => show_panel(&h),
+            // 鼠标键好像卡住了（点不动）：把面板叫出来，「松开」按钮用回车就能按
+            Notice::ButtonStuck { ref buttons } if !buttons.is_empty() => show_panel(&h),
             // 别的电脑开 / 关了协同：本机托盘和面板跟着变
             Notice::Collab { on } => reflect_collab(&h, on),
             Notice::Prefs => apply_shared_prefs(&h),
+            // 新版下好了、安装脚本在等本软件退出：收回键鼠后退出（脚本装好会把新版打开）
+            Notice::UpdateRestart { .. } => {
+                if let Some(e) = engine(&h) {
+                    e.shutdown();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
+                h.exit(0)
+            }
             // 找光标 / 热键切到这台 / 锁住光标：光标周围亮一圈
             Notice::Ring { x, y, kind } => ring::show(&h, x, y, &kind),
             Notice::Locked { on } => {
@@ -534,6 +603,7 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
     });
     let mut cfg = ultralinking_core::Config::new(dir, computer_name(), ultralinking_core::input::native(), notify);
     cfg.control_home = true;
+    cfg.build = cli::build_tag().to_string();
     cfg.extra_perms = Arc::new(FirewallPerm(app.state::<AppState>().firewall.clone()));
     tauri::async_runtime::block_on(ultralinking_core::start(cfg))
 }
@@ -581,6 +651,7 @@ fn set_language(app: AppHandle, lang: String) {
         let _ = items.open.set_text(i18n::t(&l, "trayOpen"));
         let _ = items.overview.set_text(i18n::t(&l, "trayOverview"));
         let _ = items.ai.set_text(i18n::t(&l, "trayAi"));
+        let _ = items.update.set_text(i18n::t(&l, "trayUpdate"));
         let _ = items.autostart.set_text(i18n::t(&l, "trayAutostart"));
         let _ = items.quit.set_text(i18n::t(&l, "trayQuit"));
     }
@@ -615,6 +686,7 @@ pub fn run() {
             border: std::sync::atomic::AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
+            release_stuck_buttons,
             agent_access,
             agent_allow,
             agent_log,
@@ -632,6 +704,10 @@ pub fn run() {
             pair_cancel,
             forget_device,
             enable_idle_monitors,
+            relink_display,
+            refresh_monitors,
+            mask_display,
+            unmask_all,
             take_control,
             set_lock,
             open_permission_settings,
@@ -652,6 +728,8 @@ pub fn run() {
             get_border_pref,
             set_border_pref,
             shared_prefs,
+            update_status,
+            update_now,
             set_shared_pref,
             get_game_edge,
             set_game_edge,
@@ -669,6 +747,7 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 // 平时的应用日志：ultralinking.log（交出 / 收回 / 屏变等，出问题后按时间查）
                 ultralinking_core::logfile::init(&dir);
+                ultralinking_core::priority::raise();
                 let file = dir.join("panic.log");
                 let prev = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
@@ -680,10 +759,14 @@ pub fn run() {
                     let entry = format!("--- {secs} v{} thread {thread}\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"));
                     let mut old = std::fs::read_to_string(&file).unwrap_or_default();
                     if old.len() > 64 * 1024 {
-                        old = old[old.len() - 32 * 1024..].to_string();
+                        // 从整行开始留：正好切在一个汉字中间的话，这里会再出错，软件就直接退出了
+                        let cut = old.bytes().skip(old.len() - 32 * 1024).position(|b| b == b'\n').map_or(old.len(), |i| old.len() - 32 * 1024 + i + 1);
+                        old = old[cut..].to_string();
                     }
                     let _ = std::fs::create_dir_all(file.parent().unwrap_or(std::path::Path::new(".")));
                     let _ = std::fs::write(&file, old + &entry);
+                    // 出错前的日志也要留下
+                    ultralinking_core::disk::flush(std::time::Duration::from_millis(500));
                     prev(info);
                 }));
             }
@@ -726,6 +809,7 @@ pub fn run() {
             let open = MenuItem::with_id(app, "open", i18n::t(&l, "trayOpen"), true, None::<&str>)?;
             let overview = MenuItem::with_id(app, "overview", i18n::t(&l, "trayOverview"), true, None::<&str>)?;
             let ai = MenuItem::with_id(app, "ai", i18n::t(&l, "trayAi"), true, None::<&str>)?;
+            let update = MenuItem::with_id(app, "update", i18n::t(&l, "trayUpdate"), true, None::<&str>)?;
             let lock = CheckMenuItem::with_id(app, "lock", tray_lock_text(&l), true, false, Some("Ctrl+Alt+L"))?;
             let sep = PredefinedMenuItem::separator(app)?;
             // 开机自动运行：装好的版本第一次运行时默认打开，这里可以关
@@ -735,7 +819,7 @@ pub fn run() {
             let auto = CheckMenuItem::with_id(app, "autostart", i18n::t(&l, "trayAutostart"), autostart::installed(), autostart::enabled(), None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", i18n::t(&l, "trayQuit"), true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &lock, &open, &overview, &ai, &sep, &auto, &sep2, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &lock, &open, &overview, &ai, &sep, &auto, &update, &sep2, &quit])?;
             *app.state::<AppState>().items.lock().unwrap() = Some(TrayItems {
                 autostart: auto.clone(),
                 toggle: toggle.clone(),
@@ -743,6 +827,7 @@ pub fn run() {
                 open: open.clone(),
                 overview: overview.clone(),
                 ai: ai.clone(),
+                update: update.clone(),
                 quit: quit.clone(),
             });
 
@@ -761,6 +846,14 @@ pub fn run() {
                         if let Some(e) = engine(app) {
                             e.set_lock(None);
                         }
+                    }
+                    // 检查更新：打开面板的设置，那里显示版本和进度；有新版就下载、装好自动重启
+                    "update" => {
+                        if let Some(e) = engine(app) {
+                            let _ = e.update(ultralinking_core::update::Want::Latest);
+                        }
+                        show_panel(app);
+                        let _ = app.emit("open-view", "update");
                     }
                     "open" | "overview" | "ai" => {
                         show_panel(app);
@@ -782,6 +875,7 @@ pub fn run() {
                             e.shutdown();
                         }
                         std::thread::sleep(std::time::Duration::from_millis(150));
+                        ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
                         app.exit(0)
                     }
                     _ => {}

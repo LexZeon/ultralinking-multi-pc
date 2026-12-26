@@ -8,6 +8,15 @@ on:
     tags: ["v*"]
     branches: ["claude/**"]
   workflow_dispatch:
+    inputs:
+      latest:
+        description: "编完把这一版标成「最新」：各台电脑一小时内自己更新到它"
+        type: boolean
+        default: false
+      promote:
+        description: "不编译，只把这个已有的版本标成「最新」（如 v0.1.0-build.232）"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -28,10 +37,12 @@ jobs:
             target: universal-apple-darwin
             bundles: app,dmg
     runs-on: ${{ matrix.os }}
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build]')
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build]')) && inputs.promote == ''
     env:
       # 标签用标签名；分支上的内测版用 v<版本>-build.<编号>（草稿，发布前不会真的建标签）
       REL_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.1.0-build.{0}', github.run_number) }}
+      # 程序从这个仓库自更新（分叉出去的版本从自己的仓库更新）
+      UL_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -87,9 +98,32 @@ jobs:
           REPO: ${{ github.repository }}
           KEEP: 5
         run: |
+          # 标成「最新」的那一版是各台电脑自动更新的目标（update.rs），不删
+          LATEST="$(gh api "repos/$REPO/releases/latest" --jq .id 2>/dev/null || true)"
           gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.tag_name | test("-build\\.[0-9]+$")) | "\(.tag_name | capture("-build\\.(?<n>[0-9]+)$").n) \(.id) \(.tag_name)"' \
             | sort -n -r | tail -n +$((KEEP + 1)) | while read -r n id tag; do
+              [ "$id" = "$LATEST" ] && continue
               echo "delete $tag"
               gh api -X DELETE "repos/$REPO/releases/$id" || true
               gh api -X DELETE "repos/$REPO/git/refs/tags/$tag" >/dev/null 2>&1 || true
             done
+
+  # 标成「最新」（GitHub Releases 的 Latest）：各台电脑每小时看一次，比自己新就自己下载、校验、空闲时装上（update.rs）。
+  # 提交说明里带 [latest]、手动运行时勾 latest，或只填 promote（不编译，把已有版本标上）。
+  # 用户 2026-12-21 同意：「同意改 release.yml，带 [latest] 的版本编完自动标成最新」
+  latest:
+    needs: build
+    if: always() && (inputs.promote != '' || (needs.build.result == 'success' && (inputs.latest || contains(github.event.head_commit.message, '[latest]'))))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark as Latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.promote != '' && inputs.promote || format('v0.1.0-build.{0}', github.run_number) }}
+        run: |
+          id="$(gh api "repos/$REPO/releases/tags/$TAG" --jq .id)"
+          # 三种安装包都在才标（缺一种，那种电脑会找不到自己的包）
+          n="$(gh api "repos/$REPO/releases/$id" --jq '[.assets[].name | select(test("_x64-setup[.]exe$|_arm64-setup[.]exe$|_universal[.]app[.]tar[.]gz$"))] | length')"
+          [ "$n" -ge 3 ] || { echo "only $n installers in $TAG, not marking"; exit 1; }
+          gh api -X PATCH "repos/$REPO/releases/$id" -F prerelease=false -f make_latest=true --jq '"latest: " + .tag_name'

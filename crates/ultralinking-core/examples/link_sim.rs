@@ -1,6 +1,6 @@
 //! 模拟各种 Wi-Fi / 蓝牙情况下，跨电脑鼠标的端到端延迟：只走 Wi-Fi，还是 Wi-Fi + 蓝牙两条路同时发、用先到的。
 //!
-//!   cargo run --release --example link_sim -- [秒数，默认 15] [场景名…]
+//!   cargo run --release --example link_sim -- [秒数，默认 15] [场景名…] [--input 边移动边滚轮]
 //!
 //! 两台电脑（同一套核心库，虚拟键鼠）之间夹一个「模拟 Wi-Fi」转发器（TCP 和 UDP 都过它：基础延迟、抖动、
 //! 丢包、整段卡住、断开），蓝牙热备用是一条「模拟 BLE」链路（连接间隔、每次能带几个包、被别的设备占掉的间隔、
@@ -414,6 +414,8 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
     let start = Instant::now();
     let drv = drive_air(sc.clone(), air.clone(), seed + 700, start);
     let probe = std::env::var("SIM_PROBE").is_ok().then(|| a.h.probe("B", (secs * 1000.0) as u64, false));
+    let input = std::env::args().any(|a| a == "--input");
+    let mut wheels: Vec<Instant> = Vec::new();
     let mut sent: Vec<Instant> = Vec::new();
     let mut iv = tokio::time::interval(Duration::from_millis(8));
     let mut prev = (-20i64, 0i64);
@@ -427,6 +429,11 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
         sent.push(Instant::now());
         ha.on_motion(0, 0, dx as f64, dy as f64);
         k += 1;
+        // --input：边移动边滚轮（每 0.3 秒一格），看点击、滚轮、按键会不会把后面的移动拖住
+        if input && k % 37 == 0 {
+            wheels.push(Instant::now());
+            ha.on_wheel(0, 120);
+        }
     }
     drv.abort();
     if let Some(p) = probe {
@@ -482,6 +489,9 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
         let med: Vec<String> = seg.iter_mut().map(|v| format!("{:.0}", pct(v, 0.5))).collect();
         eprintln!("p50 per 5 s: {}", med.join(" "));
     }
+    // 第 i 格滚轮发出 → 到
+    let got: Vec<Instant> = log.iter().filter_map(|(t, e)| matches!(e, Injected::Wheel { .. }).then_some(*t)).collect();
+    let mut wl: Vec<f64> = wheels.iter().zip(&got).map(|(s, t)| t.saturating_duration_since(*s).as_secs_f64() * 1000.0).collect();
     let n = sent.len() as i64;
     let lp = serde_json::to_value(b.h.status()).unwrap()["loop"].clone();
     let r = |x: f64| (x * 10.0).round() / 10.0;
@@ -491,7 +501,8 @@ async fn run(sc: &Scenario, race: bool, secs: f64, seed: u64) -> serde_json::Val
         "scenario": sc.name, "race": race, "steps": n, "arrived": done,
         "mean": r(mean), "p50": r(pct(&mut lat, 0.5)), "p95": r(pct(&mut lat, 0.95)), "p99": r(pct(&mut lat, 0.99)), "max": r(pct(&mut lat, 1.0)),
         "over100ms": over100, "longestFreezeMs": r(freeze),
-        "btFirst": lp["btFirst"], "tcpFirst": lp["tcpFirst"], "udpFirst": lp["udpFirst"],
+        "wheels": wheels.len(), "wheelsArrived": got.len(), "wheelP99": r(pct(&mut wl, 0.99)), "wheelMax": r(pct(&mut wl, 1.0)),
+        "btFirst": lp["btFirst"], "btHeld": lp["btHeld"], "udpHeld": lp["udpHeld"], "tcpFirst": lp["tcpFirst"], "udpFirst": lp["udpFirst"],
     });
     a.h.shutdown();
     b.h.shutdown();
@@ -521,7 +532,7 @@ async fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let secs = args.iter().find_map(|a| a.parse::<f64>().ok()).unwrap_or(15.0);
-    let pick: Vec<&String> = args.iter().filter(|a| a.parse::<f64>().is_err()).collect();
+    let pick: Vec<&String> = args.iter().filter(|a| a.parse::<f64>().is_err() && *a != "--input").collect();
     let mut rows = Vec::new();
     for (i, sc) in scenarios().into_iter().enumerate() {
         if !pick.is_empty() && !pick.iter().any(|p| *p == sc.name) {

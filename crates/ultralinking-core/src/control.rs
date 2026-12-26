@@ -48,7 +48,16 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
     }
     let dir = dir.to_path_buf();
     tokio::spawn(async move {
-        while let Ok((s, peer)) = l.accept().await {
+        loop {
+            let (s, peer) = match l.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    // 偶尔一次出错不能停，不然命令行和助手要等软件重启才连得上
+                    log::warn!("本机控制接口接受连接出错：{e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
             if !peer.ip().is_loopback() {
                 continue;
             }
@@ -69,6 +78,12 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                             let ms = args.get("seconds").and_then(Value::as_f64).unwrap_or(10.0).clamp(1.0, 60.0) * 1000.0;
                             match tokio::time::timeout(Duration::from_millis(ms as u64 + 5000), h.probe(&id, ms as u64, args.get("watch").and_then(Value::as_bool).unwrap_or(false))).await {
                                 Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
+                        } else if cmd == "releaseButtons" {
+                            // 系统里卡着的鼠标键补一个松开（status.stuckButtons 列着哪些可能卡住了）
+                            match tokio::time::timeout(Duration::from_secs(3), h.release_stuck_buttons()).await {
+                                Ok(v) => json!({ "ok": true, "released": v }),
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
                         } else if cmd == "send" {
@@ -102,6 +117,16 @@ pub async fn serve(h: Handle, dir: &Path, home: bool) -> Result<(), String> {
                             let st = |k: &str| args.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
                             let save = st("out").map(std::path::PathBuf::from);
                             match tokio::time::timeout(Duration::from_secs(40), h.shot_to_clipboard(&st("id").unwrap_or_default(), st("screen"), save, true)).await {
+                                Ok(Ok(v)) => v,
+                                _ => json!({ "ok": false, "error": "timeout" }),
+                            }
+                        } else if cmd == "logs" {
+                            // 本机和每台连着的电脑最近的日志，存到 out（默认配置目录/logs/<时间>）
+                            let minutes = args.get("minutes").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+                            let since = if minutes > 0.0 { crate::store::now_ms().saturating_sub((minutes * 60_000.0) as u64) } else { 0 };
+                            let out = args.get("out").and_then(Value::as_str).filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+                                .unwrap_or_else(|| dir.join("logs").join(crate::store::now_ms().to_string()));
+                            match tokio::time::timeout(Duration::from_secs(25), h.logs(since, out)).await {
                                 Ok(Ok(v)) => v,
                                 _ => json!({ "ok": false, "error": "timeout" }),
                             }
@@ -156,6 +181,18 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             json!({ "ok": true, "status": h.status(), "cursor": [x, y], "edges": h.edges() })
         }
         "devices" => json!({ "ok": true, "devices": h.devices() }),
+        // 本机版本和自更新状态；want=latest / preview / 标签：去找新版，下好马上装（本软件会重启）
+        "update" => {
+            let want = s("want");
+            if want.is_empty() || want == "status" {
+                json!({ "ok": true, "update": h.update_status() })
+            } else {
+                match h.update(crate::update::Want::from_arg(&want)) {
+                    Ok(()) | Err("busy") => json!({ "ok": true, "update": h.update_status() }),
+                    Err(e) => json!({ "ok": false, "error": e, "update": h.update_status() }),
+                }
+            }
+        }
         // 本机正在发出的每一路画面：帧率、截屏/编码耗时、对方确认用时
         "stats" => json!({ "ok": true, "streams": crate::screen::stats() }),
         "found" => json!({ "ok": true, "found": h.found() }),
@@ -187,18 +224,52 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
                 h.set_pref(k, v.clone());
                 ok
             }
+            // 显示器操控：write 读写（默认，谁后操作归谁）/ read 只读（只看只显示，什么都不动）。所有电脑共用
+            ("monitorControl", Some(v @ Value::String(m))) if m == "read" || m == "write" => {
+                log::info!("命令行 / 助手要求显示器操控改成 {m}");
+                h.set_pref("monitorControl", v.clone());
+                ok
+            }
             ("lang", Some(v @ Value::String(_))) => {
                 h.set_pref("lang", v.clone());
                 ok
             }
             _ => json!({ "ok": false, "error": "pref" }),
         },
+        // 「刷新显示器」：各台按现在的归属把自己的共享屏切过来、降分辨率再拉回（只读时不做）
+        "refreshMonitors" => {
+            if h.prefs().get("monitorControl").and_then(Value::as_str) == Some("read") {
+                return json!({ "ok": false, "error": "readOnly" });
+            }
+            h.refresh_monitors();
+            ok
+        }
+        // 显示器遮罩：display 不给 = 那台的所有屏
+        "mask" => {
+            let on = a.get("on").and_then(Value::as_bool).unwrap_or(true);
+            let id = s("id");
+            let Some(d) = h.devices().into_iter().find(|d| d.id == id || (id == "me" && d.local)) else { return json!({ "ok": false, "error": "notFound" }) };
+            let one = s("display");
+            let ids: Vec<String> = d.displays.iter().map(|x| x.id.clone()).filter(|x| one.is_empty() || *x == one).collect();
+            if ids.is_empty() {
+                return json!({ "ok": false, "error": "noDisplay" });
+            }
+            log::info!("命令行要求{} {} 的遮罩：{}", if on { "打开" } else { "关掉" }, d.name, ids.join("、"));
+            ids.iter().for_each(|x| h.mask(&d.id, x, on));
+            ok
+        }
+        "unmask" => {
+            h.unmask_all();
+            ok
+        }
         "btRace" => {
             h.set_bt_race(a.get("on").and_then(Value::as_bool).unwrap_or(true));
             ok
         }
         "collab" => {
-            h.set_collab(a.get("on").and_then(Value::as_bool).unwrap_or(true));
+            let on = a.get("on").and_then(Value::as_bool).unwrap_or(true);
+            log::info!("命令行 / 助手要求协同模式{}", if on { "打开" } else { "关闭" });
+            h.set_collab(on);
             ok
         }
         "pair" => {
@@ -299,7 +370,7 @@ fn request_via(file: &Path, cmd: &str, args: Value) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| "notRunning".to_string())?;
     // 截屏要等对方出图，最多 8 秒；其余命令很快
-    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd.starts_with("agent") { 30 } else { 5 }))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(if cmd == "probe" { 70 } else if cmd == "shot" { 45 } else if cmd == "logs" || cmd.starts_with("agent") { 30 } else { 5 }))).ok();
     let req = json!({ "token": token, "cmd": cmd, "args": args });
     s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut line = String::new();

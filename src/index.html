@@ -43,6 +43,19 @@
           <button role="tab" id="tab-overview" data-view="overview" data-i18n="viewOverview"></button>
         </nav>
         <span class="spacer" data-tauri-drag-region></span>
+        <!-- 显示器操控：只读 / 读写，放在工具栏上一眼看得到 -->
+        <div class="mon-mode" id="mon-mode" role="radiogroup" data-i18n-title="monitorControlTip">
+          <span data-i18n="monitorControl"></span>
+          <div class="seg glass">
+            <button role="radio" data-mode="read" data-i18n="monitorRead"></button>
+            <button role="radio" data-mode="write" data-i18n="monitorWrite"></button>
+          </div>
+        </div>
+        <!-- 刷新显示器：按归属，各台把自己的共享屏切过来、降分辨率再拉回（黑屏、没切过去时按） -->
+        <button class="refresh-mon" id="refresh-mon" data-i18n-title="refreshMonitorsTip">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M12.6 1.8v2.9H9.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span data-i18n="refreshMonitors"></span>
+        </button>
         <label class="switch" data-i18n-title="collabTip">
           <span id="collab-label" data-i18n="collab"></span>
           <input type="checkbox" id="collab" role="switch" />
@@ -185,6 +198,13 @@
           <input type="checkbox" id="pref-auto-on" role="switch" />
           <span class="track" aria-hidden="true"><span class="thumb"></span></span>
         </label></li>
+        <li><div class="pref lang"><span class="pref-text"><b data-i18n="updateTitle"></b><small id="update-tip"></small></span>
+          <button type="button" class="btn" id="update-btn" data-i18n="updateCheck"></button>
+        </div></li>
+        <li><label class="switch pref"><span class="pref-text"><b data-i18n="prefAutoUpdate"></b><small data-i18n="prefAutoUpdateTip"></small></span>
+          <input type="checkbox" id="pref-auto-update" role="switch" />
+          <span class="track" aria-hidden="true"><span class="thumb"></span></span>
+        </label></li>
         <li><label class="pref lang"><b data-i18n="language"></b>
           <select id="lang"></select>
         </label></li>
@@ -248,6 +268,13 @@
         <button type="button" class="btn" id="req-decline" data-i18n="pairDecline"></button>
       </div>
     </div>
+  </div>
+
+  <!-- 右键点显示器：遮罩 -->
+  <div id="mon-menu" class="mon-menu glass" role="menu" hidden>
+    <button role="menuitem" id="mask-one"><span></span><kbd></kbd></button>
+    <button role="menuitem" id="mask-all"><span></span></button>
+    <p data-i18n="maskMenuHint"></p>
   </div>
 
   <!-- 只在浏览器预览里出现：模拟系统托盘，桌面版用真的托盘 -->

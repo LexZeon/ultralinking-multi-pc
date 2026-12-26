@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 27;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -35,6 +35,31 @@ pub const VERSION_CLIP: u16 = 13;
 pub const VERSION_POWER: u16 = 15;
 /// 从这一版起认 Presence：锁屏、睡眠、没法被操控的电脑告诉别人，光标像拔掉一块显示器那样跳过它
 pub const VERSION_PRESENCE: u16 = 16;
+/// 从这一版起发 Links：本机每块屏用什么接口接的（hdmi/dp/dvi/vga）。同一块显示器接在几台电脑上时，
+/// 几台用同一种接口就分不清输入源编码指的是谁，只按接口类型不能下结论
+pub const VERSION_LINKS: u16 = 17;
+/// 从这一版起认 Dark（本机哪些屏的显示器关着 / 待机：光标像拔掉一样跳过）和 Look（人刚回到键鼠前：各台看一眼显示器）
+pub const VERSION_DARK: u16 = 18;
+/// 从这一版起发 DarkWhy（带原因：显示器读出电源关着 = 整块显示器关了；只是本机这一路不回话 = 只算本机这份）。
+/// 版本 18 的 Dark 不分原因，收到只当本机那份
+pub const VERSION_DARK_WHY: u16 = 19;
+/// 从这一版起发 Idle：本机接着但没启用的显示器（型号名）。别的电脑才知道同一块显示器也接在这台上，
+/// 把它当共享屏（面板能选「仅这台」，归属判断算上这一份）
+pub const VERSION_IDLE: u16 = 20;
+/// 从这一版起点击、按键、滚轮、过边也从 UDP 和蓝牙热备用各抄一份（InCopy），注入后回移动反馈（MvAck）
+pub const VERSION_LANE: u16 = 26;
+/// 起：Msg::MyInputs（每块显示器切到本机用哪个输入编码）
+pub const VERSION_INPUTS: u16 = 21;
+/// 起：Msg::WakeNow（显示器刚被切到你那一路，再启用一次试试）
+pub const VERSION_WAKE_NOW: u16 = 22;
+/// 起：Msg::LogsReq / Msg::Logs（ultralinking logs 把各台的日志拉到一处）
+pub const VERSION_LOGS: u16 = 23;
+/// 起：Msg::Build（本机运行的发布版本，别的电脑据此跟着自动更新，见 update.rs）
+pub const VERSION_BUILD: u16 = 24;
+/// 起：Msg::RefreshMonitors（面板「刷新显示器」：各台按归属把自己的共享屏切过来、降分辨率再拉回）
+pub const VERSION_REFRESH: u16 = 25;
+/// 起：Msg::Mask / Msg::Masked（显示器遮罩，见 engine_mask.rs）
+pub const VERSION_MASK: u16 = 27;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -185,6 +210,67 @@ pub enum Msg {
 
     // —— 版本 16：这台暂时不能用（锁屏、要睡了、没法被操控）：光标跳过它，左右两边临时接上 ——
     Presence(Presence),
+
+    // —— 版本 17：本机各块屏的接口类型（屏 id，接口名），变了才发 ——
+    Links(Vec<(String, String)>),
+
+    // —— 版本 18 ——
+    /// 本机这些屏的显示器关着 / 待机 / 没信号（读显示器的电源状态 VCP 0xD6，或回过话的显示器很久不回）：光标跳过它们。变了才发
+    Dark(Vec<String>),
+    /// 人刚回到键鼠前（停了一会儿又动了）：各台马上看一眼显示器（刚才可能按了显示器的按钮切输入、关机）。
+    /// 平时不勤问显示器，因为一问很多显示器就把自己的菜单关掉
+    Look,
+
+    // —— 版本 19 ——
+    /// 本机哪些屏暗着：(屏 id, off)。off = 显示器读出电源关着 / 待机（整块显示器关了，接在别的电脑上的那份也算）；
+    /// 否则只是本机这一路一直不回话（可能切到了别的输入、线松了），只算本机这份。变了才发
+    DarkWhy(Vec<(String, bool)>),
+
+    // —— 版本 20 ——
+    /// 本机接着但没启用的显示器（型号名，系统报的）。连上时发一次，变了再发
+    Idle(Vec<String>),
+
+    // —— 版本 21 ——
+    /// 每块显示器（型号名）切到本机要用的输入编码（本机自己读出来的）。连上时发一次，变了再发。
+    /// 本机切不了这块屏（没启用、读写不了）时，别的电脑替本机把显示器切过来就用它
+    MyInputs(Vec<(String, u16)>),
+
+    // —— 版本 22 ——
+    /// 我刚把这块显示器（型号名）切到一路可能是你的输入：你那份接着没启用的话，再启用一次试试
+    WakeNow(String),
+
+    // —— 版本 23 ——
+    /// 把你 since_ms（UTC 毫秒）以后的日志发给我（ultralinking logs）
+    LogsReq { req: u64, since_ms: u64 },
+    /// 回 LogsReq：（文件名, 内容），只有 crate::logs::FILES 里那几个
+    Logs { req: u64, files: Vec<(String, String)> },
+
+    // —— 版本 24 ——
+    /// 本机正在运行的版本（发布标签，如 v0.1.0-build.226；自己编译的是 dev）。连上时发一次。
+    /// 收方比它旧就跟着更新到这一版（update.rs）
+    Build(String),
+
+    // —— 版本 25 ——
+    /// 有人按了「刷新显示器」：按现在的归属，归你的共享屏切到你那一路、降一档分辨率再拉回（只读时不做）
+    RefreshMonitors,
+
+    // —— 版本 26：键鼠消息多路抄送、移动反馈（见 engine_lane.rs）——
+    /// 主连接上那条 Mv 的副本，从蓝牙热备用发（取代 MvAlt）。k = 主连接的标记，换过连接后旧副本不会认错
+    MvCopy { k: u32, s: u32, b: u32, x: f64, y: f64 },
+    /// 主连接上第 o 条键鼠消息的副本，从 UDP 和蓝牙热备用各发一份。n = 之前发过几条剪贴板；
+    /// s/x/y = 之前最后一次位移的累计值（那次位移正好丢了也能先走到位再点）
+    InCopy { k: u32, o: u32, n: u32, s: u32, x: f64, y: f64, m: Box<Msg> },
+    /// 移动反馈：序号 s 的位移、第 o 条键鼠消息已经用上了；q = 从收到到注入隔了多少毫秒；moved = 系统光标读回来跟上了
+    MvAck { k: u32, s: u32, o: u32, q: u16, moved: bool },
+    /// 顶替一条太大没发的消息，让两头数的条数一致
+    Nop { clip: bool },
+
+    // —— 版本 27：显示器遮罩 ——
+    /// 遮住 / 露出你的这块屏；None = 把你的遮罩全关掉（有人在某台电脑上按了 Shift+Esc）
+    Mask { display: Option<String>, on: bool },
+    /// 本机现在遮着哪些屏；why = 刚才没遮成的原因（oldSystem / permission / locked / system）或提醒（gamma），空 = 没有。
+    /// 连上时、变了时发
+    Masked { displays: Vec<String>, why: String },
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

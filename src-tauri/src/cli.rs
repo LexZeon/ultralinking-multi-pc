@@ -15,12 +15,14 @@
 //!   ultralinking collab on|off           开关协同模式
 //!   ultralinking border on|off           被看、被操控时亮蓝框（默认关，所有电脑一起）
 //!   ultralinking keep-awake on|off       在别的电脑上用着时这台不黑屏、不睡、不闲置锁屏（默认开，所有电脑一起）
+//!   ultralinking monitors read|write     显示器操控：只读（只看不动）/ 读写（谁最后操作归谁，默认），所有电脑一起
 //!   ultralinking lock-together on|off    锁一台，其他几台跟着锁（默认关，所有电脑一起）
 //!   ultralinking take <id>               键鼠直接交给某台电脑（地图总览里的「操控」）
 //!   ultralinking perms                   每台电脑缺哪些系统权限（辅助功能、屏幕录制、防火墙）
 //!   ultralinking perm request <id> <kind> 让那台电脑弹出这一项的授权（那台前的人点允许）
 //!   ultralinking release                 键鼠回到本机（和 Ctrl+Alt+Esc 一样）
 //!   ultralinking lock [on|off]           光标锁在它此刻所在的电脑上（推到屏边不走）/ 放开；不带参数就切换
+//!   ultralinking buttons release         系统里卡着（一直按着）的鼠标键补一个松开；协同关着也行
 //!   ultralinking shot <id|名字> [屏] [--out 文件.png]   截那台（或本机）的一块屏，全分辨率放进本机剪贴板（要有「看」的授权）
 //!   ultralinking clipboard               本机剪贴板上现在有什么（种类、大小、图片宽高、文件）
 //!   ultralinking clipboard put [--text T] [--html 文件] [--rtf 文件] [--png 文件] [--files 路径…]   测试：像在本机复制了这些
@@ -76,7 +78,7 @@ fn layout_path() -> Option<PathBuf> {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
+    eprintln!("usage: ultralinking devices | layout [path | set <file|->] | status | found | stats | pair <id> <code> [--addr IP:PORT] | pair preset <code> [minutes] | collab on|off | take <id> | release | buttons release | lock [on|off] | pref <key> <value> | forget <id> | test push <side> | test move <dx> <dy> | firewall [status|setup] | update [status|latest|preview|build.N] | version | mcp [install|uninstall [auto|all|<client>] | clients]");
     2
 }
 
@@ -351,6 +353,15 @@ pub fn main(args: &[String]) -> i32 {
             let watch = rest.contains(&"--watch");
             live("probe", serde_json::json!({ "id": id, "seconds": secs, "watch": watch }))
         }
+        ["logs", rest @ ..] => {
+            // ultralinking logs [分钟] [--out 文件夹]：本机和每台连着的电脑最近的日志存到一处
+            let minutes = rest.iter().find_map(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let out = rest.iter().position(|s| *s == "--out").and_then(|i| rest.get(i + 1)).map(|p| abs(p)).unwrap_or_default();
+            live("logs", serde_json::json!({ "minutes": minutes, "out": out }))
+        }
+        // ultralinking update [status|latest|preview|build.N]：本机版本和更新状态 / 去装新版（装好自动重启；别的电脑会跟上）
+        ["update"] | ["update", "status"] => live("update", serde_json::json!({ "want": "status" })),
+        ["update", want] => live("update", serde_json::json!({ "want": want })),
         ["bt-race", on @ ("on" | "off")] => live("btRace", serde_json::json!({ "on": *on == "on" })),
         ["pair", "preset", code, rest @ ..] => {
             let Some(dir) = config_dir() else { return 1 };
@@ -380,6 +391,14 @@ pub fn main(args: &[String]) -> i32 {
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
         ["keep-awake", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "keepAwake", "value": *on == "on" })),
+        // 显示器遮罩：只有屏幕前的人看到黑，截图照常。<电脑 id | me> [屏 id]，不给屏 = 那台的所有屏
+        ["mask", "off"] => live("unmask", serde_json::json!({})),
+        ["mask", id] => live("mask", serde_json::json!({ "id": id })),
+        ["mask", id, "off"] => live("mask", serde_json::json!({ "id": id, "on": false })),
+        ["mask", id, display] => live("mask", serde_json::json!({ "id": id, "display": display })),
+        ["mask", id, display, "off"] => live("mask", serde_json::json!({ "id": id, "display": display, "on": false })),
+        ["monitors", "refresh"] => live("refreshMonitors", serde_json::json!({})),
+        ["monitors", m @ ("read" | "write")] => live("setPref", serde_json::json!({ "key": "monitorControl", "value": *m })),
         ["lock-together", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "lockTogether", "value": *on == "on" })),
         ["game-edge", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "gameEdge", "value": *on == "on" })),
         // 共用偏好：switchKeys ctrlAlt|ctrlShift|altShift|off、edgeMode instant|dwell|double、edgeDelay 毫秒、edgeCorners / findCursor true|false、switchNums '{"id":1}'
@@ -390,6 +409,7 @@ pub fn main(args: &[String]) -> i32 {
         ["collab", on @ ("on" | "off")] => live("collab", serde_json::json!({ "on": *on == "on" })),
         ["take", id] => live("take", serde_json::json!({ "id": id })),
         ["release"] => live("release", serde_json::json!({})),
+        ["buttons", "release"] => live("releaseButtons", serde_json::json!({})),
         ["lock"] => live("lock", serde_json::json!({})),
         ["lock", on @ ("on" | "off")] => live("lock", serde_json::json!({ "on": *on == "on" })),
         ["agent"] | ["agent", "access"] => live("agentAccess", serde_json::json!({})),
