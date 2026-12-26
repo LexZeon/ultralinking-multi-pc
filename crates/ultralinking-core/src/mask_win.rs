@@ -10,7 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, Ge
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows_sys::Win32::UI::Magnification::{MagInitialize, MagSetFullscreenColorEffect, MagShowSystemCursor, MAGCOLOREFFECT};
+use windows_sys::Win32::UI::Magnification::{MagInitialize, MagShowSystemCursor};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub(super) static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -149,12 +149,7 @@ struct State {
     hook: HHOOK,
     events: [HWINEVENTHOOK; 2],
     mag: Option<bool>,
-    /// 整个桌面的输出已经乘成黑
-    all_black: bool,
 }
-
-const BLACK: MAGCOLOREFFECT = MAGCOLOREFFECT { transform: [0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.] };
-const PLAIN: MAGCOLOREFFECT = MAGCOLOREFFECT { transform: [1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.] };
 
 impl State {
     /// 屏变了（插拔、改分辨率、切走又切回）窗口跟着变；多的关掉，少的补上
@@ -191,7 +186,6 @@ impl State {
                 },
             }
         }
-        self.effect(!mons.is_empty() && mons.iter().all(|(id, _)| self.open.contains_key(id)));
         self.lift();
     }
 
@@ -205,14 +199,6 @@ impl State {
 
     unsafe fn mag(&mut self) -> bool {
         *self.mag.get_or_insert_with(|| MagInitialize() != 0)
-    }
-
-    unsafe fn effect(&mut self, on: bool) {
-        if on != self.all_black && self.mag() {
-            let ok = MagSetFullscreenColorEffect(if on { &BLACK } else { &PLAIN }) != 0;
-            log::info!("遮罩：整个桌面的输出{}（{}）", if on { "变黑" } else { "恢复" }, if ok { "成功" } else { "系统没答应" });
-            self.all_black = on;
-        }
     }
 
     /// 光标是显卡单独画的，盖不住：停在遮住的屏上时藏起来
@@ -257,7 +243,7 @@ impl State {
 }
 
 unsafe fn run() {
-    let mut st = State { want: Want::default(), fail: std::sync::Arc::new(|_| ()), open: HashMap::new(), hook: std::ptr::null_mut(), events: [std::ptr::null_mut(); 2], mag: None, all_black: false };
+    let mut st = State { want: Want::default(), fail: std::sync::Arc::new(|_| ()), open: HashMap::new(), hook: std::ptr::null_mut(), events: [std::ptr::null_mut(); 2], mag: None };
     let mut timer = 0usize;
     let mut n = 0u32;
     let mut m: MSG = std::mem::zeroed();

@@ -51,10 +51,15 @@ jobs:
         shell: pwsh
         run: |
           pip install --quiet windows-capture opencv-python numpy
+          # 底下放一个亮色大窗口
+          $form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.WindowState = "Maximized"; $f.FormBorderStyle = "None"; $f.BackColor = "Orange"; $f.TopMost = $true; [void]$f.ShowDialog()'
+          $w = Start-Process pwsh -ArgumentList '-NoProfile', '-EncodedCommand', ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($form))) -PassThru
+          Start-Sleep 5
           python scripts/test/wgc_mean.py
           $p = Start-Process ./probe-target/debug/examples/mask_probe.exe -ArgumentList 25 -PassThru -RedirectStandardOutput probe.txt
           Start-Sleep 6
           python scripts/test/wgc_mean.py
           $r = $LASTEXITCODE
-          Stop-Process -Id $p.Id -Force
+          Get-Content probe.txt
+          Stop-Process -Id $p.Id, $w.Id -Force
           exit $r

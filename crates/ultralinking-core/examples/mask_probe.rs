@@ -117,16 +117,10 @@ fn main() {
                 ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
                 GetCursorInfo(&mut ci);
                 println!("info 光标标志 {}（1 = 显示着，0 = 藏了，2 = 触屏时不显示）", ci.flags);
-                let mut e = windows_sys::Win32::UI::Magnification::MAGCOLOREFFECT { transform: [9.0; 25] };
-                let ok = windows_sys::Win32::UI::Magnification::MagGetFullscreenColorEffect(&mut e);
-                check(ok != 0 && e.transform[0] == 0.0, format!("整个桌面的输出乘成了黑（{ok}，{:?}）", &e.transform[..3]));
             }
         }
         pub fn lifted(check: &mut dyn FnMut(bool, String), _: &[Display]) {
             check(window().is_null(), "遮罩窗口没了".into());
-            let mut e = windows_sys::Win32::UI::Magnification::MAGCOLOREFFECT { transform: [9.0; 25] };
-            unsafe { windows_sys::Win32::UI::Magnification::MagGetFullscreenColorEffect(&mut e) };
-            check(e.transform[0] == 1.0, "整个桌面的输出恢复了".into());
         }
         pub fn fake_shift_esc() {
             let k = |vk: u16, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } } };

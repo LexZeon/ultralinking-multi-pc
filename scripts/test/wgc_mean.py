@@ -10,7 +10,7 @@ cap = WindowsCapture(cursor_capture=False, draw_border=None, monitor_index=1, wi
 def on_frame_arrived(frame, control):
     m = float(frame.frame_buffer[:, :, :3].mean())
     print(f"WGC 平均亮度 {m:.1f}", flush=True)
-    os._exit(0 if m > 20 else 1)
+    os._exit(0 if m > 100 else 1)
 
 
 @cap.event
