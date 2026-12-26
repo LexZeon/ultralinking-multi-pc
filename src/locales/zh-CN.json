@@ -336,6 +336,7 @@
   "maskMenuHint": "只有你眼前变黑，电脑照常干活，截图和 AI 看到的不变。",
   "maskTag": "遮罩中 · Shift+Esc 关闭",
   "maskDone": "遮罩已开。任意一台电脑的键盘按 Shift+Esc 关闭",
+  "maskDoneWindows": "遮罩已开，任意一台键盘按 Shift+Esc 关闭。Windows 的通知会露在遮罩上面，睡觉前可以打开「请勿打扰」",
   "maskNote_oldSystem": "{name} 的 Windows 太旧（要 Windows 10 2004 以上），遮了截图也会变黑，所以没有开",
   "maskNote_permission": "{name} 还没给「辅助功能」权限，收不到 Shift+Esc，所以没有开遮罩",
   "maskNote_locked": "{name} 锁着屏，解锁后再开遮罩",

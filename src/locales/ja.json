@@ -336,6 +336,7 @@
   "maskMenuHint": "目の前の画面だけが黒くなります。コンピュータは動き続け、スクリーンショットや AI からの見え方は変わりません。",
   "maskTag": "マスク中 · Shift+Esc でオフ",
   "maskDone": "マスクをオンにしました。どのコンピュータのキーボードでも Shift+Esc でオフにできます",
+  "maskDoneWindows": "マスクをオンにしました。どのコンピュータのキーボードでも Shift+Esc で終了します。Windows の通知はマスクの上に表示されるので、寝る前に「応答不可」をオンにしてください",
   "maskNote_oldSystem": "{name} の Windows が古く（Windows 10 2004 以降が必要）、スクリーンショットも黒くなるため、マスクはオンにしていません",
   "maskNote_permission": "{name} に「アクセシビリティ」の許可がなく、Shift+Esc を受け取れないため、マスクはオンにしていません",
   "maskNote_locked": "{name} はロック中です。ロックを解除してからオンにしてください",

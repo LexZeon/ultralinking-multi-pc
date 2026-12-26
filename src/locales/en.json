@@ -336,6 +336,7 @@
   "maskMenuHint": "Only what you see goes black. The computer keeps working, and screenshots and AI see everything as usual.",
   "maskTag": "Masked · Shift+Esc to end",
   "maskDone": "Mask on. Press Shift+Esc on any computer's keyboard to end it",
+  "maskDoneWindows": "Mask on. Press Shift+Esc on any computer's keyboard to end it. Windows notifications still show over it, so turn on Do Not Disturb before you sleep",
   "maskNote_oldSystem": "{name} runs a Windows version older than Windows 10 2004, where the mask would also black out screenshots, so it stayed off",
   "maskNote_permission": "{name} doesn't have the Accessibility permission yet and couldn't hear Shift+Esc, so the mask stayed off",
   "maskNote_locked": "{name} is locked. Unlock it before turning on the mask",

@@ -807,7 +807,8 @@ function setupMonMenu() {
     close();
     // 面板所在的这台放最后：先把别的屏都交代好
     for (const { d, s } of [...list].sort((a, b) => a.d.local - b.d.local)) if (isMasked({ d, s }) !== on) await api.maskDisplay(d.id, s.id, on);
-    if (on) showToast(t("maskDone"), 5000);
+    // Windows 的通知在普通窗口够不着的一层，遮不住：趁开的时候说一声
+    if (on) list.some(({ d }) => d.os === "windows") ? showToast(t("maskDoneWindows"), 9000) : showToast(t("maskDone"), 5000);
     if (!api.inTauri) refreshDevices();
   };
   $("mask-one").addEventListener("click", () => run(target, !target.some(isMasked)));
