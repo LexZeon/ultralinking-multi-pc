@@ -107,6 +107,20 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let m = gdi();
                 check(m < 1.0, format!("取消「不进截图」后截到的是黑的（{m:.1}），说明整块屏都盖住了"));
+                if m >= 0.1 {
+                    // 谁压在遮罩上面
+                    let mut w = GetWindow(h, GW_HWNDPREV);
+                    while !w.is_null() {
+                        if IsWindowVisible(w) != 0 {
+                            let mut c = [0u16; 128];
+                            let n = GetClassNameW(w, c.as_mut_ptr(), 128).max(0) as usize;
+                            let mut r = std::mem::zeroed();
+                            GetWindowRect(w, &mut r);
+                            println!("info 在遮罩上面：{} {},{} {}x{}", String::from_utf16_lossy(&c[..n]), r.left, r.top, r.right - r.left, r.bottom - r.top);
+                        }
+                        w = GetWindow(w, GW_HWNDPREV);
+                    }
+                }
                 SetWindowDisplayAffinity(h, 0x11);
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 let (x, y) = (ds[0].x + ds[0].width as i32 / 2, ds[0].y + ds[0].height as i32 / 2);

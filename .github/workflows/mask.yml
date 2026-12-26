@@ -9,7 +9,7 @@ permissions:
   contents: read
 concurrency:
   group: mask-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   probe:
     strategy:
