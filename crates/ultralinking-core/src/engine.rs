@@ -2426,7 +2426,11 @@ impl Engine {
                     let now = Instant::now();
                     let first = match &f.bt {
                         Some((d, first, last)) if *d == dev && last.elapsed() < BT_FRESH => *first,
-                        _ => now,
+                        _ => {
+                            // 刚出现，或者换了蓝牙地址：之前连不上攒下的等待作废，马上再试
+                            self.alt_try.remove(&id);
+                            now
+                        }
                     };
                     f.bt = Some((dev, first, now));
                 }
