@@ -2693,6 +2693,60 @@ async fn refresh_monitors_reaches_every_computer() {
     assert_eq!((refreshed(&a), refreshed(&b)), (1, 1));
 }
 
+/// 显示器遮罩：在 A 上遮 B 的屏（协同关着也行），各台都知道、B 保持唤醒；在任何一台真键盘上按 Shift+Esc 全部关掉
+#[tokio::test(flavor = "multi_thread")]
+async fn mask_and_shift_esc_across_computers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = node("A", tmpdir("mask-a"), vec![disp("A1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("mask-b"), vec![disp("B1", 1920, 1080, 0, 0, 1.0), disp("B2", 1920, 1080, 1920, 0, 1.0)]).await;
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    until("连上", || online(&a, &bid) && online(&b, &aid)).await;
+    a.h.set_collab(false);
+    until("协同都关了", || !a.h.status().collab && !b.h.status().collab).await;
+    let shown = |n: &Node, id: &str| n.h.devices().into_iter().find(|d| d.id == id).map(|d| d.masked).unwrap_or_default();
+    let ids = |n: &Node| n.v.mask.lock().unwrap().ids.clone();
+    // 没有遮罩时 Shift+Esc 照常给程序
+    assert!(!a.v.press_shift_esc() && !b.v.press_shift_esc());
+
+    a.h.mask(&bid, "B2", true);
+    until("B 遮上 B2，A 看得到", || ids(&b) == ["B2"] && shown(&a, &bid) == ["B2"] && shown(&b, &bid) == ["B2"]).await;
+    assert!(ids(&a).is_empty());
+    until("B 保持唤醒", || b.v.awake.load(Relaxed)).await;
+    a.h.mask(&bid, "没有这块屏", true);
+    a.h.mask(&aid, "A1", true);
+    until("A 也遮上", || ids(&a) == ["A1"] && shown(&b, &aid) == ["A1"]).await;
+    assert_eq!(ids(&b), ["B2"]);
+
+    // 在 A 的键盘上按：两台都露出来，都不再听键盘，B 放开唤醒
+    assert!(a.v.press_shift_esc());
+    until("全关了", || ids(&a).is_empty() && ids(&b).is_empty() && shown(&a, &bid).is_empty() && shown(&b, &aid).is_empty()).await;
+    until("都不听了", || !a.v.press_shift_esc() && !b.v.press_shift_esc()).await;
+    until("放开唤醒", || !b.v.awake.load(Relaxed)).await;
+
+    // 只有 B 遮着，在 A 的键盘上按也关得掉
+    a.h.mask(&bid, "B1", true);
+    until("A 在听", || ids(&b) == ["B1"] && a.v.mask.lock().unwrap().watch).await;
+    assert!(a.v.press_shift_esc());
+    until("B 露出来", || ids(&b).is_empty()).await;
+
+    // B 锁屏：遮罩关掉（锁屏界面收不到 Shift+Esc）；锁着时不给开
+    a.h.mask(&bid, "B1", true);
+    until("B 遮上", || ids(&b) == ["B1"]).await;
+    b.v.locked.store(true, Relaxed);
+    until("锁屏后露出来", || ids(&b).is_empty() && shown(&a, &bid).is_empty()).await;
+    a.h.mask(&bid, "B1", true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(ids(&b).is_empty());
+    b.v.locked.store(false, Relaxed);
+
+    // 系统遮不了：界面上不留「遮着」的假象
+    *b.v.mask_fail.lock().unwrap() = Some("oldSystem");
+    a.h.mask(&bid, "B1", true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    until("没遮成", || shown(&b, &bid).is_empty() && shown(&a, &bid).is_empty()).await;
+}
+
 /// 点击、按键、滚轮夹在移动中间，TCP、UDP、蓝牙三条路一起走：不重、不漏、不乱序，点的位置也对
 #[tokio::test(flavor = "multi_thread")]
 async fn input_over_three_paths_keeps_order_without_doubling() {

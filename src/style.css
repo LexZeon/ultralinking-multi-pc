@@ -321,6 +321,17 @@ body.live-on .live-hint-off, body:not(.live-on) .live-hint-on { display: none; }
 .tray-menu button:disabled { color: var(--label-3); }
 .tray-menu hr { border: 0; border-top: 1px solid var(--sep); margin: 4px 8px; }
 
+/* —— 右键点显示器的菜单 —— */
+.mon-menu { position: fixed; z-index: 30; width: 236px; padding: 5px; border-radius: 12px; }
+.mon-menu[hidden] { display: none; }
+.mon-menu button { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; height: 28px; padding: 0 10px; border: 0; background: none; border-radius: 7px; color: var(--label); font-size: 13px; text-align: left; cursor: default; }
+.mon-menu button:hover, .mon-menu button:focus-visible { background: var(--accent); color: #fff; outline: none; }
+.mon-menu kbd { font: inherit; font-size: 12px; opacity: .6; }
+.mon-menu p { margin: 5px 10px 6px; font-size: 11px; line-height: 1.45; color: var(--label-2); }
+/* 遮着的屏：排列页里画成一块熄着的屏（总览照常看得到实时画面） */
+.monitor.masked .art { filter: brightness(.16) saturate(.5); }
+.monitor.masked .off-pill ~ .num, .monitor.masked:has(.off-pill) .num { opacity: 0; }
+
 /* —— 矮窗口：说明文字收起，底部按钮不被挤出去 —— */
 @media (max-height: 620px) {
   .toolbar { padding-top: 12px; }

@@ -67,6 +67,7 @@ async function init() {
   setupWelcome();
   if (!api.inTauri) setupFakeTray();
   setupMap();
+  setupMonMenu();
   const pb = $("pref-border");
   pb.checked = await api.getBorderPref();
   pb.addEventListener("change", () => api.setBorderPref(pb.checked));
@@ -490,6 +491,17 @@ function build() {
       el.append(pill);
       el.title = t("darkTip", { screen: s.name });
     }
+    // 遮罩开着：人眼里是黑的，电脑照常干活
+    if (d.online && d.masked?.includes(s.id)) {
+      el.classList.add("masked");
+      if (!el.querySelector(".off-pill")) {
+        const pill = document.createElement("span");
+        pill.className = "off-pill";
+        pill.textContent = t("maskTag");
+        el.append(pill);
+      }
+      el.title = t("maskTag");
+    }
     const num = multi ? `${n}·${r.di + 1}` : String(n);
     el.querySelector(".num").textContent = num;
     el.querySelector(".name").textContent = r.di === 0 ? d.name + (d.local ? t("local") : "") : s.name;
@@ -765,6 +777,59 @@ function isMac() {
   return /Mac/.test(navigator.platform || navigator.userAgent);
 }
 const escKey = () => (isMac() ? "⌃⌥⎋" : "Ctrl+Alt+Esc");
+
+// —— 右键点显示器：遮罩 ——
+// 同一块显示器接着几台电脑：几份一起遮，切到哪台的输入都是黑的
+const maskTargets = (r) => [r, ...copiesOf(r)].map((x) => ({ d: devices[devIndex(x.dev)], s: devices[devIndex(x.dev)]?.displays[x.di] })).filter((x) => x.d?.online && x.s);
+const isMasked = ({ d, s }) => !!d.masked?.includes(s.id);
+const allScreens = () => devices.filter((d) => d.online).flatMap((d) => d.displays.map((s) => ({ d, s })));
+
+function setupMonMenu() {
+  const menu = $("mon-menu");
+  let target = [];
+  const close = () => (menu.hidden = true);
+  stage.addEventListener("contextmenu", (e) => {
+    const el = e.target.closest(".monitor");
+    if (!el) return;
+    e.preventDefault();
+    const r = rects.find((x) => x.id === el.dataset.id);
+    target = r ? maskTargets(r) : [];
+    if (!target.length) return close();
+    $("mask-one").firstElementChild.textContent = t(target.some(isMasked) ? "maskOff" : "maskOn");
+    $("mask-one").lastElementChild.textContent = target.some(isMasked) ? "Shift+Esc" : "";
+    $("mask-all").firstElementChild.textContent = t(allScreens().every(isMasked) ? "maskAllOff" : "maskAll");
+    menu.hidden = false;
+    menu.style.left = `${Math.max(8, Math.min(e.clientX, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(e.clientY, innerHeight - menu.offsetHeight - 8))}px`;
+    $("mask-one").focus({ preventScroll: true });
+  });
+  const run = async (list, on) => {
+    close();
+    // 面板所在的这台放最后：先把别的屏都交代好
+    for (const { d, s } of [...list].sort((a, b) => a.d.local - b.d.local)) if (isMasked({ d, s }) !== on) await api.maskDisplay(d.id, s.id, on);
+    if (on) showToast(t("maskDone"), 5000);
+    if (!api.inTauri) refreshDevices();
+  };
+  $("mask-one").addEventListener("click", () => run(target, !target.some(isMasked)));
+  $("mask-all").addEventListener("click", async () => {
+    if (!allScreens().every(isMasked)) return run(allScreens(), true);
+    close();
+    await api.unmaskAll();
+    if (!api.inTauri) refreshDevices();
+  });
+  // 点别处、Esc、滚动、窗口失去焦点就收起
+  document.addEventListener("pointerdown", (e) => !menu.contains(e.target) && close(), true);
+  stage.addEventListener("wheel", close, { passive: true });
+  window.addEventListener("blur", close);
+  menu.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") close();
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") $(document.activeElement === $("mask-one") ? "mask-all" : "mask-one").focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  if (!api.inTauri) document.addEventListener("keydown", async (e) => e.key === "Escape" && e.shiftKey && (await api.unmaskAll(), refreshDevices()));
+}
 
 // —— 选择 ——
 function select(dev, additive) {
@@ -1908,6 +1973,8 @@ async function onEngine(n) {
   switch (n.type) {
     case "update":
       return renderUpdate();
+    case "maskNote":
+      return showToast(t(`maskNote_${n.why}`, { name: n.name }), 8000);
     case "updateRestart":
       return showToast(t("updateInstalling", { v: shortBuild(n.tag) }), 8000);
     case "devices":
@@ -2107,7 +2174,7 @@ async function refreshDevices() {
   } else {
     // 只是在线状态 / 延迟变了：只有画在屏上的东西（名字、在线）变了才重建屏幕元素。
     // 重建会把实时画面的画布换掉，频繁重建看起来就是在闪
-    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.why ?? {}, d.dark ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""]), d.known ?? []]));
+    const look = (ds) => JSON.stringify(ds.map((d) => [d.id, d.name, d.online, d.absent ?? "", d.local, d.os, d.elsewhere ?? [], d.owners ?? {}, d.why ?? {}, d.dark ?? [], d.masked ?? [], (d.idle ?? []).map((m) => [m.name, m.usedOn ?? ""]), d.known ?? []]));
     const same = look(next) === look(devices);
     devices = next;
     if (same) return renderSide();

@@ -57,6 +57,7 @@ impl Engine {
     fn quiet_for_restart(&self) -> bool {
         let idle = self.power_idle() >= Duration::from_millis(IDLE_BEFORE_RESTART_MS);
         let driven = self.controlled_by.as_deref().is_some_and(|c| self.power_peer_active(c));
-        idle && !driven
+        // 遮着屏多半是人睡了、电脑还在干活：重启会让屏幕突然亮起来，等遮罩关了再更新
+        idle && !driven && self.mask_here().is_empty()
     }
 }

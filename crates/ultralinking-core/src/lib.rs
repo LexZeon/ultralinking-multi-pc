@@ -14,6 +14,7 @@ pub mod input;
 pub mod keymap;
 pub mod logfile;
 pub mod logs;
+pub mod mask;
 pub mod monitor;
 pub mod shared;
 pub mod net;

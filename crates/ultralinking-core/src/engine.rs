@@ -38,6 +38,8 @@ mod displays_impl;
 use displays_impl::*;
 #[path = "engine_handoff.rs"]
 mod handoff_impl;
+#[path = "engine_mask.rs"]
+mod mask_impl;
 #[path = "engine_update.rs"]
 mod update_impl;
 
@@ -122,6 +124,8 @@ pub enum Notice {
     InputLearn { display: String, done: bool },
     /// 启用接着但没启用的显示器做完了
     IdleEnabled { ok: bool },
+    /// 显示器遮罩没开成（oldSystem / permission / locked / offline / oldVersion / system），或开了但要人看一眼够不够黑（gamma）
+    MaskNote { name: String, why: String },
     /// 附近未配对的电脑变了
     Found,
     /// 别的电脑请求配对：把这个码显示在本机屏幕上
@@ -220,6 +224,9 @@ pub struct DeviceView {
     pub link: Option<&'static str>,
     /// 另一条路也连着、随时顶上（局域网为主时蓝牙热备用）
     pub backup: bool,
+    /// 开着遮罩的屏 id：那块屏在人眼里是黑的，电脑照常干活，截图照常
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub masked: Vec<String>,
     /// 离线电脑上次在线的时间（毫秒时间戳），界面显示「上次在线 X 分钟前」；在线或不知道时为 None
     pub last_seen: Option<u64>,
     /// 这台电脑的系统权限（本机实时；别的电脑是它最后一次同步过来的，离线或旧版本为空）
@@ -383,6 +390,12 @@ enum Cmd {
     RelinkNow(String),
     /// 「刷新显示器」：本机做，也让别的电脑一起做
     RefreshMonitors,
+    /// 遮住 / 露出这台电脑的这块屏
+    Mask(String, String, bool),
+    /// 关掉所有电脑的遮罩
+    Unmask,
+    /// 本机遮不了（原因）
+    MaskFailed(&'static str),
     SetCollab(bool),
     SetLayout(serde_json::Value),
     Pair(String),
@@ -490,6 +503,14 @@ impl Handle {
     /// 「刷新显示器」：所有电脑按现在的归属，把归自己的共享屏切到自己那一路，再降一档分辨率拉回（只读时不做）
     pub fn refresh_monitors(&self) {
         self.cmd(Cmd::RefreshMonitors)
+    }
+    /// 显示器遮罩：只有屏幕前的人看到黑，截图、远程画面、AI 助手不受影响。dev 可以是本机或任何一台连着的电脑
+    pub fn mask(&self, dev: &str, display: &str, on: bool) {
+        self.cmd(Cmd::Mask(dev.into(), display.into(), on))
+    }
+    /// 关掉所有电脑的遮罩（和按 Shift+Esc 一样）
+    pub fn unmask_all(&self) {
+        self.cmd(Cmd::Unmask)
     }
     /// 所有电脑共用的偏好（界面语言 "lang"）
     pub fn prefs(&self) -> serde_json::Value {
@@ -1147,6 +1168,7 @@ struct Engine {
     /// 保持唤醒、一起锁屏
     power: power_impl::PowerState,
     skip: skip_impl::SkipState,
+    mask: mask_impl::MaskState,
 }
 
 struct LogsRun {
@@ -1533,6 +1555,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         lane_cursor: None,
         files: files_impl::FilesState::new(),
         power: Default::default(),
+        mask: Default::default(),
         skip: Default::default(),
         screen_asked: false,
         my_perms: Vec::new(),
@@ -2019,6 +2042,7 @@ impl Engine {
 
     fn shutdown(&mut self) {
         self.power_shutdown();
+        self.mask_shutdown();
         self.release_local(None, "shutdown");
         if let Some(p) = self.set_controlled(None, "shutdown") {
             self.injector.release_all();
@@ -2136,6 +2160,7 @@ impl Engine {
             link: None,
             backup: false,
             last_seen: None,
+            masked: self.mask_here(),
             perms: self.my_perms.clone(),
             elsewhere: Vec::new(),
             owners: HashMap::new(),
@@ -2170,6 +2195,7 @@ impl Engine {
                 }),
                 link: c.map(|c| if c.via.is_bluetooth() { "bluetooth" } else { "lan" }),
                 backup: c.is_some() && self.standby.get(&p.id).is_some_and(|s| self.conns.contains_key(s)),
+                masked: if c.is_some() { self.mask_peer(&p.id) } else { Vec::new() },
                 last_seen: (c.is_none() && p.last_seen > 0).then_some(p.last_seen),
                 perms: if c.is_some() { self.peer_perms.get(&p.id).cloned().unwrap_or_default() } else { Vec::new() },
                 elsewhere: Vec::new(),
@@ -2516,6 +2542,7 @@ impl Engine {
             self.refresh_zones();
         }
         self.power_lost(peer);
+        self.mask_lost(peer);
         self.skip_lost(peer);
         self.drop_kb_from(peer);
         if self.kb_to.as_deref() == Some(peer) {
@@ -2956,6 +2983,9 @@ impl Engine {
                 }
                 self.refresh_monitors("local");
             }
+            Cmd::Mask(dev, display, on) => self.mask_cmd(&dev, display, on),
+            Cmd::Unmask => self.unmask_all("local"),
+            Cmd::MaskFailed(why) => self.mask_failed(why),
             Cmd::DisplaysChanged => self.on_displays_changed(),
             Cmd::DisplaysRead(real, by, ms, idle) => self.on_displays_read(real, by, ms, idle),
             Cmd::EnableIdle(only) => {
@@ -3349,6 +3379,9 @@ impl Engine {
         if conn.version >= crate::proto::VERSION_IDLE {
             let _ = conn.tx.send(self.idle_msg());
         }
+        if conn.version >= crate::proto::VERSION_MASK {
+            let _ = conn.tx.send(self.masked(""));
+        }
         if conn.version >= crate::proto::VERSION_BUILD {
             let _ = conn.tx.send(Msg::Build(self.cfg.build.clone()));
         }
@@ -3590,6 +3623,8 @@ impl Engine {
                 let by = self.name_of(&peer);
                 self.refresh_monitors(&by);
             }
+            Msg::Mask { display, on } => self.mask_msg(&peer, display, on),
+            Msg::Masked { displays, why } => self.masked_msg(peer, displays, why),
             Msg::Build(tag) => {
                 if self.peer_build.get(&peer) != Some(&tag) {
                     log::info!("{} 运行的版本：{tag}", self.name_of(&peer));

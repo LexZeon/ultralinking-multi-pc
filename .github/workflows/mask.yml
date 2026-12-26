@@ -1,0 +1,43 @@
+# 显示器遮罩在真的 Windows / Mac 上核对：遮着时各种截图方式截到的和没遮时一样，遮罩真的盖住整块屏，松开后恢复。
+name: mask
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["crates/ultralinking-core/src/mask*.rs", "crates/ultralinking-core/examples/mask_probe.rs", ".github/workflows/mask.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: crates/ultralinking-core
+      - run: cargo build --example mask_probe --manifest-path crates/ultralinking-core/Cargo.toml --target-dir probe-target
+      - if: runner.os == 'macOS'
+        run: ./probe-target/debug/examples/mask_probe
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # 底下放一个亮色大窗口
+          $form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.WindowState = "Maximized"; $f.FormBorderStyle = "None"; $f.BackColor = "Orange"; $f.TopMost = $true; [void]$f.ShowDialog()'
+          Start-Process pwsh -ArgumentList '-NoProfile', '-Command', $form
+          Start-Sleep 5
+          ./probe-target/debug/examples/mask_probe.exe
+          if ($LASTEXITCODE) { exit 1 }
+          # Windows Graphics Capture（OBS、Teams、很多 AI 助手用的那种）
+          pip install --quiet windows-capture opencv-python numpy
+          $p = Start-Process ./probe-target/debug/examples/mask_probe.exe -ArgumentList 25 -PassThru -NoNewWindow
+          Start-Sleep 6
+          python scripts/test/wgc_mean.py
+          $r = $LASTEXITCODE
+          $p.WaitForExit()
+          exit $r

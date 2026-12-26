@@ -300,6 +300,10 @@ fn tap_cb_inner(ty: u32, ev: CGEventRef) -> CGEventRef {
         if CGEventGetIntegerValueField(ev, F_USER_DATA) == MAGIC as i64 {
             return ev;
         }
+        // 显示器遮罩开着时的 Shift+Esc（只读原子变量）
+        if crate::mask::mac_key(ty, ev) {
+            return std::ptr::null_mut();
+        }
         let swallow = match ty {
             MOVED | LEFT_DRAGGED | RIGHT_DRAGGED | OTHER_DRAGGED => {
                 let p = CGEventGetLocation(ev);

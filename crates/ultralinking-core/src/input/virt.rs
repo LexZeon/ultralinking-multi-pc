@@ -83,6 +83,11 @@ pub struct Virtual {
     pub idle_time: std::sync::atomic::AtomicU64,
     /// 模拟锁屏状态（lock_screen 会把它设成 true）
     pub locked: std::sync::atomic::AtomicBool,
+    /// 显示器遮罩：现在遮着哪些屏、在不在听 Shift+Esc；mask_key() 模拟真键盘按下它
+    pub mask: Mutex<crate::mask::Want>,
+    mask_key: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// 模拟这台遮不了（原因）
+    pub mask_fail: Mutex<Option<&'static str>>,
     /// 保持唤醒现在有没有拿着
     pub awake: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -132,6 +137,9 @@ impl Virtual {
             detach_fail: Default::default(),
             display_events: std::sync::atomic::AtomicBool::new(true),
             sleep_cb: Mutex::default(),
+            mask: Mutex::default(),
+            mask_key: Mutex::default(),
+            mask_fail: Mutex::default(),
             fullscreen: std::sync::atomic::AtomicBool::new(false),
             sys_buttons: Mutex::new(None),
             idle_time: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
@@ -150,6 +158,17 @@ impl Virtual {
 
     pub fn ddc_reads(&self) -> u64 {
         self.ddc_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 模拟本机真键盘按 Shift+Esc。没在听时返回 false（按键照常给程序）
+    pub fn press_shift_esc(&self) -> bool {
+        if !self.mask.lock().unwrap().watch {
+            return false;
+        }
+        if let Some(f) = self.mask_key.lock().unwrap().as_ref() {
+            f();
+        }
+        true
     }
 
     pub fn clear_log(&self) {
@@ -339,6 +358,13 @@ impl Platform for Virtual {
     fn lock_screen(&self) -> bool {
         self.locked.store(true, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+    fn set_mask(&self, want: crate::mask::Want, on_key: Box<dyn Fn() + Send + Sync>, fail: crate::mask::Fail) {
+        if let Some(why) = self.mask_fail.lock().unwrap().filter(|_| !want.ids.is_empty()) {
+            return fail(why);
+        }
+        *self.mask.lock().unwrap() = want;
+        *self.mask_key.lock().unwrap() = Some(on_key);
     }
     fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
         struct Held(Arc<std::sync::atomic::AtomicBool>);

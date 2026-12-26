@@ -117,6 +117,10 @@ unsafe fn key_proc_inner(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let k = &*(l as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != MAGIC {
                 let down = k.flags & LLKHF_UP == 0;
+                // 显示器遮罩开着时的 Shift+Esc（只读原子变量）
+                if crate::mask::win_key(k.vkCode, down, k.flags & (LLKHF_INJECTED | 0x02) != 0, k.time as u64) {
+                    return 1;
+                }
                 if down {
                     super::note_raw(((k.vkCode as u64) << 24) | ((k.scanCode as u64 & 0xFFFF) << 8) | (k.flags as u64 & 0xFF));
                 }
@@ -445,7 +449,7 @@ impl Platform for Win {
             // 光标藏起来了（游戏里）
             let mut ci: CURSORINFO = std::mem::zeroed();
             ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
-            if GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING == 0 {
+            if !crate::mask::cursor_hidden() && GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING == 0 {
                 return true;
             }
             // 光标被锁在一块区域里（游戏、远程桌面全屏）：比整个虚拟桌面小就算

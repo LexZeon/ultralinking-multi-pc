@@ -147,6 +147,22 @@ fn refresh_monitors(app: AppHandle) {
     }
 }
 
+/// 显示器遮罩：那块屏只在人眼里变黑，截图和远程画面照常。dev 可以是任何一台连着的电脑
+#[tauri::command]
+fn mask_display(app: AppHandle, dev: String, display: String, on: bool) {
+    if let Some(e) = engine(&app) {
+        e.mask(&dev, &display, on);
+    }
+}
+
+/// 关掉所有电脑的遮罩（和按 Shift+Esc 一样）
+#[tauri::command]
+fn unmask_all(app: AppHandle) {
+    if let Some(e) = engine(&app) {
+        e.unmask_all();
+    }
+}
+
 /// 接着但没启用的显示器：在本机启用（扩展到它们）
 #[tauri::command]
 fn enable_idle_monitors(app: AppHandle) {
@@ -690,6 +706,8 @@ pub fn run() {
             enable_idle_monitors,
             relink_display,
             refresh_monitors,
+            mask_display,
+            unmask_all,
             take_control,
             set_lock,
             open_permission_settings,

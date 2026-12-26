@@ -244,6 +244,24 @@ fn handle(h: &Handle, dir: &Path, cmd: &str, a: Value) -> Value {
             h.refresh_monitors();
             ok
         }
+        // 显示器遮罩：display 不给 = 那台的所有屏
+        "mask" => {
+            let on = a.get("on").and_then(Value::as_bool).unwrap_or(true);
+            let id = s("id");
+            let Some(d) = h.devices().into_iter().find(|d| d.id == id || (id == "me" && d.local)) else { return json!({ "ok": false, "error": "notFound" }) };
+            let one = s("display");
+            let ids: Vec<String> = d.displays.iter().map(|x| x.id.clone()).filter(|x| one.is_empty() || *x == one).collect();
+            if ids.is_empty() {
+                return json!({ "ok": false, "error": "noDisplay" });
+            }
+            log::info!("命令行要求{} {} 的遮罩：{}", if on { "打开" } else { "关掉" }, d.name, ids.join("、"));
+            ids.iter().for_each(|x| h.mask(&d.id, x, on));
+            ok
+        }
+        "unmask" => {
+            h.unmask_all();
+            ok
+        }
         "btRace" => {
             h.set_bt_race(a.get("on").and_then(Value::as_bool).unwrap_or(true));
             ok

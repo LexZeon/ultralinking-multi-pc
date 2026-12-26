@@ -5,7 +5,7 @@ use crate::screen::Want;
 use serde::{Deserialize, Serialize};
 
 /// 2：加了看屏（Watch/Frame…）。只给版本 ≥ 2 的电脑发看屏消息
-pub const VERSION: u16 = 26;
+pub const VERSION: u16 = 27;
 pub const VERSION_WATCH: u16 = 2;
 /// 从这一版起互相同步权限状态、可以请对方弹授权框
 pub const VERSION_PERMS: u16 = 3;
@@ -58,6 +58,8 @@ pub const VERSION_LOGS: u16 = 23;
 pub const VERSION_BUILD: u16 = 24;
 /// 起：Msg::RefreshMonitors（面板「刷新显示器」：各台按归属把自己的共享屏切过来、降分辨率再拉回）
 pub const VERSION_REFRESH: u16 = 25;
+/// 起：Msg::Mask / Msg::Masked（显示器遮罩，见 engine_mask.rs）
+pub const VERSION_MASK: u16 = 27;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -262,6 +264,13 @@ pub enum Msg {
     MvAck { k: u32, s: u32, o: u32, q: u16, moved: bool },
     /// 顶替一条太大没发的消息，让两头数的条数一致
     Nop { clip: bool },
+
+    // —— 版本 27：显示器遮罩 ——
+    /// 遮住 / 露出你的这块屏；None = 把你的遮罩全关掉（有人在某台电脑上按了 Shift+Esc）
+    Mask { display: Option<String>, on: bool },
+    /// 本机现在遮着哪些屏；why = 刚才没遮成的原因（oldSystem / permission / locked / system）或提醒（gamma），空 = 没有。
+    /// 连上时、变了时发
+    Masked { displays: Vec<String>, why: String },
 }
 
 /// 发送方现在能不能接键鼠（连上时发一次，变了再发）。断线不用说：断了别人自己知道

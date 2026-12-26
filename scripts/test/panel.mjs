@@ -253,6 +253,34 @@ await test("a stuck mouse button can be released with the keyboard alone", async
   check(await page.locator("#toast").isHidden(), "the prompt goes away once the button is up");
 });
 
+await test("right-click masks a screen, and the menu then offers to end it", async (page) => {
+  const b = await box(page, "b/1");
+  const open = () => page.mouse.click(b.x + b.width / 2, b.y + b.height / 2, { button: "right" });
+  await clear(page);
+  await open();
+  check(await page.locator("#mon-menu").isVisible(), "the menu should open");
+  await page.click("#mask-one");
+  await settle(page);
+  const sent = await calls(page, "mask_display");
+  check(sent.length === 1 && sent[0].dev === "b" && sent[0].display === "1" && sent[0].on === true, JSON.stringify(sent));
+  check((await calls(page, "save_layout")).length === 0, "right-click must not move anything");
+  await page.evaluate(() => ((window.fake.devices[1].masked = ["1"]), window.fake.emit({ type: "devices" })));
+  await settle(page);
+  check(await page.locator('.monitor.masked[data-id="b/1"]').isVisible(), "the screen shows as masked");
+  await clear(page);
+  await open();
+  check(/off/i.test(await page.locator("#mask-one").innerText()), "the menu should offer to turn it off");
+  await page.keyboard.press("Escape");
+  check(await page.locator("#mon-menu").isHidden(), "Esc closes the menu");
+  await open();
+  await page.click("#mask-all");
+  await settle(page);
+  check((await calls(page, "mask_display")).map((c) => c.dev).join() === "c,me", "every other screen, this computer last");
+  await emit(page, { type: "maskNote", name: "Computer B", why: "oldVersion" });
+  await settle(page);
+  check(/Computer B/.test(await page.locator("#toast").innerText()), "says why it stayed off");
+});
+
 await test("keys held with Command are let go (a Mac browser reports no key-up for them)", async (page) => {
   await openViewer(page, "operate");
   await clear(page);

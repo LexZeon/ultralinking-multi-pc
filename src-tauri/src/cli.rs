@@ -391,6 +391,12 @@ pub fn main(args: &[String]) -> i32 {
         // 被看、被操控时亮蓝框（默认关；所有电脑一起）
         ["border", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "ring", "value": *on == "on" })),
         ["keep-awake", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "keepAwake", "value": *on == "on" })),
+        // 显示器遮罩：只有屏幕前的人看到黑，截图照常。<电脑 id | me> [屏 id]，不给屏 = 那台的所有屏
+        ["mask", "off"] => live("unmask", serde_json::json!({})),
+        ["mask", id] => live("mask", serde_json::json!({ "id": id })),
+        ["mask", id, "off"] => live("mask", serde_json::json!({ "id": id, "on": false })),
+        ["mask", id, display] => live("mask", serde_json::json!({ "id": id, "display": display })),
+        ["mask", id, display, "off"] => live("mask", serde_json::json!({ "id": id, "display": display, "on": false })),
         ["monitors", "refresh"] => live("refreshMonitors", serde_json::json!({})),
         ["monitors", m @ ("read" | "write")] => live("setPref", serde_json::json!({ "key": "monitorControl", "value": *m })),
         ["lock-together", on @ ("on" | "off")] => live("setPref", serde_json::json!({ "key": "lockTogether", "value": *on == "on" })),

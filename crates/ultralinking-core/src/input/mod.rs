@@ -194,6 +194,13 @@ pub trait Platform: Send + Sync + 'static {
     fn keep_awake(&self) -> Option<Box<dyn std::any::Any + Send>> {
         crate::power::keep_awake().map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
     }
+    /// 显示器遮罩（见 mask.rs）：照 want 遮，马上返回。on_key：真键盘按了 Shift+Esc；fail：遮不了（原因）
+    fn set_mask(&self, want: crate::mask::Want, on_key: Box<dyn Fn() + Send + Sync>, fail: crate::mask::Fail) {
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::mask::set(want, on_key, fail);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = (want, on_key, fail);
+    }
     /// 本机用什么接口接这块屏
     fn monitor_link(&self, _id: &str) -> Option<crate::monitor::Link> {
         None

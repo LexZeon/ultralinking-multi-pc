@@ -209,6 +209,17 @@ export async function refreshMonitors() {
   if (inTauri) return tauri.core.invoke("refresh_monitors");
 }
 
+// 遮罩：那块屏只在人眼里变黑。预览里只改画面上的状态
+export async function maskDisplay(dev, display, on) {
+  if (inTauri) return tauri.core.invoke("mask_display", { dev, display, on });
+  const d = MOCK_DEVICES.find((x) => x.id === dev);
+  if (d) d.masked = on ? [...new Set([...(d.masked ?? []), display])] : (d.masked ?? []).filter((x) => x !== display);
+}
+export async function unmaskAll() {
+  if (inTauri) return tauri.core.invoke("unmask_all");
+  for (const d of MOCK_DEVICES) d.masked = [];
+}
+
 export async function enableIdleMonitors() {
   if (inTauri) return tauri.core.invoke("enable_idle_monitors");
 }
