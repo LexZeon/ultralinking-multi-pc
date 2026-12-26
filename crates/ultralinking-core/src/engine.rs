@@ -342,6 +342,7 @@ enum Cmd {
     /// 测试用：从这条（假的）蓝牙链路去连 expect
     TestBtDial(tokio::io::DuplexStream, String),
     TestDropMain(String),
+    TestStall(Duration),
     /// 摘 / 恢复显示器的线程做完了；failed：失败时那一组屏，不再重试
     ParkDone { failed: Option<Vec<String>> },
     /// 要给出去的屏是本机最后一块开着的：留着开着（光标不进），告诉用户
@@ -397,6 +398,8 @@ enum Cmd {
     ProbeEnd,
     Logs { since_ms: u64, out: std::path::PathBuf, reply: tokio::sync::oneshot::Sender<serde_json::Value> },
     LogsEnd(u64),
+    /// 一台电脑的日志存好了
+    LogsSaved { peer: String, req: u64, entry: serde_json::Value },
     LogsSend { peer: String, req: u64, files: Vec<(String, String)> },
     /// 自更新状态变了（后台线程发来）：通知界面，下好了就看能不能装
     UpdateTick,
@@ -504,6 +507,11 @@ impl Handle {
     #[doc(hidden)]
     pub fn test_drop_main(&self, peer: &str) {
         self.cmd(Cmd::TestDropMain(peer.into()))
+    }
+    /// 测试用：引擎主循环停 d 这么久（像电脑太忙、一直轮不到它运行）
+    #[doc(hidden)]
+    pub fn test_stall(&self, d: Duration) {
+        self.cmd(Cmd::TestStall(d))
     }
     pub fn set_game_edge(&self, on: bool) {
         self.cmd(Cmd::GameEdge(on))
@@ -705,7 +713,18 @@ enum Ev {
 
 fn ev_kind(ev: &Ev) -> &'static str {
     match ev {
-        Ev::Cmd(_) => "cmd",
+        Ev::Cmd(c) => match c {
+            Cmd::Logs { .. } | Cmd::LogsSaved { .. } | Cmd::LogsSend { .. } | Cmd::LogsEnd(_) => "cmd.logs",
+            Cmd::SetLayout(_) | Cmd::SetPref(..) => "cmd.save",
+            Cmd::DisplaysChanged | Cmd::DisplaysRead(..) | Cmd::Showing(_) | Cmd::Looked | Cmd::ParkDone { .. } | Cmd::Dark(_) | Cmd::Links(_) => "cmd.displays",
+            Cmd::Agent(..) | Cmd::View(..) => "cmd.agent",
+            Cmd::Watch(..) | Cmd::Unwatch(..) | Cmd::FrameAck(..) => "cmd.watch",
+            Cmd::Release | Cmd::TakeControl(_) | Cmd::ReleaseStuck(_) => "cmd.control",
+            Cmd::SetCollab(_) | Cmd::RequestPermissions | Cmd::RefreshPerms => "cmd.input",
+            Cmd::ProbeTick | Cmd::ProbeEnd | Cmd::Probe { .. } => "cmd.probe",
+            Cmd::Seen(_) => "seen",
+            _ => "cmd",
+        },
         Ev::Seen(_) => "seen",
         Ev::Input(_) => "input",
         Ev::Accepted(_) => "accepted",
@@ -735,8 +754,62 @@ fn ev_kind(ev: &Ev) -> &'static str {
     }
 }
 
+/// 一条连接最近收到东西的时刻，收包任务和主循环共用。
+/// 判断断线要看路通不通，不能看主循环忙不忙：12-26 LexZeon 的主循环停了十几秒，好好的连接被两边都当成断了
+#[derive(Clone)]
+struct Alive(Arc<std::sync::atomic::AtomicU64>);
+
+impl Alive {
+    fn new() -> Alive {
+        let a = Alive(Arc::default());
+        a.mark();
+        a
+    }
+    fn now() -> u64 {
+        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+    fn mark(&self) {
+        self.0.store(Self::now(), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// 多久没收到东西了
+    fn quiet(&self) -> Duration {
+        Duration::from_millis(Self::now().saturating_sub(self.0.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
+/// 积压着的鼠标位移只留最新的：位移是累计位置，前面的都算在最后一条里。
+/// 本机忙了一阵再轮到时，光标一步到位，而不是把几秒前的移动一格格补放一遍（12-26 LexZeon 补放了 28 秒）。
+/// 中间隔着点击、按键等别的事就不跨过去合，点的位置不能变
+fn latest_moves(evs: Vec<Ev>) -> Vec<Ev> {
+    if evs.len() < 3 {
+        return evs;
+    }
+    let mut out: Vec<Option<Ev>> = Vec::with_capacity(evs.len());
+    // 哪条连接、走哪条路（UDP 的副本可能被扣着等 TCP，两条路分开合）→ 上一条位移在 out 里的位置
+    let mut last: HashMap<(u64, bool), usize> = HashMap::new();
+    for ev in evs {
+        let key = match &ev {
+            Ev::Msg { conn, msg: Msg::Mv { .. } } => Some((*conn, false)),
+            Ev::Udp { conn, msg: Msg::Mv { .. } } => Some((*conn, true)),
+            _ => None,
+        };
+        match key {
+            Some(k) => {
+                if let Some(i) = last.insert(k, out.len()) {
+                    out[i] = None;
+                }
+            }
+            None => last.clear(),
+        }
+        out.push(Some(ev));
+    }
+    out.into_iter().flatten().collect()
+}
+
 struct Up {
     conn: u64,
+    seen: Alive,
     cipher: net::Cipher,
     udp: UdpSlot,
     mirror: MirrorSlot,
@@ -755,7 +828,8 @@ struct Conn {
     task: tokio::task::AbortHandle,
     dialed: bool,
     pair: bool,
-    last_rx: Instant,
+    /// 最近一次收到东西的时刻：收包任务直接记，主循环卡住也不耽误
+    seen: Alive,
     rtt: Option<f32>,
     via: Via,
     hh: Vec<u8>,
@@ -1029,6 +1103,8 @@ struct Engine {
     probe: Option<ProbeRun>,
     /// `ultralinking logs`：正在收的（请求号 → 还没回的电脑、已存的）
     logs: HashMap<u64, LogsRun>,
+    /// 上一次查断线的时刻（隔太久 = 本机自己停过）
+    beat: Instant,
     logs_seq: u64,
     /// 局域网 UDP 快速通道（绑不上端口时没有，只走 TCP）
     udp: Option<(Arc<tokio::net::UdpSocket>, u16)>,
@@ -1136,7 +1212,9 @@ impl LoopStats {
                 self.max_ms = ms;
                 self.max_what = what.to_string();
             }
-            log::debug!("引擎卡了 {ms:.1}ms：{what}");
+            if ms > 200.0 {
+                log::warn!("引擎卡了 {ms:.0}ms：{what}");
+            }
         }
     }
 }
@@ -1202,7 +1280,7 @@ fn log_layout_change(dir: &std::path::Path, old: &serde_json::Value, new: &serde
 
 /// 本机当过共享屏的显示器（monitor-seen.json）：型号名 → 最后看到的时刻。30 天没见过的不要
 fn load_seen_monitors(dir: &std::path::Path) -> HashMap<String, u64> {
-    let m: HashMap<String, u64> = std::fs::read(dir.join("monitor-seen.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let m: HashMap<String, u64> = crate::disk::read(&dir.join("monitor-seen.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let cut = now_ms().saturating_sub(SEEN_FOR_MS);
     m.into_iter().filter(|(_, t)| *t >= cut).collect()
 }
@@ -1213,26 +1291,17 @@ const SEEN_FOR_MS: u64 = 30 * 24 * 3600 * 1000;
 /// 屏幕变化记录（display-log.jsonl，在数据文件夹里，常开）：每次系统里的屏变了、本软件摘 / 接 / 启用屏、
 /// 哪台电脑读出哪块显示器在显示谁，各记一行，带 UTC 毫秒时间。超过 1MB 换成 .old 再重写，最多占 2MB
 fn display_log(dir: &std::path::Path, mut v: serde_json::Value) {
-    use std::io::Write;
     v["t"] = serde_json::json!(now_ms());
-    let path = dir.join("display-log.jsonl");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
-        let _ = std::fs::rename(&path, dir.join("display-log.old.jsonl"));
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{v}");
-    }
+    crate::disk::append_line(&dir.join("display-log.jsonl"), format!("{v}\n"), 1 << 20, &dir.join("display-log.old.jsonl"));
 }
 
 fn displays_brief(d: &[Display]) -> Vec<String> {
     d.iter().map(|d| format!("{} {} {}x{}@{},{}", d.id, d.name, d.width, d.height, d.x, d.y)).collect()
 }
 
-/// 存一份 JSON，写坏了还有上一份（见 [`crate::store::write_file`]）
+/// 存一份 JSON，写坏了还有上一份（见 [`crate::store::write_file`]）。排队写，主循环不等磁盘
 fn write_atomic(path: &std::path::Path, data: &[u8]) {
-    if let Err(e) = crate::store::write_file(path, data) {
-        log::warn!("存不了 {}：{e}", path.display());
-    }
+    crate::disk::replace(path, data.to_vec());
 }
 
 fn new_code() -> String {
@@ -1355,13 +1424,13 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         my_links: HashMap::new(),
         dark: HashMap::new(),
         look_at: None,
-        peer_links: std::fs::read(cfg.dir.join("peer-links.json"))
+        peer_links: crate::disk::read(&cfg.dir.join("peer-links.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<HashMap<String, HashMap<String, String>>>(&b).ok())
             .map(|v| v.into_iter().map(|(p, m)| (p, m.into_iter().filter_map(|(id, n)| Some((id, crate::monitor::link_from_name(&n)?))).collect())).collect())
             .unwrap_or_default(),
         peer_idle: HashMap::new(),
-        my_inputs: std::fs::read(cfg.dir.join("monitor-mine.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+        my_inputs: crate::disk::read(&cfg.dir.join("monitor-mine.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         peer_inputs: HashMap::new(),
         seen_mon: Mutex::new(load_seen_monitors(&cfg.dir)),
         shared_mon: Mutex::new(shared_mon),
@@ -1418,6 +1487,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         watched_names: Vec::new(),
         probe: None,
         logs: HashMap::new(),
+        beat: Instant::now(),
         logs_seq: 0,
         udp: None,
         udp_tokens: Arc::default(),
@@ -1525,18 +1595,22 @@ impl Engine {
             tokio::select! {
                 ev = rx.recv() => {
                     let Some(ev) = ev else { break };
-                    if matches!(ev, Ev::Cmd(Cmd::Shutdown)) {
-                        self.shutdown();
-                        break;
-                    }
-                    self.timed(ev);
                     // 连续到达的事件一起处理完再更新快照
-                    while let Ok(ev) = rx.try_recv() {
-                        if matches!(ev, Ev::Cmd(Cmd::Shutdown)) {
-                            self.shutdown();
-                            return;
+                    let mut batch = vec![ev];
+                    loop {
+                        while let Ok(ev) = rx.try_recv() {
+                            batch.push(ev);
                         }
-                        self.timed(ev);
+                        if batch.is_empty() {
+                            break;
+                        }
+                        for ev in latest_moves(std::mem::take(&mut batch)) {
+                            if matches!(ev, Ev::Cmd(Cmd::Shutdown)) {
+                                self.shutdown();
+                                return;
+                            }
+                            self.timed(ev);
+                        }
                     }
                 }
                 _ = tick.tick() => {
@@ -1741,8 +1815,6 @@ impl Engine {
         self.logs_seq += 1;
         let req = self.logs_seq;
         let mut got = Vec::new();
-        let mine = crate::logs::collect(&self.cfg.dir, since_ms);
-        got.push(Self::logs_entry(&out, &self.me.name, &self.me.id, &mine));
         let mut pending = HashSet::new();
         let peers: Vec<(String, u16)> = self.sessions.iter().filter_map(|(p, c)| self.conns.get(c).map(|c| (p.clone(), c.version))).collect();
         for (p, v) in peers {
@@ -1754,6 +1826,13 @@ impl Engine {
                 got.push(serde_json::json!({ "id": p, "name": self.name_of(&p), "ok": false, "error": "oldVersion" }));
             }
         }
+        // 本机的也放到别的线程读和写（磁盘忙时要好几秒，键鼠不能等它）
+        pending.insert(self.me.id.clone());
+        let (dir, id, name, to, tx) = (self.cfg.dir.clone(), self.me.id.clone(), self.me.name.clone(), out.clone(), self.ev_tx.clone());
+        std::thread::spawn(move || {
+            let entry = Self::logs_entry(&to, &name, &id, &crate::logs::collect(&dir, since_ms));
+            let _ = tx.send(Ev::Cmd(Cmd::LogsSaved { peer: id, req, entry }));
+        });
         self.logs.insert(req, LogsRun { out, pending, got, reply });
         let tx = self.ev_tx.clone();
         tokio::spawn(async move {
@@ -1772,13 +1851,20 @@ impl Engine {
 
     fn logs_got(&mut self, peer: &str, req: u64, files: Vec<(String, String)>) {
         let name = self.name_of(peer);
+        let Some(r) = self.logs.get(&req).filter(|r| r.pending.contains(peer)) else { return };
+        let (out, id, tx) = (r.out.clone(), peer.to_string(), self.ev_tx.clone());
+        std::thread::spawn(move || {
+            let entry = Self::logs_entry(&out, &name, &id, &files);
+            let _ = tx.send(Ev::Cmd(Cmd::LogsSaved { peer: id, req, entry }));
+        });
+    }
+
+    fn logs_saved(&mut self, peer: &str, req: u64, entry: serde_json::Value) {
         let Some(r) = self.logs.get_mut(&req) else { return };
-        if !r.pending.remove(peer) {
-            return;
+        if r.pending.remove(peer) {
+            r.got.push(entry);
+            self.logs_check(req);
         }
-        let e = Self::logs_entry(&r.out, &name, peer, &files);
-        r.got.push(e);
-        self.logs_check(req);
     }
 
     fn logs_check(&mut self, req: u64) {
@@ -1789,6 +1875,8 @@ impl Engine {
 
     fn logs_end(&mut self, req: u64) {
         let Some(mut r) = self.logs.remove(&req) else { return };
+        // 本机排在最前
+        r.got.sort_by_key(|e| e["id"] != self.me.id.as_str());
         for p in r.pending.iter() {
             r.got.push(serde_json::json!({ "id": p, "name": self.name_of(p), "ok": false, "error": "timeout" }));
         }
@@ -2457,8 +2545,15 @@ impl Engine {
         // 断线检测和测延迟
         if n.is_multiple_of(4) {
             let t = self.epoch.elapsed().as_micros() as u64;
+            // 本机整个停过（睡眠、忙到收包也轮不到）：刚醒这会儿没收到东西不怪对方，重新算
+            if self.beat.elapsed() > Duration::from_secs(2) {
+                for c in self.conns.values() {
+                    c.seen.mark();
+                }
+            }
+            self.beat = Instant::now();
             // 配对用的连接不算：在等人去看码、输码，几秒没消息很正常（它有自己的时限 PAIR_TTL）
-            let dead: Vec<u64> = self.conns.iter().filter(|(_, c)| !c.pair && now - c.last_rx > DEAD_AFTER).map(|(&id, _)| id).collect();
+            let dead: Vec<u64> = self.conns.iter().filter(|(_, c)| !c.pair && c.seen.quiet() > DEAD_AFTER).map(|(&id, _)| id).collect();
             for id in dead {
                 log::info!("连接 {id} 超时");
                 self.close(id);
@@ -2649,6 +2744,7 @@ impl Engine {
             Cmd::ProbeEnd => self.probe_end(),
             Cmd::Logs { since_ms, out, reply } => self.logs_start(since_ms, out, reply),
             Cmd::LogsEnd(req) => self.logs_end(req),
+            Cmd::LogsSaved { peer, req, entry } => self.logs_saved(&peer, req, entry),
             Cmd::LogsSend { peer, req, files } => {
                 self.send(&peer, Msg::Logs { req, files });
             }
@@ -2669,6 +2765,7 @@ impl Engine {
                     self.close(c);
                 }
             }
+            Cmd::TestStall(d) => std::thread::sleep(d),
             Cmd::BtRace(on) => {
                 self.bt_race = on;
                 let peers: Vec<String> = self.sessions.keys().cloned().collect();
@@ -3084,7 +3181,7 @@ impl Engine {
             task,
             dialed: up.dialed,
             pair: up.pair,
-            last_rx: Instant::now(),
+            seen: up.seen,
             rtt: None,
             via: up.via,
             hh: up.hh,
@@ -3242,7 +3339,6 @@ impl Engine {
     // —— 消息 ——
     fn on_msg(&mut self, conn: u64, msg: Msg) {
         let Some(c) = self.conns.get_mut(&conn) else { return };
-        c.last_rx = Instant::now();
         let peer = c.peer.clone();
         // 次序只数会和鼠标位移抢先后的消息。版本 12 起心跳（Ping/Pong）不算：Wi-Fi 卡住时心跳到不了，
         // 不该把 UDP / 蓝牙先到的位移一直扣着
@@ -3315,7 +3411,7 @@ impl Engine {
         // 对方已经把这条热备用当成主连接在用了（它那边的主连接先断了），而本机的主连接也 1 秒多没收到东西：
         // 本机也马上换过来，不等自己这边 3.5 秒超时，免得这段时间对方发来的键鼠都被丢掉。
         // 主连接还在收东西时不换（两条路刚重新连上那几毫秒，两边看法会短暂不一致，换了会来回跳）
-        let main_quiet = self.sessions.get(&peer).and_then(|m| self.conns.get(m)).is_none_or(|m| m.last_rx.elapsed() > Duration::from_secs(1));
+        let main_quiet = self.sessions.get(&peer).and_then(|m| self.conns.get(m)).is_none_or(|m| m.seen.quiet() > Duration::from_secs(1));
         if main_quiet && self.standby.get(&peer) == Some(&conn) && self.conns.get(&conn).is_some_and(|c| c.version >= VERSION_RACE) {
             if let Some(old) = self.sessions.insert(peer.clone(), conn) {
                 self.standby.insert(peer.clone(), old);
@@ -4268,13 +4364,25 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
         }
         w.shutdown().await;
     });
-    let up = Up { conn: id, cipher: link.cipher, udp, mirror, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
+    let seen = Alive::new();
+    // 弱引用：主循环丢掉这条连接时发送任务照样能结束
+    let pong = tx.downgrade();
+    let up = Up { conn: id, seen: seen.clone(), cipher: link.cipher, udp, mirror, public: link.remote_static, hh: link.handshake_hash, hello: their, tx, dialed: initiator, via: link.via, pair: pair || their_pair };
     if ev.send(Ev::Up(Box::new(up))).is_err() {
         return;
     }
     loop {
         match r.recv().await {
             Ok(msg) => {
+                seen.mark();
+                // 心跳在这里直接回，不经过主循环：对方问的是路通不通。
+                // 老版本把心跳也算进消息次序，仍交给主循环
+                if let (Msg::Ping { t }, true) = (&msg, beats_unordered) {
+                    if let Some(tx) = pong.upgrade() {
+                        let _ = tx.send(Msg::Pong { t: *t });
+                    }
+                    continue;
+                }
                 if ev.send(Ev::Msg { conn: id, msg }).is_err() {
                     return;
                 }
@@ -4284,5 +4392,34 @@ async fn run_conn(ev: UnboundedSender<Ev>, id: u64, stream: Wire, private: Arc<V
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::*;
+
+    #[test]
+    fn a_backlog_of_moves_becomes_one_but_never_jumps_over_a_click() {
+        let mv = |s: u32| Msg::Mv { s, b: 0, x: s as f64, y: 0.0 };
+        let mut evs = Vec::new();
+        for s in 1..=500 {
+            evs.push(Ev::Udp { conn: 1, msg: mv(s) });
+            evs.push(Ev::Msg { conn: 1, msg: mv(s) });
+        }
+        evs.push(Ev::Msg { conn: 1, msg: Msg::Button { b: 0, down: true } });
+        for s in 501..=900 {
+            evs.push(Ev::Msg { conn: 1, msg: mv(s) });
+            evs.push(Ev::Msg { conn: 2, msg: mv(s) });
+        }
+        let got: Vec<String> = latest_moves(evs)
+            .iter()
+            .map(|e| match e {
+                Ev::Udp { conn, msg: Msg::Mv { s, .. } } => format!("u{conn}:{s}"),
+                Ev::Msg { conn, msg: Msg::Mv { s, .. } } => format!("t{conn}:{s}"),
+                _ => "click".into(),
+            })
+            .collect();
+        assert_eq!(got, ["u1:500", "t1:500", "click", "t1:900", "t2:900"]);
     }
 }

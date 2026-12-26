@@ -308,9 +308,13 @@ pub(crate) fn drag_note(s: impl Into<String>) {
 }
 
 pub(crate) fn note_edge(code: u8) {
-    EDGE_LAST.store(code, Ordering::Relaxed);
+    let before = EDGE_LAST.swap(code, Ordering::Relaxed);
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    EDGE_AT.store(ms, Ordering::Relaxed);
+    let last = EDGE_AT.swap(ms, Ordering::Relaxed);
+    // 推到了通往别的电脑的边却没过去：记下原因（人看到的是「撞墙」）。一直顶着只记一次
+    if code > 1 && (code != before || ms.saturating_sub(last) > 2000) {
+        log::info!("推到屏边没过去：{}", edge_reason(code));
+    }
 }
 /// 最近按下的三个键的原始值（Windows：虚拟键码<<24 | 扫描码<<8 | 标志），诊断用
 pub static LAST_RAW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -1105,8 +1109,8 @@ impl Injector {
 
     /// 用这个文件记按着的键。上次没松开就退出了（文件还在）：先补发松开，返回补松了哪些
     pub fn use_held_file(&mut self, path: std::path::PathBuf) -> Option<HeldRecord> {
-        let left = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<HeldRecord>(&b).ok());
-        let _ = std::fs::remove_file(&path);
+        let left = crate::disk::read(&path).ok().and_then(|b| serde_json::from_slice::<HeldRecord>(&b).ok());
+        crate::disk::remove(&path);
         self.held_file = Some(path);
         let rec = left.filter(|r| r.buttons != 0 || !r.keys.is_empty())?;
         let empty = HashSet::new();
@@ -1129,14 +1133,14 @@ impl Injector {
         if empty == was_empty {
             if !empty {
                 // 一直按着、又多按了一个：也记上
-                let _ = std::fs::write(path, serde_json::to_vec(&self.held_record()).unwrap_or_default());
+                crate::disk::replace(path, serde_json::to_vec(&self.held_record()).unwrap_or_default());
             }
             return;
         }
         if empty {
-            let _ = std::fs::remove_file(path);
+            crate::disk::remove(path);
         } else {
-            let _ = std::fs::write(path, serde_json::to_vec(&self.held_record()).unwrap_or_default());
+            crate::disk::replace(path, serde_json::to_vec(&self.held_record()).unwrap_or_default());
         }
     }
 
@@ -1422,13 +1426,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ulpc-held-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let f = dir.join("injected-held.json");
+        let on_disk = || {
+            crate::disk::flush(std::time::Duration::from_secs(10));
+            f.exists()
+        };
         let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
         let mut inj = Injector::new(v.clone());
         assert!(inj.use_held_file(f.clone()).is_none());
         inj.button(1, true);
-        assert!(f.exists(), "按着右键时要记下");
+        assert!(on_disk(), "按着右键时要记下");
         inj.button(1, false);
-        assert!(!f.exists(), "全松开就删掉");
+        assert!(!on_disk(), "全松开就删掉");
         inj.button(1, true);
         inj.key(keymap::L_SHIFT, true);
         drop(inj); // 被强杀：没机会 release_all
@@ -1440,11 +1448,11 @@ mod tests {
         let log: Vec<Injected> = v2.log();
         assert!(log.contains(&Injected::Button { b: 1, down: false }), "{log:?}");
         assert!(log.iter().any(|e| matches!(e, Injected::Key { hid, down: false } if *hid == keymap::L_SHIFT)), "{log:?}");
-        assert!(!f.exists());
+        assert!(!on_disk());
         // 正常结束（release_all）也会删掉
         inj2.button(0, true);
         inj2.release_all();
-        assert!(!f.exists());
+        assert!(!on_disk());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

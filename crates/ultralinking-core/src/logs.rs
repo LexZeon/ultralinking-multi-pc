@@ -54,6 +54,8 @@ fn since(text: &str, since_ms: u64) -> String {
 
 /// 读本机这几个文件。日志按时间截（since_ms=0 全要），状态文件整份；总量超了从最旧的日志行开始丢
 pub fn collect(dir: &Path, since_ms: u64) -> Vec<(String, String)> {
+    // 还排着没写的先写完
+    crate::disk::flush(std::time::Duration::from_secs(3));
     let mut v: Vec<(String, String)> = Vec::new();
     for f in FILES {
         let Ok(text) = std::fs::read_to_string(dir.join(f)) else { continue };

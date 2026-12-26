@@ -63,6 +63,17 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
     d
 }
 
+/// 读电脑数据文件夹里的一个文件（写盘是排队的，先等写完）
+fn saved(p: std::path::PathBuf) -> std::io::Result<String> {
+    ultralinking_core::disk::flush(Duration::from_secs(5));
+    std::fs::read_to_string(p)
+}
+
+fn saved_there(p: std::path::PathBuf) -> bool {
+    ultralinking_core::disk::flush(Duration::from_secs(5));
+    p.exists()
+}
+
 async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
     let t = Instant::now();
     while !f() {
@@ -681,10 +692,10 @@ async fn away_display_is_detached_and_restored() {
     until("外接屏被摘掉", || a.v.displays().len() == 1).await;
     // 排列里照常看得到它（别的电脑也一样）
     until("排列里还在", || a.h.devices()[0].displays.len() == 2).await;
-    assert!(a.dir.join("parked.json").exists());
+    assert!(saved_there(a.dir.join("parked.json")));
     a.h.set_layout(layout(vec![]));
     until("恢复", || a.v.displays().len() == 2).await;
-    until("记录清掉", || !a.dir.join("parked.json").exists()).await;
+    until("记录清掉", || !saved_there(a.dir.join("parked.json"))).await;
     // 两块都标：系统不让全停，留一块开着（光标不进），其余照摘，并告诉用户
     a.h.set_layout(layout(vec![format!("{id}/1"), format!("{id}/2")]));
     until("提示留了一块", || a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::ParkFailed))).await;
@@ -710,7 +721,7 @@ async fn away_display_renumbered_by_windows_stays_away() {
     let ids = |a: &Node| a.h.devices()[0].displays.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     assert_eq!(ids(&a), vec!["1".to_string(), "DISPLAY5".to_string()]);
-    let parked = std::fs::read_to_string(a.dir.join("parked.json")).unwrap();
+    let parked = saved(a.dir.join("parked.json")).unwrap();
     assert!(parked.contains("DISPLAY5") && !parked.contains("DISPLAY7"), "{parked}");
     a.h.shutdown();
 }
@@ -736,11 +747,11 @@ async fn away_display_switches_monitor_input() {
     until("恢复", || a.v.displays().len() == 2).await;
     input(0x11);
     user_back(&a).await;
-    until("记住本机这一路", || std::fs::read_to_string(a.dir.join("monitor-inputs.json")).is_ok_and(|s| s.contains("\"here\":17"))).await;
+    until("记住本机这一路", || saved(a.dir.join("monitor-inputs.json")).is_ok_and(|s| s.contains("\"here\":17"))).await;
     // 3. 以后一键：标走就切到另一台，给回来就切回本机
     a.h.set_layout(layout(vec![format!("{id}/2")]));
     until("切到另一台并摘掉", || a.v.displays().len() == 1).await;
-    assert_eq!(now(), Some(0x0F), "{}", std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap_or_default());
+    assert_eq!(now(), Some(0x0F), "{}", saved(a.dir.join("monitor-inputs.json")).unwrap_or_default());
     a.h.set_layout(layout(vec![]));
     until("恢复", || a.v.displays().len() == 2).await;
     until("切回本机", || now() == Some(0x11)).await;
@@ -773,7 +784,7 @@ async fn away_display_switches_monitor_input() {
     // 改回读写：照标记摘掉、切走
     a.h.set_pref("monitorControl", serde_json::json!("write"));
     until("读写：照标记摘掉", || a.v.displays().len() == 1 && now() == Some(0x0F)).await;
-    let saved = std::fs::read_to_string(a.dir.join("monitor-inputs.json")).unwrap();
+    let saved = saved(a.dir.join("monitor-inputs.json")).unwrap();
     assert!(saved.contains("\"here\":17") && saved.contains("\"away\":15"), "{saved}");
     a.h.shutdown();
     b.h.shutdown();
@@ -984,7 +995,7 @@ async fn agent_sees_and_operates_another_computer() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(ask(AgentCmd::Shot { dev: bid.clone(), display: None, zoom: None }).await["error"], "collabOff");
     // 授权写在本机，重启后还在
-    assert!(a.dir.join("agent-access.json").exists());
+    assert!(saved_there(a.dir.join("agent-access.json")));
 }
 
 /// 总览正开着那块屏的小画面时，助手要一张大图：拿到大图，总览的画面随后回到原来的大小；本机自己的屏也能截
@@ -1371,6 +1382,38 @@ async fn button_up_lost_on_failover_is_resent() {
     assert!(!b.v.log().contains(&Injected::Button { b: 0, down: false }), "没按着的键不该注入松开");
     let kups = b.v.log().iter().filter(|e| matches!(e, Injected::Key { down: false, .. })).cloned().collect::<Vec<_>>();
     assert_eq!(kups, vec![Injected::Key { hid: 0xE0, down: false }], "Ctrl 松一次，别的修饰键不注入");
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+/// 一台忙到引擎停了 5 秒（12-26 现场：LexZeon 停了十几秒，别的电脑 3.5 秒就当它断线，鼠标在那条边上过不去）：
+/// 网络是好的，两边都不能断开；它缓过来以后光标照常过边、照常动
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_computer_is_not_a_lost_one() {
+    let a = node("A", tmpdir("busy-a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("busy-b"), vec![disp("1", 1920, 1080, 1920, 0, 1.0)]).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    introduce(&a, &b);
+    pair(&a, &b).await;
+    until("互相连上", || online(&a, &bid) && online(&b, &aid)).await;
+    // 先是被控方忙，再是控制方忙
+    for busy in [&b, &a] {
+        busy.h.test_stall(Duration::from_secs(5));
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(6500) {
+            assert!(online(&a, &bid), "{:?} 后 A 把 B 当成断线了", t.elapsed());
+            assert!(online(&b, &aid), "{:?} 后 B 把 A 当成断线了", t.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let ha = a.v.hub().expect("A 的钩子");
+    a.v.set_cursor(1919, 500);
+    until("A 推到 B", || {
+        ha.on_motion(1919, 500, 4.0, 0.0);
+        ha.grabbed()
+    })
+    .await;
+    until("B 收到进入", || b.v.log().iter().any(|e| matches!(e, Injected::Move { .. }))).await;
     a.h.shutdown();
     b.h.shutdown();
 }
@@ -2512,16 +2555,16 @@ async fn unknown_input_is_found_by_trying_the_monitors_inputs() {
         "away":[], "pinned":{"aw2726dl": wid}}));
     let t = Instant::now();
     while w.v.displays().len() < 2 {
-        assert!(t.elapsed() < Duration::from_secs(25), "W 一直没接上外星人；Mac 现在切在 {:?}\nM: {}\nW: {}", m.v.inputs.lock().unwrap().get("4"), std::fs::read_to_string(m.dir.join("display-log.jsonl")).unwrap_or_default(), std::fs::read_to_string(w.dir.join("display-log.jsonl")).unwrap_or_default());
+        assert!(t.elapsed() < Duration::from_secs(25), "W 一直没接上外星人；Mac 现在切在 {:?}\nM: {}\nW: {}", m.v.inputs.lock().unwrap().get("4"), saved(m.dir.join("display-log.jsonl")).unwrap_or_default(), saved(w.dir.join("display-log.jsonl")).unwrap_or_default());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(m.v.inputs.lock().unwrap().get("4"), Some(&0x11));
     let t = Instant::now();
-    while !std::fs::read_to_string(m.dir.join("monitor-codes.json")).is_ok_and(|s| s.contains("17")) {
+    while !saved(m.dir.join("monitor-codes.json")).is_ok_and(|s| s.contains("17")) {
         assert!(t.elapsed() < Duration::from_secs(10), "Mac 没记下切到 W 用 0x11");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(std::fs::read_to_string(m.dir.join("ddc-caps.json")).is_ok_and(|s| s.contains("aw2726dl")), "读过的输入源按型号记住");
+    assert!(saved(m.dir.join("ddc-caps.json")).is_ok_and(|s| s.contains("aw2726dl")), "读过的输入源按型号记住");
     assert_eq!(m.v.displays().len(), 1, "Mac 唯一的屏不能停用");
     w.h.shutdown();
     m.h.shutdown();
@@ -2586,7 +2629,7 @@ async fn refresh_monitors_reaches_every_computer() {
     pair(&a, &b).await;
     let bid = b.h.status().id;
     until("连上", || online(&a, &bid)).await;
-    let refreshed = |n: &Node| std::fs::read_to_string(n.dir.join("display-log.jsonl")).unwrap_or_default().lines().filter(|l| l.contains("\"kind\":\"refresh\"")).count();
+    let refreshed = |n: &Node| saved(n.dir.join("display-log.jsonl")).unwrap_or_default().lines().filter(|l| l.contains("\"kind\":\"refresh\"")).count();
     a.h.refresh_monitors();
     until("两台都刷新了", || refreshed(&a) == 1 && refreshed(&b) == 1).await;
     // 只读：按了也不做

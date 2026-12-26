@@ -70,6 +70,11 @@ impl Store {
         write_file(&self.dir.join(name), serde_json::to_string_pretty(v).unwrap().as_bytes())
     }
 
+    /// 交给写盘线程（引擎主循环里用）
+    fn queue<T: Serialize>(&self, name: &str, v: &T) {
+        crate::disk::replace(&self.dir.join(name), serde_json::to_vec_pretty(v).unwrap_or_default());
+    }
+
     /// 读取本机身份；没有就生成一把新的
     pub fn identity(&self) -> (Vec<u8>, Vec<u8>) {
         if let Some(id) = self.read::<Identity>("identity.json") {
@@ -112,7 +117,7 @@ impl Store {
     }
 
     pub fn save_peers(&self, peers: &[PeerRecord]) {
-        let _ = self.write("peers.json", &peers);
+        self.queue("peers.json", &peers);
     }
 
     pub fn layout(&self) -> Option<serde_json::Value> {
@@ -120,7 +125,7 @@ impl Store {
     }
 
     pub fn save_layout(&self, v: &serde_json::Value) {
-        let _ = self.write("layout.json", v);
+        self.queue("layout.json", v);
     }
 }
 
@@ -135,7 +140,7 @@ const BAK_AFTER: Duration = Duration::from_secs(60);
 
 /// 先写临时文件再改名，程序写到一半退出，原文件还是完整的。
 /// 断电时刚写的内容可能还没到盘上（文件变成空的或全是 0），所以把上一份早就落盘的留作 .bak，[`read_json`] 读坏了就用它。
-/// 不在这里等落盘：Mac 上一次要几十毫秒，会卡住引擎主循环（键鼠排在它后面）
+/// 引擎主循环里不直接用它，走 [`crate::disk`] 排队
 pub fn write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -155,7 +160,7 @@ fn parses(path: &Path) -> bool {
 
 /// 读一份 JSON；文件坏了、或者正好停在两次改名之间，就用上一份
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let get = |p: &Path| fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let get = |p: &Path| crate::disk::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(v) = get(path) {
         return Some(v);
     }
@@ -199,9 +204,12 @@ mod tests {
         let s = Store::new(dir("cut"));
         let me = s.identity();
         let rec = |id: &str| PeerRecord { id: id.into(), name: id.into(), os: "macos".into(), public: "00".into(), displays: vec![], addrs: vec![], paired_at: 1, last_seen: 0 };
+        let written = || assert!(crate::disk::flush(Duration::from_secs(10)));
         s.save_peers(&[rec("a")]);
+        written();
         age(&s.dir.join("peers.json"));
         s.save_peers(&[rec("a"), rec("b")]);
+        written();
         // 断电：刚写的变成一片 0
         fs::write(s.dir.join("peers.json"), [0u8; 200]).unwrap();
         fs::write(s.dir.join("identity.json"), [0u8; 200]).unwrap();
@@ -210,6 +218,7 @@ mod tests {
         // 坏文件很旧了再写：不能把它当成备份
         age(&s.dir.join("peers.json"));
         s.save_peers(&[rec("c")]);
+        written();
         fs::write(s.dir.join("peers.json"), b"").unwrap();
         assert_eq!(s.peers(), vec![rec("a")]);
         let _ = fs::remove_dir_all(&s.dir);

@@ -1521,7 +1521,7 @@ impl Parked {
     }
 
     pub(super) fn load(dir: &std::path::Path) -> Parked {
-        let read = |f: &str| std::fs::read(dir.join(f)).ok();
+        let read = |f: &str| crate::disk::read(&dir.join(f)).ok();
         let list = read("parked.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut inputs: HashMap<String, Inputs> = read("monitor-inputs.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         // 没被证实过的「本机这一路」不留（12-17：LexZeon 留着旧版猜的 HDMI1，其实 HDMI1 是 Mac，误导了人）。
@@ -1544,7 +1544,10 @@ impl Parked {
         if list.is_empty() {
             let _ = std::fs::remove_file(p);
         } else if let Ok(b) = serde_json::to_vec(list) {
-            write_atomic(&p, &b);
+            // 摘屏之前就要落到盘上（中途退出，下次启动靠它接回来）；这里在后台线程，直接写
+            if let Err(e) = crate::store::write_file(&p, &b) {
+                log::warn!("存不了 {}：{e}", p.display());
+            }
         }
     }
 

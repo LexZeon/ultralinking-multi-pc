@@ -471,7 +471,10 @@ impl Engine {
                         self.enter_remote(l.dev, l.display, l.x, l.y, (x, y), "edge");
                         self.drag_crossed_local();
                     }
-                    None => self.hub.release(None),
+                    None => {
+                        log::info!("顶到 {display} 的 {side:?} 边（{x}, {y}），那边没有能去的屏：没过去");
+                        self.hub.release(None)
+                    }
                 }
             }
             Captured::Stranded { display, x, y } => {

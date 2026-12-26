@@ -481,9 +481,11 @@ fn relaunch(app: AppHandle) {
         let pid = std::process::id();
         let script = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; open \"$0\"");
         let _ = std::process::Command::new("/bin/sh").arg("-c").arg(script).arg(&bundle).spawn();
+        ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
         app.exit(0);
         return;
     }
+    ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
     app.restart();
 }
 
@@ -561,6 +563,7 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
                     e.shutdown();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
+                ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
                 h.exit(0)
             }
             // 找光标 / 热键切到这台 / 锁住光标：光标周围亮一圈
@@ -726,6 +729,7 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 // 平时的应用日志：ultralinking.log（交出 / 收回 / 屏变等，出问题后按时间查）
                 ultralinking_core::logfile::init(&dir);
+                ultralinking_core::priority::raise();
                 let file = dir.join("panic.log");
                 let prev = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
@@ -743,6 +747,8 @@ pub fn run() {
                     }
                     let _ = std::fs::create_dir_all(file.parent().unwrap_or(std::path::Path::new(".")));
                     let _ = std::fs::write(&file, old + &entry);
+                    // 出错前的日志也要留下
+                    ultralinking_core::disk::flush(std::time::Duration::from_millis(500));
                     prev(info);
                 }));
             }
@@ -851,6 +857,7 @@ pub fn run() {
                             e.shutdown();
                         }
                         std::thread::sleep(std::time::Duration::from_millis(150));
+                        ultralinking_core::disk::flush(std::time::Duration::from_secs(3));
                         app.exit(0)
                     }
                     _ => {}
