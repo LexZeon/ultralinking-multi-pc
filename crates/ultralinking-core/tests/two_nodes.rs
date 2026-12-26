@@ -2839,3 +2839,42 @@ async fn motion_feedback_tells_a_busy_computer_and_stale_clicks_are_dropped() {
     a.h.shutdown();
     b.h.shutdown();
 }
+
+/// 12-26 真机：从 True_Dragon 靠近顶部过到 LexZeon，落点在那边算屏角（缩放大、角也大），往回推一直回不来；
+/// 靠近底部则完全过不去。屏角只该挡一碰就走的，手一直往外推就得过
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corners_let_a_steady_push_through() {
+    let a = node("A", tmpdir("cna"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("cnb"), vec![disp("1", 1920, 1080, 0, 0, 2.0)]).await;
+    pair(&a, &b).await;
+    let (aid, bid) = (a.h.status().id, b.h.status().id);
+    until("连上", || online(&a, &bid) && online(&b, &aid)).await;
+    let hub = a.v.hub().unwrap();
+    until("过到 B", || {
+        hub.on_motion(1919, 40, 5.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    // 落点在 B 的角里：碰一下不回来
+    hub.on_motion(0, 0, -15.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(hub.grabbed(), "碰一下角不走");
+    // 一直往回推：回得来
+    until("从 B 的角推回 A", || {
+        hub.on_motion(0, 0, -15.0, 0.0);
+        !hub.grabbed()
+    })
+    .await;
+    // 本机的角：碰一下不走，一直推就过去
+    a.v.set_cursor(1919, 1070);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    hub.on_motion(1919, 1070, 5.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!hub.grabbed(), "碰一下角不走");
+    until("从 A 的角推过去", || {
+        hub.on_motion(1919, 1070, 5.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+}

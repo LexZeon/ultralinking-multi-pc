@@ -6,7 +6,7 @@
 //! - `switchNums`：{"电脑 id": 1..9} 自己指定的编号；没指定的按排列从左到右补上空着的号。
 //! - `edgeMode`："instant"（默认，推到边上就过）/ "dwell"（在边上停一下才过）/ "double"（连推两下才过）。
 //! - `edgeDelay`：停多久（毫秒，默认 300）。
-//! - `edgeCorners`：四角不切（默认开）。
+//! - `edgeCorners`：四角防误切（默认开）：碰一下屏角不走，手一直往外推 [`CORNER_HOLD`] 才算真要过去。
 //! - `findCursor`：连按两下 Ctrl 找光标（默认开）。
 
 use crate::geometry::{Display, Side};
@@ -20,8 +20,12 @@ pub const M_GUI: u8 = 8;
 
 /// 连推两下：第二下要在第一下之后这么久之内
 pub const DOUBLE_MS: u64 = 500;
-/// 四角：离屏角这么多逻辑点以内不切
+/// 四角：离屏角这么多逻辑点以内，要一直往外推才切
 pub const CORNER_PT: f64 = 24.0;
+/// 在屏角上连续往外推这么久就放行。只挡不放的话，从旁边过来、落点在角里的光标会困在那边（12-26 真机）
+pub const CORNER_HOLD: Duration = Duration::from_millis(300);
+/// 两下外推隔得比这久就不算连续（停在角上点开始菜单时手抖的那几下攒不起来）
+const CORNER_GAP: Duration = Duration::from_millis(200);
 /// 光标离开边这么远（原生单位）才算「从边上退回来了」
 const AWAY_PX: i32 = 3;
 /// 两下 Ctrl：每一下按住不超过这么久，两下之间不超过这么久
@@ -102,6 +106,8 @@ pub struct EdgeGate {
     on: Option<Touch>,
     /// 上一次「顶上去」（连推两下用）
     tap: Option<Touch>,
+    /// 正在屏角上往外推：从什么时候起、最近一下是什么时候
+    corner: Option<(Touch, Instant)>,
 }
 
 fn edge_coord(side: Side, x: i32, y: i32) -> i32 {
@@ -128,12 +134,21 @@ pub fn in_corner(d: &Display, side: Side, x: i32, y: i32) -> bool {
 impl EdgeGate {
     /// 光标往 display 的 side 边外推（已经确认这条边通往别处）
     pub fn push(&mut self, cfg: &SwitchCfg, d: &Display, side: Side, x: i32, y: i32, now: Instant) -> Verdict {
-        if cfg.corners && in_corner(d, side, x, y) {
-            // 角上推不算一下（免得在角上点开始菜单时攒出「第一下」）
-            self.on = None;
-            return Verdict::Hold(7);
-        }
         let touch = Touch { display: d.id.clone(), side, at: edge_coord(side, x, y), t: now };
+        if cfg.corners && in_corner(d, side, x, y) {
+            let since = match &self.corner {
+                Some((t, last)) if t.display == touch.display && t.side == side && now.saturating_duration_since(*last) <= CORNER_GAP => t.t,
+                _ => now,
+            };
+            self.corner = Some((Touch { t: since, ..touch.clone() }, now));
+            if now.saturating_duration_since(since) < CORNER_HOLD {
+                // 角上碰一下不算一下（免得在角上点开始菜单时攒出「第一下」）
+                self.on = None;
+                return Verdict::Hold(7);
+            }
+        } else {
+            self.corner = None;
+        }
         let same = |t: &Touch| t.display == touch.display && t.side == touch.side;
         match cfg.edge {
             EdgeMode::Instant => {
@@ -179,15 +194,19 @@ impl EdgeGate {
 
     /// 光标动了但没往边外推：往屏里退回几个像素才算离开了那条边（越过边的坐标不算）
     pub fn moved(&mut self, x: i32, y: i32) {
-        if let Some(t) = &self.on {
+        let away = |t: &Touch| {
             let c = edge_coord(t.side, x, y);
             let inward = match t.side {
                 Side::Left | Side::Top => c - t.at,
                 Side::Right | Side::Bottom => t.at - c,
             };
-            if inward >= AWAY_PX {
-                self.on = None;
-            }
+            inward >= AWAY_PX
+        };
+        if self.on.as_ref().is_some_and(away) {
+            self.on = None;
+        }
+        if self.corner.as_ref().is_some_and(|(t, _)| away(t)) {
+            self.corner = None;
         }
     }
 
@@ -199,12 +218,13 @@ impl EdgeGate {
     }
 
     pub fn waiting(&self) -> bool {
-        self.on.is_some()
+        self.on.is_some() || self.corner.is_some()
     }
 
     pub fn reset(&mut self) {
         self.on = None;
         self.tap = None;
+        self.corner = None;
     }
 }
 
@@ -309,6 +329,33 @@ mod tests {
         assert_eq!(g.push(&c, &d, Side::Right, 1919, 500, t), Verdict::Go);
         let off = SwitchCfg { corners: false, ..c };
         assert_eq!(g.push(&off, &d, Side::Right, 1919, 5, t), Verdict::Go);
+    }
+
+    #[test]
+    fn steady_push_goes_through_a_corner() {
+        let d = disp();
+        let c = SwitchCfg::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut push = |g: &mut EdgeGate, at| g.push(&c, &d, Side::Right, 1919, 5, ms(at));
+        let mut g = EdgeGate::default();
+        for at in (0..300).step_by(8) {
+            assert_eq!(push(&mut g, at), Verdict::Hold(7), "{at}");
+        }
+        assert_eq!(push(&mut g, 304), Verdict::Go);
+        // 隔久了的几下不连着算
+        let mut g = EdgeGate::default();
+        for at in [0, 250, 500, 750] {
+            assert_eq!(push(&mut g, at), Verdict::Hold(7), "{at}");
+        }
+        // 中间退回来过：重新算
+        let mut g = EdgeGate::default();
+        push(&mut g, 0);
+        push(&mut g, 150);
+        assert!(g.waiting());
+        g.moved(1910, 5);
+        assert!(!g.waiting());
+        assert_eq!(push(&mut g, 310), Verdict::Hold(7));
     }
 
     #[test]
