@@ -59,6 +59,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 pub const DEFAULT_PORT: u16 = 47821;
 /// 这么久没收到对方任何消息就当断线（睡眠、拔网线、Wi-Fi 切换）
 const DEAD_AFTER: Duration = Duration::from_millis(3500);
+/// 旧的蓝牙地址这么久没听到，才当作真的换了地址
+const BT_GONE: Duration = Duration::from_secs(10);
 const FOUND_TTL: Duration = Duration::from_secs(12);
 const PAIR_TTL: Duration = Duration::from_secs(120);
 const PAIR_LOCKOUT: Duration = Duration::from_secs(600);
@@ -1645,6 +1647,11 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
     Ok(h)
 }
 
+/// 听到一个新的蓝牙地址时要不要马上重试。old：旧地址多久没听到了（没有就是 None）
+fn retry_bt_now(old: Option<Duration>) -> bool {
+    old.is_none_or(|t| t >= BT_GONE)
+}
+
 impl Engine {
     async fn run(mut self, mut rx: UnboundedReceiver<Ev>) {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -2453,8 +2460,11 @@ impl Engine {
                     let first = match &f.bt {
                         Some((d, first, last)) if *d == dev && last.elapsed() < BT_FRESH => *first,
                         _ => {
-                            // 刚出现，或者换了蓝牙地址：之前连不上攒下的等待作废，马上再试
-                            self.alt_try.remove(&id);
+                            // 刚出现，或者换了蓝牙地址：之前连不上攒下的等待作废，马上再试。
+                            // 旧地址刚刚还听得到就不算换（两个地址轮流出现时，不然会一直重试）
+                            if retry_bt_now(f.bt.as_ref().map(|(_, _, last)| last.elapsed())) {
+                                self.alt_try.remove(&id);
+                            }
                             now
                         }
                     };
@@ -4551,5 +4561,17 @@ mod backlog_tests {
             })
             .collect();
         assert_eq!(got, ["u1:500", "t1:500", "click", "t1:900", "t2:900"]);
+    }
+}
+
+#[cfg(test)]
+mod bt_retry_tests {
+    use super::*;
+
+    #[test]
+    fn two_addresses_taking_turns_do_not_reset_the_wait() {
+        assert!(retry_bt_now(None), "刚出现：马上试");
+        assert!(!retry_bt_now(Some(Duration::from_millis(500))), "两个地址轮流出现：照旧等");
+        assert!(retry_bt_now(Some(Duration::from_secs(12))), "旧地址早没了：真换了，马上试");
     }
 }
