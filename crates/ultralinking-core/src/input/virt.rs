@@ -259,8 +259,8 @@ impl Platform for Virtual {
         let lag = self.cursor_lag.load(std::sync::atomic::Ordering::Relaxed);
         if lag > 0 {
             let m = self.moved.lock().unwrap();
-            if m.len() > lag {
-                return m[m.len() - 1 - lag];
+            if let Some(old) = m.get(m.len().saturating_sub(1 + lag)) {
+                return *old;
             }
         }
         *self.cursor.lock().unwrap()
@@ -419,7 +419,7 @@ impl Platform for Virtual {
         self.set_cursor(x, y);
         {
             let mut m = self.moved.lock().unwrap();
-            if m.len() == 64 {
+            if m.len() == 1024 {
                 m.pop_front();
             }
             m.push_back((x, y));

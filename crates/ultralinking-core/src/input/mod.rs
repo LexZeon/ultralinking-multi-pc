@@ -1054,7 +1054,7 @@ pub struct Injector {
     frac: (f64, f64),
     /// 最近注入过的光标位置。系统光标比注入慢一拍（Mac 事件异步投递、Windows SendInput 还要过钩子），
     /// 读到的是几帧前的位置时不能当成「本机的人动了鼠标」把位置拽回去，不然光标会往回跳（抽搐）
-    recent: std::collections::VecDeque<(i32, i32)>,
+    recent: std::collections::VecDeque<(i32, i32, Instant)>,
     /// 系统光标从什么时候起对不上注入位置（本机的人没动鼠标）：对不上太久才以系统光标为准
     off_since: Option<Instant>,
     /// 本机真鼠标上次动的时刻（平时就是 LOCAL_MOVE_MS；测试里各用各的）
@@ -1082,10 +1082,16 @@ pub struct InjectStats {
     pub lag_skips: u64,
     /// 以系统光标为准重新对齐（本机的人动了鼠标、或被别的程序挪了）
     pub resyncs: u64,
+    /// 系统光标落后注入最久多少毫秒
+    pub max_lag_ms: u64,
 }
 
-/// 记住最近多少个注入位置（1000Hz 鼠标约 32ms）
-const RECENT: usize = 128;
+/// 注入过的位置记这么久：系统忙的时候光标能落后几百毫秒（Mac 上见过注入一次就卡 0.7 秒）
+const TRAIL: Duration = Duration::from_secs(2);
+/// 最多记多少个（1000Hz 鼠标的 2 秒）
+const RECENT: usize = 2048;
+/// 本机的人正动着自己的鼠标时，只有最近这么久注入的位置才算「光标落后」，更早的算他挪过去的
+const TRAIL_LOCAL: Duration = Duration::from_millis(130);
 
 /// 推出边：从哪块屏的哪条边、边上的哪个点（系统坐标）
 #[derive(Debug, Clone, PartialEq)]
@@ -1106,7 +1112,7 @@ impl Injector {
             wheel_acc: (0, 0),
             leaving: false,
             frac: (0.0, 0.0),
-            recent: std::collections::VecDeque::with_capacity(RECENT),
+            recent: std::collections::VecDeque::new(),
             off_since: None,
             local_move: &LOCAL_MOVE_MS,
             held_file: None,
@@ -1165,6 +1171,7 @@ impl Injector {
         self.pos = (x as f64, y as f64);
         self.leaving = false;
         self.p.show_cursor();
+        self.start_from_cursor();
         self.remember(x, y);
         self.p.inject_move(x, y, 0, 0, self.buttons);
     }
@@ -1174,8 +1181,15 @@ impl Injector {
         let (ox, oy) = self.pos();
         self.pos = (x as f64, y as f64);
         self.leaving = false;
+        self.start_from_cursor();
         self.remember(x, y);
         self.p.inject_move(x, y, x - ox, y - oy, self.buttons);
+    }
+
+    /// 要把光标挪去别处之前：它原来待的地方也记上，系统忙时会在那里多停一阵，不能当成被谁挪回去的
+    fn start_from_cursor(&mut self) {
+        let (x, y) = self.p.cursor();
+        self.remember(x, y);
     }
 
     /// 系统光标现在在哪（诊断用）
@@ -1192,18 +1206,40 @@ impl Injector {
         // 但系统光标常常还停在前几次注入的位置上（还没处理完），那不是人动的，不能拽回去
         let (sx, sy) = self.p.cursor();
         if (sx as f64 - self.pos.0).abs() > 2.0 || (sy as f64 - self.pos.1).abs() > 2.0 {
-            let near = |p: &(i32, i32)| (p.0 - sx).abs() <= 2 && (p.1 - sy).abs() <= 2;
-            // 系统忙（WindowServer、游戏）时光标能落后几十上百毫秒，比记住的注入点还旧：
-            // 本机的人没动鼠标就仍算落后，不拽回；对不上超过 150ms（别的程序、游戏挪了光标）才对齐
-            let stale = self.off_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(150);
-            if self.recent.iter().any(near) || (!local_moved_within(self.local_move, 250) && !stale) {
-                self.stats.lag_skips += 1;
-            } else {
-                self.stats.resyncs += 1;
-                log::info!("被控光标按系统光标对齐：{:?} → ({sx}, {sy})", self.pos());
-                self.pos = (sx as f64, sy as f64);
-                self.recent.clear();
+            // 系统光标停在不久前注入过的地方 = 只是没跟上（系统忙时能落后几百毫秒），不是谁挪的，不能拽回去。
+            // 对齐以后也不清掉这些记录：还在排队的旧移动照样会一个个生效，清了就认不出来，会一直拽个没完
+            let local = local_moved_within(self.local_move, 250);
+            let trail = if local { TRAIL_LOCAL } else { TRAIL };
+            let now = Instant::now();
+            let behind = self
+                .recent
+                .iter()
+                .rev()
+                .map(|&(x, y, t)| (x, y, now.saturating_duration_since(t)))
+                .take_while(|p| p.2 <= trail)
+                .find(|p| (p.0 - sx).abs() <= 2 && (p.1 - sy).abs() <= 2)
+                .map(|p| p.2);
+            if let Some(lag) = behind {
                 self.off_since = None;
+                self.stats.lag_skips += 1;
+                self.stats.max_lag_ms = self.stats.max_lag_ms.max(lag.as_millis() as u64);
+            } else {
+                // 哪次都没注入过那里：本机的人动了鼠标就马上听他的；不然对不上超过 150ms（别的程序、游戏挪了光标）才对齐
+                let off = self.off_since.get_or_insert(now).elapsed();
+                if local || off > Duration::from_millis(150) {
+                    self.stats.resyncs += 1;
+                    log::info!(
+                        "被控光标按系统光标对齐：{:?} → ({sx}, {sy})（{}，对不上 {}ms，光标最多落后过 {}ms）",
+                        self.pos(),
+                        if local { "本机鼠标在动" } else { "别的程序挪的" },
+                        off.as_millis(),
+                        self.stats.max_lag_ms
+                    );
+                    self.pos = (sx as f64, sy as f64);
+                    self.off_since = None;
+                } else {
+                    self.stats.lag_skips += 1;
+                }
             }
         } else {
             self.off_since = None;
@@ -1253,13 +1289,18 @@ impl Injector {
     }
 
     fn remember(&mut self, x: i32, y: i32) {
-        if self.recent.back() == Some(&(x, y)) {
-            return;
+        let now = Instant::now();
+        if let Some(last) = self.recent.back_mut() {
+            // 记的是「什么时候离开那里的」：停了很久再动，第一下系统光标还在停的地方
+            last.2 = now;
+            if (last.0, last.1) == (x, y) {
+                return;
+            }
         }
-        if self.recent.len() == RECENT {
+        while self.recent.len() >= RECENT || self.recent.front().is_some_and(|p| now.saturating_duration_since(p.2) > TRAIL) {
             self.recent.pop_front();
         }
-        self.recent.push_back((x, y));
+        self.recent.push_back((x, y, now));
     }
 
     /// 替别的电脑代按着的鼠标键（诊断用）
@@ -1394,6 +1435,67 @@ mod tests {
         inj.motion(&ds, 1.0, 0.0);
         assert_eq!(inj.pos(), (1501, 200));
         assert_eq!(inj.stats.resyncs, 1);
+    }
+
+    /// 12-26 真机（True_Dragon→Mac Studio「鼠标乱飞」）：Mac 忙，光标落后注入一两百毫秒，比记住的注入点还旧。
+    /// 以前每过 150ms 就当成「被别的程序挪了」拽回旧位置，拽完把记录清空，下一次更对不上，一直拽个没完
+    #[test]
+    fn far_behind_cursor_is_never_mistaken_for_a_jump() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let mut inj = Injector::new(v.clone());
+        let moved: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        inj.local_move = moved;
+        inj.enter(100, 500);
+        let ds = v.displays();
+        v.cursor_lag.store(200, std::sync::atomic::Ordering::Relaxed);
+        let mut want = 100;
+        for i in 0..900 {
+            // 1000Hz 的鼠标，来回扫
+            let dx = if (i / 200) % 2 == 0 { 7 } else { -7 };
+            inj.motion(&ds, dx as f32, 0.0);
+            want += dx;
+            assert_eq!(inj.pos(), (want, 500), "第 {i} 下被拽走了");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(inj.stats.resyncs, 0);
+        // 真被别的程序挪走了（那里从没注入过）：过一会儿照样以系统光标为准
+        v.cursor_lag.store(0, std::sync::atomic::Ordering::Relaxed);
+        let t = Instant::now();
+        while inj.stats.resyncs == 0 {
+            v.set_cursor(900, 900);
+            inj.motion(&ds, 1.0, 0.0);
+            assert!(t.elapsed() < Duration::from_secs(1), "没对齐");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(inj.pos(), (901, 900));
+        assert!(t.elapsed() >= Duration::from_millis(150));
+    }
+
+    /// 刚进来时系统还没把光标挪到进来的地方，或者停了很久再动：也只是没跟上
+    #[test]
+    fn cursor_still_at_the_old_place_after_entering_is_only_behind() {
+        let v = Arc::new(Virtual::new(vec![disp("main", 1920, 1080, 0, 0, 1.0)]));
+        let mut inj = Injector::new(v.clone());
+        inj.local_move = Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        let ds = v.displays();
+        v.set_cursor(900, 300);
+        inj.enter(0, 500);
+        for i in 1..=60 {
+            v.set_cursor(900, 300);
+            inj.motion(&ds, 2.0, 0.0);
+            assert_eq!(inj.pos(), (i * 2, 500));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rest = inj.pos();
+        v.set_cursor(rest.0, rest.1);
+        std::thread::sleep(TRAIL + Duration::from_millis(50));
+        for i in 1..=60 {
+            inj.motion(&ds, 2.0, 0.0);
+            v.set_cursor(rest.0, rest.1);
+            assert_eq!(inj.pos(), (rest.0 + i * 2, 500));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(inj.stats.resyncs, 0);
     }
 
     #[test]
