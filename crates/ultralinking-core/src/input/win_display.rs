@@ -333,6 +333,11 @@ unsafe extern "system" fn watch_proc(h: windows_sys::Win32::Foundation::HWND, ms
             f(a);
         }
     }
+    // 关机、重启、注销：系统随后直接结束进程。不记一行的话，日志断得和崩溃一模一样
+    if msg == WM_ENDSESSION && w != 0 {
+        crate::logfile::leaving(if l as u32 & ENDSESSION_LOGOFF != 0 { "系统注销" } else { "系统关机或重启" });
+        crate::disk::flush(std::time::Duration::from_secs(2));
+    }
     let hit = match msg {
         WM_DISPLAYCHANGE | WM_DPICHANGED => true,
         // 改缩放、任务栏挪屏都会改工作区
