@@ -730,6 +730,8 @@ enum Ev {
     Down { conn: u64 },
     /// 剪贴板线程打包好的本机剪贴板，要发给 peer
     ClipData { peer: String, data: Box<crate::proto::ClipData> },
+    /// 别的电脑送来的那份（编号），本机剪贴板上是不是已经有了
+    ClipHave { id: u64, have: bool },
     /// 剪贴板写好了（tag 是截屏请求的编号）
     ClipWritten { tag: u64, res: Result<(), String> },
     /// 本机截好了一块屏（for_peer：替别的电脑截的）
@@ -778,6 +780,7 @@ fn ev_kind(ev: &Ev) -> &'static str {
         },
         Ev::Down { .. } => "down",
         Ev::ClipData { .. } => "clip",
+        Ev::ClipHave { .. } => "clipHave",
         Ev::ClipWritten { .. } => "clipWritten",
         Ev::ShotFile { .. } => "shotFile",
         Ev::Fetched { .. } => "fetched",
@@ -1773,9 +1776,8 @@ impl Engine {
                     if let Some(offer) = carry {
                         self.send(peer, Msg::DragOut { offer });
                     }
-                    if let Some(c) = &self.clip {
-                        let _ = c.send(ClipReq::Read { peer: peer.to_string() });
-                    }
+                    // 在这台上复制的带走；人来之前就在的旧内容不带（刚从那边复制的可能还在路上，会被旧的盖掉）
+                    self.clip_poll_leaving();
                 }
                 None => self.injector.stay(),
             }
@@ -2374,6 +2376,7 @@ impl Engine {
                 self.injector.key(m, false);
             }
             Ev::ClipData { peer, data } => self.on_clip_data(peer, *data),
+            Ev::ClipHave { id, have } => self.on_clip_have(id, have),
             Ev::ClipWritten { tag, res } => self.on_clip_written(tag, res),
             Ev::ShotFile { req, for_peer, res } => self.on_shot_file(req, for_peer, res),
         }

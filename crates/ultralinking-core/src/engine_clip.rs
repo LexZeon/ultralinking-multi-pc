@@ -45,8 +45,12 @@ pub(super) enum ClipReq {
     Fetch { peer: String },
     /// 粘贴一段文字：临时换剪贴板、按粘贴键、再换回原来的
     Paste { text: String, mac: bool },
-    /// 记下现在的剪贴板变化计数（之后写入时如果变了，说明这台的人自己又复制了别的，就不写）
-    Mark(u64),
+    /// 别的电脑送来一份要另外取的内容（编号、指纹）。手里已经是这一份 → 回 Ev::ClipHave{have:true}，不用取。
+    /// 不是 → 记下现在的变化计数：取完写入时如果变了，说明这台的人自己又复制了别的，就不写；
+    /// 取的这段时间手里那份是旧的，人走时不送出去（不然旧的反过来盖掉刚复制的）
+    Coming { id: u64, sum: u64 },
+    /// 那份不取了（失败、换成更新的了）
+    Settled(u64),
     /// 写入：parts 里的文件按扩展名读进来（clip.png / clip.html / clip.rtf / 截图 .png）；
     /// guard = Mark 的编号；tag 非 0 时写完回 Ev::ClipWritten
     Write { content: Content, parts: Vec<PathBuf>, sum: u64, guard: Option<u64>, tag: u64 },
@@ -83,9 +87,7 @@ pub(super) fn clipboard_thread(ev: UnboundedSender<Ev>, ctx: ClipCtx) -> std::sy
         let mut cb: Option<Box<dyn Board>> = None;
         // 上次打包的（按变化计数缓存：没变就不再读、不再压图）
         let mut cache: Option<(u64, ClipData)> = None;
-        // 本机最后一次写入后的变化计数和那份内容的指纹：读回来时用原来的指纹，不会被当成新内容发回去
-        let mut written: Option<(u64, u64)> = None;
-        let mut marks: HashMap<u64, u64> = HashMap::new();
+        let mut seen = Seen::load(&ctx);
         // Poll 上次看到的变化计数（None = 没人在操作本机）
         let mut polled: Option<u64> = None;
         let mut cb_bad = false;
@@ -97,8 +99,20 @@ pub(super) fn clipboard_thread(ev: UnboundedSender<Ev>, ctx: ClipCtx) -> std::sy
             let (peers, poll, leaving) = match req {
                 ClipReq::Read { peer } => (vec![peer], false, false),
                 ClipReq::Poll { peers, leaving } => (peers, true, leaving),
+                ClipReq::Coming { id, sum } => {
+                    let seq = c.seq();
+                    let have = match &cache {
+                        Some((s, d)) if *s == seq => d.sum == sum,
+                        _ => c.read().is_ok_and(|v| !v.is_empty() && seen.sum(&ctx, seq, &v) == sum),
+                    };
+                    seen.coming = (!have).then_some((id, seq));
+                    if ev.send(Ev::ClipHave { id, have }).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 other => {
-                    handle(c.as_mut(), other, &ev, &mut cb_bad, &mut written, &mut marks);
+                    handle(c.as_mut(), other, &ctx, &ev, &mut cb_bad, &mut seen);
                     if cb_bad {
                         cb = None;
                         cb_bad = false;
@@ -111,9 +125,12 @@ pub(super) fn clipboard_thread(ev: UnboundedSender<Ev>, ctx: ClipCtx) -> std::sy
             if poll {
                 polled = (!peers.is_empty()).then_some(seq);
                 // 刚开始被操作（从这一刻算起）、没变、或者是别的电脑刚写进来的：都不用送
-                if peers.is_empty() || last_seen.is_none_or(|l| l == seq) || written.is_some_and(|w| w.0 == seq) {
+                if peers.is_empty() || last_seen.is_none_or(|l| l == seq) || seen.written.is_some_and(|w| w.0 == seq) {
                     continue;
                 }
+            }
+            if seen.coming.is_some_and(|c| c.1 == seq) {
+                continue; // 更新的一份正在取，手里这份是旧的
             }
             if cache.as_ref().map(|x| x.0) != Some(seq) {
                 // Windows 上剪贴板偶尔被别的程序占着：重建一次再读，读不到这次就算了（不能让对方一直拿不到）
@@ -132,10 +149,7 @@ pub(super) fn clipboard_thread(ev: UnboundedSender<Ev>, ctx: ClipCtx) -> std::sy
                         continue;
                     }
                 };
-                let sum = match written {
-                    Some((s, sum)) if s == seq => sum,
-                    _ => content.sum(),
-                };
+                let sum = seen.sum(&ctx, seq, &content);
                 cache = Some((seq, package(&ctx, content, sum)));
             }
             let data = &cache.as_ref().unwrap().1;
@@ -161,14 +175,66 @@ fn fresh(ctx: &ClipCtx) -> Option<Box<dyn Board>> {
     }
 }
 
+/// 剪贴板线程记着的：手里这份是哪来的、有没有更新的在路上
+struct Seen {
+    /// 本机最后一次写入后的变化计数和那份内容的指纹：读回来时用原来的指纹，不会被当成新内容发回去
+    written: Option<(u64, u64)>,
+    /// 最后一次收到的复制文件：（本机这份的指纹，送来时的指纹）。存盘：软件重启过、别的程序把同样的内容
+    /// 重新放了一次（变化计数变了），还认得是同一份，不会又整份传回去
+    landed: Option<(u64, u64)>,
+    /// 正在取的那份的编号，和开始取时的变化计数
+    coming: Option<(u64, u64)>,
+}
+
+impl Seen {
+    fn file(ctx: &ClipCtx) -> PathBuf {
+        ctx.dir.join("clip-landed.json")
+    }
+
+    fn load(ctx: &ClipCtx) -> Seen {
+        let landed = std::fs::read(Self::file(ctx)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        Seen { written: None, landed, coming: None }
+    }
+
+    /// 剪贴板上这份内容的指纹。复制的文件看路径、大小、修改时间：改过再复制算新的
+    fn sum(&self, ctx: &ClipCtx, seq: u64, c: &Content) -> u64 {
+        if let Some((s, sum)) = self.written {
+            if s == seq {
+                return sum;
+            }
+        }
+        let Some(here) = files::identity(&ctx.me, &c.files) else { return c.sum() };
+        match self.landed {
+            Some((l, sum)) if l == here => sum,
+            _ => here,
+        }
+    }
+
+    fn wrote(&mut self, ctx: &ClipCtx, seq: u64, c: &Content, sum: u64) {
+        self.written = Some((seq, sum));
+        if let Some(here) = files::identity(&ctx.me, &c.files) {
+            self.landed = Some((here, sum));
+            if let Ok(b) = serde_json::to_vec(&self.landed) {
+                let _ = std::fs::write(Self::file(ctx), b);
+            }
+        }
+    }
+
+    fn settled(&mut self, id: u64) -> Option<u64> {
+        let (_, seq) = self.coming.filter(|c| c.0 == id)?;
+        self.coming = None;
+        Some(seq)
+    }
+}
+
 /// 读、写以外的请求。bad=true：剪贴板对象坏了，下次重建
-fn handle(c: &mut dyn Board, req: ClipReq, ev: &UnboundedSender<Ev>, bad: &mut bool, written: &mut Option<(u64, u64)>, marks: &mut HashMap<u64, u64>) {
+fn handle(c: &mut dyn Board, req: ClipReq, ctx: &ClipCtx, ev: &UnboundedSender<Ev>, bad: &mut bool, seen: &mut Seen) {
     match req {
-        ClipReq::Read { .. } | ClipReq::Poll { .. } => {}
+        ClipReq::Read { .. } | ClipReq::Poll { .. } | ClipReq::Coming { .. } => {}
         ClipReq::Set(t) => {
             // 别的电脑 / AI 写进来的，不算本机复制（不会被 Poll 当成新内容送回去）
             match c.set_text(&t) {
-                Ok(()) => *written = Some((c.seq(), Content { text: Some(t), ..Default::default() }.sum())),
+                Ok(()) => seen.written = Some((c.seq(), Content { text: Some(t), ..Default::default() }.sum())),
                 Err(_) => *bad = true, // 下次重建（Windows 上剪贴板偶尔被别的程序占着）
             }
         }
@@ -204,7 +270,8 @@ fn handle(c: &mut dyn Board, req: ClipReq, ev: &UnboundedSender<Ev>, bad: &mut b
             }
             // 临时换上又换回来的不算本机复制
             if let Ok(now) = c.read() {
-                *written = Some((c.seq(), now.sum()));
+                let seq = c.seq();
+                seen.written = Some((seq, seen.sum(ctx, seq, &now)));
             }
         }
         ClipReq::Info(reply) => {
@@ -214,13 +281,13 @@ fn handle(c: &mut dyn Board, req: ClipReq, ev: &UnboundedSender<Ev>, bad: &mut b
                 Err(e) => serde_json::json!({ "ok": false, "error": e }),
             });
         }
-        ClipReq::Mark(id) => {
-            marks.insert(id, c.seq());
+        ClipReq::Settled(id) => {
+            seen.settled(id);
         }
         ClipReq::Write { mut content, parts, sum, guard, tag } => {
             let res = (|| {
                 if let Some(g) = guard {
-                    if marks.remove(&g).is_some_and(|s| s != c.seq()) {
+                    if seen.settled(g) != Some(c.seq()) {
                         return Err("superseded".to_string());
                     }
                 }
@@ -238,7 +305,7 @@ fn handle(c: &mut dyn Board, req: ClipReq, ev: &UnboundedSender<Ev>, bad: &mut b
                 Ok(())
             })();
             match &res {
-                Ok(()) => *written = Some((c.seq(), sum)),
+                Ok(()) => seen.wrote(ctx, c.seq(), &content, sum),
                 Err(e) if e != "superseded" => {
                     log::info!("写剪贴板失败：{e}");
                     *bad = true;
@@ -359,6 +426,8 @@ pub(super) struct ShotWait {
 #[derive(Default)]
 pub(super) struct ClipState {
     pub fetch: Option<ClipFetch>,
+    /// 送来了一份要另外取的，正在问剪贴板线程手里是不是已经有了
+    pub asking: Option<(String, ClipData, DragOffer)>,
     pub shots: HashMap<u64, ShotWait>,
     /// 上个 tick 有电脑在操作本机（剪贴板线程在看变化）
     pub polling: bool,
@@ -429,32 +498,61 @@ impl Engine {
             return;
         }
         self.clip_known.insert(peer.clone(), d.sum);
+        if let (Some((_, _, o)), Some(c)) = (self.clipst.asking.take(), &self.clip) {
+            let _ = c.send(ClipReq::Settled(o.id));
+        }
         if let Some(f) = self.clipst.fetch.take() {
             f.dl.cancel();
+            if let Some(c) = &self.clip {
+                let _ = c.send(ClipReq::Settled(f.dl.id));
+            }
             if f.total >= HUD_MIN {
                 self.xfer_notice(f.dl.id, &f.from, f.label, 0, f.total, State::Cancelled, true, "gone");
             }
         }
         let Some(c) = self.clip.clone() else { return };
-        let content = Content { text: d.text, html: d.html, rtf: d.rtf, png: d.png, files: vec![] };
-        let Some(offer) = d.offer.filter(|o| o.total() <= FETCH_MAX) else {
+        let mut d = d;
+        let Some(offer) = d.offer.take().filter(|o| o.total() <= FETCH_MAX) else {
+            let content = Content { text: d.text, html: d.html, rtf: d.rtf, png: d.png, files: vec![] };
             if !content.is_empty() {
                 let _ = c.send(ClipReq::Write { content, parts: vec![], sum: d.sum, guard: None, tag: 0 });
                 self.clip_onward(&peer);
             }
             return;
         };
+        let _ = c.send(ClipReq::Coming { id: offer.id, sum: d.sum });
+        self.clipst.asking = Some((peer, d, offer));
+    }
+
+    /// 剪贴板线程答了：手里是不是已经有这一份。没有就去取
+    pub(super) fn on_clip_have(&mut self, id: u64, have: bool) {
+        if self.clipst.asking.as_ref().is_none_or(|a| a.2.id != id) {
+            return; // 又来了更新的
+        }
+        let Some((peer, d, offer)) = self.clipst.asking.take() else { return };
+        let Some(c) = self.clip.clone() else { return };
+        let what = format!("{}（{} 字节）", if d.files { files_label(&offer) } else { "大图或大段文字".into() }, offer.total());
+        if have {
+            log::info!("剪贴板：{} 送来的 {what} 手里已经有了，不再取", self.name_of(&peer));
+            self.clip_onward(&peer);
+            return;
+        }
+        if !self.collab {
+            let _ = c.send(ClipReq::Settled(id));
+            return;
+        }
+        log::info!("剪贴板：从 {} 取 {what}", self.name_of(&peer));
+        let content = Content { text: d.text, html: d.html, rtf: d.rtf, png: d.png, files: vec![] };
         let addrs = self.src_addrs(&offer.src, offer.port);
         let staged = files::stage(&self.cfg.dir, &offer);
         let (Ok(paths), false) = (staged, addrs.is_empty()) else {
+            let _ = c.send(ClipReq::Settled(id));
             if !content.is_empty() && !d.files {
                 let _ = c.send(ClipReq::Write { content, parts: vec![], sum: d.sum, guard: None, tag: 0 });
                 self.clip_onward(&peer);
             }
             return;
         };
-        let id = offer.id;
-        let _ = c.send(ClipReq::Mark(id));
         let tx = self.ev_tx.clone();
         let dl = files::download(&self.cfg.dir, self.private.clone(), offer.clone(), addrs, move |p| {
             let _ = tx.send(Ev::Xfer(p));
@@ -483,6 +581,7 @@ impl Engine {
             match p.state {
                 State::Done => {
                     let f = self.clipst.fetch.take().unwrap();
+                    log::info!("剪贴板：{} 取完了", f.label);
                     let mut content = f.content;
                     let parts = if f.files {
                         content.files = f.paths;
@@ -497,12 +596,15 @@ impl Engine {
                 }
                 State::Failed | State::Cancelled => {
                     let f = self.clipst.fetch.take().unwrap();
+                    log::info!("剪贴板：{} 没取到（{:?} {}）", f.label, p.state, p.reason);
                     // 大的部分没取到：至少把文字放上（复制的是文件时不放文件名，免得粘贴出一串名字）
                     if !f.files && !f.content.is_empty() {
                         if let Some(c) = &self.clip {
                             let _ = c.send(ClipReq::Write { content: f.content, parts: vec![], sum: f.sum, guard: Some(p.id), tag: 0 });
                         }
                         self.clip_onward(&f.from);
+                    } else if let Some(c) = &self.clip {
+                        let _ = c.send(ClipReq::Settled(p.id));
                     }
                 }
                 _ => {}
