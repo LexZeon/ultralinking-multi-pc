@@ -1557,7 +1557,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         lane_cursor: None,
         files: files_impl::FilesState::new(),
         power: Default::default(),
-        mask: Default::default(),
+        mask: mask_impl::MaskState::new(&cfg),
         skip: Default::default(),
         screen_asked: false,
         my_perms: Vec::new(),

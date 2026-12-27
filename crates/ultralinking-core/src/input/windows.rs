@@ -481,6 +481,14 @@ impl Platform for Win {
         super::win_display::get_input(id)
     }
 
+    fn backlight(&self, id: &str) -> Option<u16> {
+        super::win_backlight::get(id)
+    }
+
+    fn set_backlight(&self, id: &str, level: u16) -> bool {
+        super::win_backlight::set(id, level)
+    }
+
     fn ddc_power(&self, id: &str) -> Option<u16> {
         super::win_display::get_vcp(id, 0xD6)
     }

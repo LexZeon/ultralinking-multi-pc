@@ -3,6 +3,7 @@
 //! 每台只管自己的屏：面板右键 → 发给那台（Msg::Mask），那台遮好后告诉所有电脑（Msg::Masked）。
 //! 只要有一台遮着，每台都听真键盘的 Shift+Esc：在哪台的键盘上按，所有遮罩一起关（人醒了，摸到哪个键盘都行）。
 //! 遮着时本机保持唤醒（engine_power.rs）、不自动重启更新（engine_update.rs）。
+//! 遮着时背光压到最低（backlight.rs），露出时还回。
 //! 本机锁屏时关掉遮罩：锁屏界面上收不到 Shift+Esc，黑着就没法输密码。
 
 use super::*;
@@ -16,6 +17,15 @@ pub(super) struct MaskState {
     /// 上次交给系统的
     applied: MaskWant,
     doubted: bool,
+    /// 遮着时压低背光
+    light: crate::backlight::Backlight,
+}
+
+impl MaskState {
+    /// 上次遮着时被强杀，背光还压着：接着还回去
+    pub(super) fn new(cfg: &Config) -> MaskState {
+        MaskState { light: crate::backlight::Backlight::new(&cfg.platform, &cfg.dir), ..Default::default() }
+    }
 }
 
 impl Engine {
@@ -141,11 +151,14 @@ impl Engine {
                 let _ = bad.send(Ev::Cmd(Cmd::MaskFailed(why)));
             }),
         );
+        // 遮不成会经 mask_failed 再到这里，背光跟着还回
+        self.mask.light.want(&self.cfg.platform, &self.cfg.dir, &self.mask.here);
     }
 
     pub(super) fn mask_shutdown(&mut self) {
         self.mask.here.clear();
         self.mask.peers.clear();
         self.mask_apply();
+        self.mask.light.quit();
     }
 }

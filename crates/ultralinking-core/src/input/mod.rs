@@ -26,6 +26,8 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod drag_win;
 #[cfg(target_os = "windows")]
+mod win_backlight;
+#[cfg(windows)]
 mod win_display;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -162,6 +164,13 @@ pub trait Platform: Send + Sync + 'static {
 
     fn ddc_power(&self, _id: &str) -> Option<u16> {
         None
+    }
+    /// 屏的亮度（外接屏 DDC/CI、内屏系统接口），只在同一台上读写同一把尺，0 = 最暗。慢，不能调的屏 None
+    fn backlight(&self, _id: &str) -> Option<u16> {
+        None
+    }
+    fn set_backlight(&self, _id: &str, _level: u16) -> bool {
+        false
     }
     fn ddc_input(&self, _id: &str) -> Option<u16> {
         None

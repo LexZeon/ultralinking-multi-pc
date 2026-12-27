@@ -24,7 +24,9 @@ pub enum Injected {
 type DragDone = Box<dyn FnOnce(bool) + Send>;
 
 pub struct Virtual {
-    displays: Mutex<Vec<Display>>,
+    pub displays: Mutex<Vec<Display>>,
+    /// 每块屏的亮度；没有的屏不能调
+    pub lights: Mutex<std::collections::HashMap<String, u16>>,
     cursor: Mutex<(i32, i32)>,
     log: Mutex<Vec<(Instant, Injected)>>,
     hub: Mutex<Option<Arc<Hub>>>,
@@ -127,6 +129,7 @@ impl Virtual {
             bounce_due: Mutex::default(),
             ddc_reads: Default::default(),
             relinks: Default::default(),
+            lights: Default::default(),
             ddc_mute: Default::default(),
             powers: Default::default(),
             links: Mutex::default(),
@@ -294,6 +297,12 @@ impl Platform for Virtual {
         self.detached.lock().unwrap().extend(gone);
         self.notify_displays();
         Ok(())
+    }
+    fn backlight(&self, id: &str) -> Option<u16> {
+        self.lights.lock().unwrap().get(id).copied()
+    }
+    fn set_backlight(&self, id: &str, level: u16) -> bool {
+        self.lights.lock().unwrap().get_mut(id).map(|l| *l = level).is_some()
     }
     fn ddc_power(&self, id: &str) -> Option<u16> {
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {

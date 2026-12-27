@@ -543,6 +543,14 @@ impl Platform for Mac {
         super::mac_ddc::read_vcp(id, 0x60).map(|(cur, _)| cur)
     }
 
+    fn backlight(&self, id: &str) -> Option<u16> {
+        super::mac_ddc::brightness(id)
+    }
+
+    fn set_backlight(&self, id: &str, level: u16) -> bool {
+        super::mac_ddc::set_brightness(id, level)
+    }
+
     fn ddc_power(&self, id: &str) -> Option<u16> {
         super::mac_ddc::read_vcp(id, 0xD6).map(|(cur, _)| cur)
     }
