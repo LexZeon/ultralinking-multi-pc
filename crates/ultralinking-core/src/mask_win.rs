@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, Once};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, BLACK_BRUSH, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -18,6 +18,7 @@ static TID: AtomicU32 = AtomicU32::new(0);
 static WANT: Mutex<Option<(Want, Fail)>> = Mutex::new(None);
 const WM_WANT: u32 = WM_APP + 1;
 const WM_LIFT: u32 = WM_APP + 2;
+const WM_OFF: u32 = WM_APP + 3;
 /// 从这一版起窗口可以对截图隐身（旧系统上标了会变成一块黑）
 const EXCLUDE: u32 = 0x11;
 
@@ -41,6 +42,14 @@ pub(super) fn set(want: Want, fail: Fail) {
         let _ = rx.recv();
     });
     unsafe { PostThreadMessageW(TID.load(Relaxed), WM_WANT, 0, 0) };
+}
+
+/// 按了 Shift+Esc：叫遮罩线程马上收窗口
+pub(super) fn wake() {
+    let tid = TID.load(Relaxed);
+    if tid != 0 {
+        unsafe { PostThreadMessageW(tid, WM_OFF, 0, 0) };
+    }
 }
 
 unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -263,10 +272,26 @@ unsafe fn run() {
                 st.cursor();
             }
             WM_LIFT => st.lift(),
+            WM_OFF => {
+                if let Some(t) = take_lift() {
+                    let any = !st.open.is_empty();
+                    st.want.ids.clear();
+                    st.sync();
+                    st.cursor();
+                    if any {
+                        DwmFlush(); // 等到屏幕上真的画出来，记的才是人看到的
+                        log::info!("遮罩：按了 Shift+Esc，{} ms 后本机露出", now_ms() - t);
+                    }
+                }
+            }
             WM_TIMER if m.hwnd.is_null() => {
                 n = n.wrapping_add(1);
                 st.cursor();
                 if n % 5 == 0 {
+                    let m = MISSED.swap(0, Relaxed);
+                    if m != 0 {
+                        log::info!("遮罩：按了 Esc 但不是只按着 Shift，没关（修饰键 {:#04x}：左右 Shift 1/2，Ctrl 4/8，Alt 10/20，Win 40/80）", m - 1);
+                    }
                     st.hooks();
                     st.sync();
                 }
