@@ -27,11 +27,19 @@ pub(super) struct Incoming {
     pub overview: Option<(String, i32, i32)>,
     pub done: u64,
     pub paths: Vec<PathBuf>,
+    /// 已经松手了却取不到文件，从什么时候开始的
+    pub stuck: Option<Instant>,
+    /// 第几次系统拖放。同一批文件被拖出去又拖回来时编号相同，靠它分清是哪一次结束了
+    pub turn: u64,
 }
+
+/// 松手后光标定在原处等文件。连不上超过这么久就算了，不能把鼠标一直定住
+const HOLD_STUCK: Duration = Duration::from_secs(3);
 
 pub(super) struct FilesState {
     pub reg: Arc<files::Registry>,
     pub incoming: Option<Incoming>,
+    turn: u64,
     /// 本机在总览里发出去的：编号 → 那台电脑
     pub out: HashMap<u64, String>,
     /// 最近的传输（`ultralinking transfers`、界面）
@@ -41,8 +49,8 @@ pub(super) struct FilesState {
 }
 
 impl FilesState {
-    pub fn new() -> FilesState {
-        FilesState { reg: files::Registry::new(), incoming: None, out: HashMap::new(), recent: Vec::new(), trace: std::collections::VecDeque::new() }
+    pub fn new(dir: &Path) -> FilesState {
+        FilesState { reg: files::Registry::open(dir), incoming: None, turn: 0, out: HashMap::new(), recent: Vec::new(), trace: std::collections::VecDeque::new() }
     }
 }
 
@@ -141,7 +149,19 @@ impl Engine {
         Ok((paths, Some(dl)))
     }
 
-    /// 不管系统拖放，只把本机这边的记录收掉（停下载、放开左键的拦截）
+    /// 有文件正在本机和别的电脑之间传：这时别重启安装更新
+    pub(super) fn files_moving(&self) -> bool {
+        self.files.reg.sending() || self.files.incoming.as_ref().is_some_and(|i| !i.ready) || self.clip_fetching()
+    }
+
+    /// 最近一次给界面的状态是不是「这次传完了/停了」
+    fn xfer_closed(&self, id: u64) -> bool {
+        let last = self.files.recent.iter().find(|v| v.get("id").and_then(|i| i.as_u64()) == Some(id));
+        last.and_then(|v| v.get("state")).and_then(|s| s.as_str()).is_some_and(|s| matches!(s, "dropped" | "cancelled" | "failed"))
+    }
+
+    /// 不管系统拖放，只把本机这边的记录收掉（停下载、放开左键的拦截）。
+    /// 从这里起不会再有进度：界面还停在「正在接收」的话，在这里统一告诉它结束了，不管是哪条路走到这里的
     pub(super) fn drop_incoming(&mut self) -> Option<Incoming> {
         let inc = self.files.incoming.take()?;
         if let Some(dl) = &inc.dl {
@@ -151,6 +171,13 @@ impl Engine {
         }
         if inc.local {
             self.hub.set_hold_up(false);
+        }
+        let (id, src, total) = (inc.offer.id, inc.offer.src.clone(), inc.offer.total());
+        if !self.xfer_closed(id) {
+            self.xfer_notice(id, &src, label(&inc.offer), inc.done, total, State::Cancelled, true, "gone");
+            if let Some((by, _, _)) = inc.overview.as_ref().filter(|(by, _, _)| *by != self.me.id) {
+                self.send(by, Msg::XferState { id, done: inc.done, total, state: State::Cancelled as u8, reason: String::new() });
+            }
         }
         Some(inc)
     }
@@ -170,9 +197,11 @@ impl Engine {
             }
         };
         let ready = dl.is_none();
+        self.files.turn += 1;
+        let turn = self.files.turn;
         let tx = self.ev_tx.clone();
         let ok = self.cfg.platform.drag_source(paths.clone(), x, y, Box::new(move |dropped| {
-            let _ = tx.send(Ev::DragEnded { id, dropped });
+            let _ = tx.send(Ev::DragEnded { id, turn, dropped });
         }));
         self.dtrace(format!("DragIn {id}: source window at {x},{y} {}, files {}", if ok { "ok" } else { "FAILED" }, if ready { "local" } else { "fetching" }));
         if !ok {
@@ -190,7 +219,7 @@ impl Engine {
             self.injector.button(0, true);
         }
         log::info!("拖着 {} 进了本机（{}）", label(&offer), if ready { "文件就在本机" } else { "开始取文件" });
-        self.files.incoming = Some(Incoming { offer, local, dl, ready, session: true, pending_drop: None, overview: None, done: 0, paths });
+        self.files.incoming = Some(Incoming { offer, local, dl, ready, session: true, pending_drop: None, overview: None, done: 0, paths, stuck: None, turn });
         self.incoming_notice(if ready { State::Done } else { State::Receiving }, "");
     }
 
@@ -337,19 +366,33 @@ impl Engine {
         }
     }
 
-    /// 被控方收到 Release（急停、控制方断开）：拖着文件就先取消系统拖放，免得松键时把半截文件放下去
-    pub(super) fn drag_abort_on_release(&mut self) {
+    /// 被控方收到 Release（急停）、或者控制方断线：拖着文件就先取消系统拖放，免得松键时把半截文件放下去
+    pub(super) fn drag_abort(&mut self, state: State, reason: &str) {
         let Some(inc) = self.files.incoming.as_ref() else { return };
         if inc.local || !inc.session {
             return;
         }
         self.injector.key(keymap::ESC, true);
         self.injector.key(keymap::ESC, false);
-        if let Some(mut inc) = self.drop_incoming() {
-            inc.session = false;
-            self.files.incoming = Some(inc);
-            self.incoming_notice(State::Cancelled, "");
-            self.files.incoming = None;
+        self.incoming_notice(state, reason);
+        self.drop_incoming();
+    }
+
+    /// 来源那台断线了：马上告诉界面在等它回来，不等数据连接自己超时。下载会一直重连，回来了就接着传
+    pub(super) fn files_lost_peer(&mut self, peer: &str) {
+        if self.files.incoming.as_ref().is_some_and(|i| !i.ready && i.offer.src == peer) {
+            self.incoming_notice(State::Retrying, "offline");
+        }
+        // 本机发给它的（总览）：它那边的进度不会再来了
+        let gone: Vec<u64> = self.files.out.iter().filter(|(_, d)| *d == peer).map(|(id, _)| *id).collect();
+        for id in gone {
+            self.files.out.remove(&id);
+            if self.xfer_closed(id) {
+                continue;
+            }
+            let v = self.files.recent.iter().find(|v| v["id"].as_u64() == Some(id)).cloned().unwrap_or_default();
+            let l = v["label"].as_str().unwrap_or("").to_string();
+            self.xfer_notice(id, peer, l, v["done"].as_u64().unwrap_or(0), v["total"].as_u64().unwrap_or(0), State::Failed, false, "offline");
         }
     }
 
@@ -357,6 +400,7 @@ impl Engine {
         if self.clip_xfer(&p) {
             return;
         }
+        let p = self.give_up_if_stuck(p);
         let Some(inc) = self.files.incoming.as_mut().filter(|i| i.offer.id == p.id) else { return };
         inc.done = p.done;
         let overview = inc.overview.clone();
@@ -399,6 +443,11 @@ impl Engine {
                     if local {
                         self.cfg.platform.inject_key(keymap::ESC, true, &HashSet::new());
                         self.cfg.platform.inject_key(keymap::ESC, false, &HashSet::new());
+                        if pending {
+                            // 真鼠标的松开之前被拦下了，补一个，不然系统以为左键还按着
+                            let (x, y) = self.cfg.platform.cursor();
+                            self.cfg.platform.inject_button(0, false, x, y);
+                        }
                     } else {
                         self.injector.key(keymap::ESC, true);
                         self.injector.key(keymap::ESC, false);
@@ -412,16 +461,43 @@ impl Engine {
         }
     }
 
+    /// 已经松手、光标定在原处等文件，却取不到：要人去那台点「允许」的马上算了（鼠标定着，人过不去），
+    /// 连不上的等几秒。取到的部分留着，再拖一次接着传
+    fn give_up_if_stuck(&mut self, mut p: files::Progress) -> files::Progress {
+        let Some(inc) = self.files.incoming.as_mut().filter(|i| i.offer.id == p.id && i.pending_drop.is_some()) else { return p };
+        if p.state != State::Retrying {
+            inc.stuck = None;
+            return p;
+        }
+        let since = *inc.stuck.get_or_insert_with(Instant::now);
+        let permission = p.reason == "permission";
+        if permission || since.elapsed() >= HOLD_STUCK {
+            if let Some(dl) = &inc.dl {
+                dl.cancel();
+            }
+            p.state = State::Failed;
+            if permission {
+                p.reason = "permissionAgain".into();
+            }
+        }
+        p
+    }
+
     /// 系统拖放结束了（放下了，或者取消了）
-    pub(super) fn on_drag_ended(&mut self, id: u64, dropped: bool) {
+    pub(super) fn on_drag_ended(&mut self, id: u64, turn: u64, dropped: bool) {
         self.dtrace(format!("drag {id} ended, dropped={dropped}"));
-        let Some(inc) = self.files.incoming.as_mut().filter(|i| i.offer.id == id && i.session) else { return };
+        let Some(inc) = self.files.incoming.as_mut().filter(|i| i.offer.id == id && i.turn == turn && i.session) else { return };
         inc.session = false;
         let pending = inc.pending_drop.take().is_some();
         let (local, overview) = (inc.local, inc.overview.clone());
-        if pending && !local {
+        if pending {
             // Esc 取消时左键还在「按着」（我们没放）：放开
-            self.injector.button(0, false);
+            if local {
+                let (x, y) = self.cfg.platform.cursor();
+                self.cfg.platform.inject_button(0, false, x, y);
+            } else {
+                self.injector.button(0, false);
+            }
         }
         let state = if dropped { State::Dropped } else { State::Cancelled };
         if let Some((by, _, _)) = &overview {
@@ -479,7 +555,7 @@ impl Engine {
             }
         };
         let ready = dl.is_none();
-        self.files.incoming = Some(Incoming { offer, local: false, dl, ready, session: false, pending_drop: None, overview: Some((by, x, y)), done: 0, paths });
+        self.files.incoming = Some(Incoming { offer, local: false, dl, ready, session: false, pending_drop: None, overview: Some((by, x, y)), done: 0, paths, stuck: None, turn: 0 });
         if ready {
             self.overview_drop(x, y);
         } else {
@@ -489,15 +565,19 @@ impl Engine {
 
     /// 文件都在本机了：把光标移到 (x, y)，在那里拖放一次
     fn overview_drop(&mut self, x: i32, y: i32) {
+        self.files.turn += 1;
+        let turn = self.files.turn;
         let Some(inc) = self.files.incoming.as_mut() else { return };
+        inc.turn = turn;
         let id = inc.offer.id;
         let tx = self.ev_tx.clone();
         let p = self.cfg.platform.clone();
         p.inject_move(x, y, 0, 0, 0);
         if !p.drag_source(inc.paths.clone(), x, y, Box::new(move |dropped| {
-            let _ = tx.send(Ev::DragEnded { id, dropped });
+            let _ = tx.send(Ev::DragEnded { id, turn, dropped });
         })) {
-            self.on_drag_ended(id, false);
+            inc.session = true;
+            self.on_drag_ended(id, turn, false);
             return;
         }
         inc.session = true;
@@ -541,7 +621,10 @@ impl Engine {
                 }
             }
             if let Some(dl) = &inc.dl {
-                dl.cancel(); // 进度回调报 Cancelled，那里收尾（取消系统拖放）
+                dl.cancel();
+                // 任务当场就停了，不会自己报：走和别的结束一样的收尾（取消系统拖放、放开左键、关提示）
+                let p = files::Progress { id, done: inc.done, total: inc.offer.total(), state: State::Cancelled, reason: String::new() };
+                self.on_xfer(p);
             } else if !inc.session {
                 self.incoming_notice(State::Cancelled, "");
                 self.drop_incoming();

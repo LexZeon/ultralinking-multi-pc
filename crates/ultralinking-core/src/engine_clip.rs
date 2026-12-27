@@ -431,6 +431,9 @@ impl Engine {
         self.clip_known.insert(peer.clone(), d.sum);
         if let Some(f) = self.clipst.fetch.take() {
             f.dl.cancel();
+            if f.total >= HUD_MIN {
+                self.xfer_notice(f.dl.id, &f.from, f.label, 0, f.total, State::Cancelled, true, "gone");
+            }
         }
         let Some(c) = self.clip.clone() else { return };
         let content = Content { text: d.text, html: d.html, rtf: d.rtf, png: d.png, files: vec![] };
@@ -461,13 +464,21 @@ impl Engine {
         self.clipst.fetch = Some(ClipFetch { dl, from: peer, content, sum: d.sum, files: d.files, paths, label, total });
     }
 
+    /// 正在取剪贴板内容或截图
+    pub(super) fn clip_fetching(&self) -> bool {
+        self.clipst.fetch.is_some() || self.clipst.shots.values().any(|s| s.dl.is_some())
+    }
+
     /// 取文件的进度：是剪贴板或截屏在取的就在这里处理（返回 true）
     pub(super) fn clip_xfer(&mut self, p: &files::Progress) -> bool {
         if self.clipst.fetch.as_ref().is_some_and(|f| f.dl.id == p.id) {
             let f = self.clipst.fetch.as_ref().unwrap();
             let (from, label, total) = (f.from.clone(), f.label.clone(), f.total);
             if total >= HUD_MIN {
-                self.xfer_notice(p.id, &from, label, p.done, total, p.state, true, &p.reason);
+                // 取完就进剪贴板了，没有「松手放下」这一步
+                let state = if p.state == State::Done { State::Dropped } else { p.state };
+                let reason = if p.reason.is_empty() { "clip" } else { &p.reason };
+                self.xfer_notice(p.id, &from, label, p.done, total, state, true, reason);
             }
             match p.state {
                 State::Done => {
