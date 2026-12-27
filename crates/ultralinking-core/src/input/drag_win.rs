@@ -4,16 +4,17 @@
 //!   系统的拖放一进来就读出拖的是哪些文件（CF_HDROP），然后在它上面放开左键：它不接收，
 //!   所以那次拖放安全结束，文件不会被放进光标下面的某个文件夹或程序里。
 //! - 发起（drag_source）：在光标下放一个小窗口，左键按在它上面时用 SHDoDragDrop 发起一次真正的系统拖放，
-//!   拖着收件夹里的文件（只许复制）。松手落在哪、交给哪个程序，全由系统决定。
+//!   拖着收件夹里的文件（收来的副本只许复制，本机自己的原文件和本机直接拖一样）。松手落在哪、交给哪个程序，全由系统决定。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 use windows::core::{implement, Ref, Result as WinResult, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINTL, WPARAM};
 use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{IDropSource, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
+use windows::Win32::System::Ole::{IDropSource, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{BHID_DataObject, DragQueryFileW, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, HDROP};
@@ -165,8 +166,12 @@ pub fn probe(x: i32, y: i32, nudge: &dyn Fn(), release: &dyn Fn()) -> Option<Vec
 
 // —— 发起 ——
 
+/// 正等着左键按下来的那个小窗口的线程（0 = 没有）。拿到它的一方说了算：要么开始拖放，要么收掉
+static WAITING: AtomicU32 = AtomicU32::new(0);
+
 struct SourceState {
     data: IDataObject,
+    native: bool,
     done: Option<Box<dyn FnOnce(bool) + Send>>,
 }
 
@@ -179,7 +184,18 @@ unsafe extern "system" fn source_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         if let Some(mut st) = SOURCE.with(|s| s.borrow_mut().take()) {
             // 窗口先藏起来：拖放开始后它不该挡在光标下面
             let _ = ShowWindow(h, SW_HIDE);
-            let r = SHDoDragDrop(Some(h), &st.data, None::<&IDropSource>, DROPEFFECT_COPY);
+            let me = GetCurrentThreadId();
+            if WAITING.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                // 这一下按下还在路上时，拖放已经被取消了：左键早放开了，现在开始的话会立刻在光标处放下
+                super::drag_note("winSource: cancelled before it started");
+                if let Some(done) = st.done.take() {
+                    done(false);
+                }
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            let effects = if st.native { DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK } else { DROPEFFECT_COPY };
+            let r = SHDoDragDrop(Some(h), &st.data, None::<&IDropSource>, effects);
             let dropped = matches!(r, Ok(e) if e != DROPEFFECT_NONE);
             super::drag_note(format!("winSource: drag finished {r:?}"));
             if let Some(done) = st.done.take() {
@@ -208,7 +224,18 @@ unsafe fn data_object(paths: &[PathBuf]) -> Option<IDataObject> {
     arr.ok()?.BindToHandler(None, &BHID_DataObject).ok()
 }
 
-pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+/// 小窗口还在等左键按下来：收掉，不再开始。返回 false = 已经开始了（或没有）
+pub fn stop_waiting() -> bool {
+    let tid = WAITING.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    tid != 0
+}
+
+pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, native: bool, done: Box<dyn FnOnce(bool) + Send>) -> bool {
     let (ready_tx, ready_rx) = mpsc::channel::<bool>();
     let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
     let d2 = done.clone();
@@ -226,9 +253,11 @@ pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + 
             return;
         };
         let cb = d2.lock().unwrap().take();
-        SOURCE.with(|s| *s.borrow_mut() = Some(SourceState { data, done: cb }));
+        SOURCE.with(|s| *s.borrow_mut() = Some(SourceState { data, native, done: cb }));
         // 左键一直没按下来（被别的窗口挡了）：5 秒后收掉
         SetTimer(Some(h), 1, 5000, None);
+        let me = GetCurrentThreadId();
+        WAITING.store(me, Ordering::Release);
         let _ = ready_tx.send(true);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -240,8 +269,9 @@ pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + 
         }
         let _ = KillTimer(Some(h), 1);
         let _ = DestroyWindow(h);
+        let _ = WAITING.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Acquire);
         if let Some(mut st) = SOURCE.with(|s| s.borrow_mut().take()) {
-            super::drag_note("winSource: the button never came down on the source window (5 s)");
+            super::drag_note("winSource: closed before the button came down");
             if let Some(done) = st.done.take() {
                 done(false);
             }

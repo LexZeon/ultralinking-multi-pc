@@ -99,3 +99,6 @@ windows-core = "0.62"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSRunningApplication"] }

@@ -31,7 +31,12 @@ pub(super) struct Incoming {
     pub stuck: Option<Instant>,
     /// 第几次系统拖放。同一批文件被拖出去又拖回来时编号相同，靠它分清是哪一次结束了
     pub turn: u64,
+    /// 真的放开左键让系统放下的时刻
+    pub let_go: Option<Instant>,
 }
+
+/// 放开左键后，系统这么久还没说拖放结束，就不再等（记录收掉，免得影响下一次拖放）
+const END_WAIT: Duration = Duration::from_secs(10);
 
 /// 松手后光标定在原处等文件。连不上超过这么久就算了，不能把鼠标一直定住
 const HOLD_STUCK: Duration = Duration::from_secs(3);
@@ -182,11 +187,29 @@ impl Engine {
         Some(inc)
     }
 
+    /// 新的拖放要开始了：前一个还没结束就先结束掉，系统里同一时间只能有一次拖放
+    fn replace_incoming(&mut self) {
+        let Some(old) = self.drop_incoming() else { return };
+        log::info!("新的拖放进来，前一个（{}）作废", old.offer.id);
+        if old.session {
+            self.cfg.platform.drag_cancel();
+            if !old.local {
+                self.injector.forget_button(0);
+            }
+        }
+    }
+
+    /// 每个 tick：放开左键后系统一直没说结束的，收掉
+    pub(super) fn files_tick(&mut self) {
+        if self.files.incoming.as_ref().is_some_and(|i| i.let_go.is_some_and(|t| t.elapsed() > END_WAIT)) {
+            log::warn!("放开左键 {} 秒了，系统还没说拖放结束：不等了", END_WAIT.as_secs());
+            self.drop_incoming();
+        }
+    }
+
     /// 光标拖着文件进了本机（被控方：控制方转来的 DragIn；控制方自己：别的电脑拖回来的）
     pub(super) fn begin_incoming(&mut self, offer: DragOffer, local: bool) {
-        if let Some(old) = self.drop_incoming() {
-            log::info!("新的拖放进来，前一个（{}）作废", old.offer.id);
-        }
+        self.replace_incoming();
         let (x, y) = if local { self.cfg.platform.cursor() } else { self.injector.pos() };
         let (id, src) = (offer.id, offer.src.clone());
         let (paths, dl) = match self.prepare(&offer) {
@@ -200,7 +223,7 @@ impl Engine {
         self.files.turn += 1;
         let turn = self.files.turn;
         let tx = self.ev_tx.clone();
-        let ok = self.cfg.platform.drag_source(paths.clone(), x, y, Box::new(move |dropped| {
+        let ok = self.cfg.platform.drag_source(paths.clone(), x, y, ready, Box::new(move |dropped| {
             let _ = tx.send(Ev::DragEnded { id, turn, dropped });
         }));
         self.dtrace(format!("DragIn {id}: source window at {x},{y} {}, files {}", if ok { "ok" } else { "FAILED" }, if ready { "local" } else { "fetching" }));
@@ -213,13 +236,13 @@ impl Engine {
         }
         // 按下左键：落在刚放到光标下的小窗口上，它由此发起系统拖放
         if local {
-            self.cfg.platform.inject_button(0, true, x, y);
+            self.cfg.platform.drag_press(x, y);
             self.hub.set_hold_up(true);
         } else {
             self.injector.button(0, true);
         }
         log::info!("拖着 {} 进了本机（{}）", label(&offer), if ready { "文件就在本机" } else { "开始取文件" });
-        self.files.incoming = Some(Incoming { offer, local, dl, ready, session: true, pending_drop: None, overview: None, done: 0, paths, stuck: None, turn });
+        self.files.incoming = Some(Incoming { offer, local, dl, ready, session: true, pending_drop: None, overview: None, done: 0, paths, stuck: None, turn, let_go: None });
         self.incoming_notice(if ready { State::Done } else { State::Receiving }, "");
     }
 
@@ -229,20 +252,23 @@ impl Engine {
         if carried.is_none() && self.drag_none {
             return None; // 这次按住已经查过，拖的不是文件
         }
+        if let Some(o) = carried {
+            // 本机拖着的本来就是别处来的文件（或拖回来的）：拖放是我们发起的，直接结束它，照原样交下去
+            // （下一台直接从来源取）。不能靠探测：刚进来就走时拖放还没真正开始，探不到，左键就一直按着、
+            // 之后还可能自己开始，和下一次混在一起
+            self.dtrace(format!("edge: carrying offer {}", o.id));
+            self.drop_incoming();
+            self.cfg.platform.drag_cancel();
+            return Some(o);
+        }
         let probe = self.cfg.platform.drag_probe();
-        let what = match (&carried, &probe) {
-            (Some(o), _) => format!("edge: carrying offer {}", o.id),
-            (None, DragProbe::Drag(p)) => format!("edge: probe found {} files", p.len()),
-            (None, DragProbe::None) => "edge: probe found no file drag".into(),
+        let what = match &probe {
+            DragProbe::Drag(p) => format!("edge: probe found {} files", p.len()),
+            DragProbe::None => "edge: probe found no file drag".into(),
         };
         self.dtrace(what);
-        let offer = match (carried, probe) {
-            (Some(o), _) => {
-                // 本机拖着的本来就是别处来的文件：照原样交下去（下一台直接从来源取），本机不再取
-                self.drop_incoming();
-                Some(o)
-            }
-            (None, DragProbe::Drag(p)) if !p.is_empty() => match self.offer_here(&p) {
+        let offer = match probe {
+            DragProbe::Drag(p) if !p.is_empty() => match self.offer_here(&p) {
                 Ok(o) => Some(o),
                 Err(e) => {
                     log::warn!("拖着的文件读不了：{e}");
@@ -335,6 +361,7 @@ impl Engine {
     pub(super) fn drag_button_up(&mut self) -> bool {
         let Some(inc) = self.files.incoming.as_mut().filter(|i| i.session && !i.local) else { return false };
         if inc.ready {
+            inc.let_go = Some(Instant::now());
             self.dtrace("button up: dropping now");
             return false; // 照常松开：系统在这里放下
         }
@@ -358,6 +385,7 @@ impl Engine {
         };
         let p = self.cfg.platform.cursor();
         if inc.ready {
+            inc.let_go = Some(Instant::now());
             self.hub.set_hold_up(false);
             self.cfg.platform.inject_button(0, false, p.0, p.1);
         } else {
@@ -372,10 +400,10 @@ impl Engine {
         if inc.local || !inc.session {
             return;
         }
-        self.injector.key(keymap::ESC, true);
-        self.injector.key(keymap::ESC, false);
         self.incoming_notice(state, reason);
         self.drop_incoming();
+        self.cfg.platform.drag_cancel();
+        self.injector.forget_button(0); // 上面已经放开了
     }
 
     /// 来源那台断线了：马上告诉界面在等它回来，不等数据连接自己超时。下载会一直重连，回来了就接着传
@@ -423,6 +451,7 @@ impl Engine {
                 let (pending, local) = (inc.pending_drop.take(), inc.local);
                 if let Some((x, y)) = pending {
                     // 早就松手了：在松手的位置放下
+                    self.files.incoming.as_mut().unwrap().let_go = Some(Instant::now());
                     if local {
                         self.hub.set_hold_up(false);
                         self.cfg.platform.warp(x, y);
@@ -544,7 +573,7 @@ impl Engine {
             self.send(&by, Msg::XferState { id: offer.id, done: 0, total: offer.total(), state: State::Failed as u8, reason: "collabOff".into() });
             return;
         }
-        self.drop_incoming();
+        self.replace_incoming();
         let (id, src) = (offer.id, offer.src.clone());
         let (paths, dl) = match self.prepare(&offer) {
             Ok(v) => v,
@@ -555,7 +584,7 @@ impl Engine {
             }
         };
         let ready = dl.is_none();
-        self.files.incoming = Some(Incoming { offer, local: false, dl, ready, session: false, pending_drop: None, overview: Some((by, x, y)), done: 0, paths, stuck: None, turn: 0 });
+        self.files.incoming = Some(Incoming { offer, local: false, dl, ready, session: false, pending_drop: None, overview: Some((by, x, y)), done: 0, paths, stuck: None, turn: 0, let_go: None });
         if ready {
             self.overview_drop(x, y);
         } else {
@@ -573,7 +602,7 @@ impl Engine {
         let tx = self.ev_tx.clone();
         let p = self.cfg.platform.clone();
         p.inject_move(x, y, 0, 0, 0);
-        if !p.drag_source(inc.paths.clone(), x, y, Box::new(move |dropped| {
+        if !p.drag_source(inc.paths.clone(), x, y, false, Box::new(move |dropped| {
             let _ = tx.send(Ev::DragEnded { id, turn, dropped });
         })) {
             inc.session = true;

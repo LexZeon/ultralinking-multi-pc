@@ -118,6 +118,13 @@ pub fn probe(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> Option<Vec<PathBuf>
         super::drag_note(format!("macProbe: no drag (base {} now {})", DOWN_COUNT.load(Ordering::Acquire), drag_pb().changeCount()));
         return None;
     };
+    let shown = release_on_shield(x, y, post);
+    super::drag_note(format!("macProbe: {} files, {}", files.len(), if shown { format!("released on shield at {x},{y}") } else { "shield not shown (main thread busy)".into() }));
+    Some(files)
+}
+
+/// 在光标下放挡板，在它上面放开左键。主线程太忙、挡板没放出来返回 false（左键没动）
+pub fn release_on_shield(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> bool {
     let shown = on_main(
         move |mtm| {
             let p = panel(mtm, x, y);
@@ -131,8 +138,7 @@ pub fn probe(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> Option<Vec<PathBuf>
         Duration::from_millis(400),
     );
     if shown.is_none() {
-        super::drag_note(format!("macProbe: {} files, shield not shown (main thread busy)", files.len()));
-        return Some(files);
+        return false;
     }
     // 让系统的拖放发现光标下换成了挡板，再在上面松开
     post(0, x + 2, y);
@@ -140,7 +146,6 @@ pub fn probe(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> Option<Vec<PathBuf>
     post(0, x, y);
     std::thread::sleep(Duration::from_millis(30));
     post(1, x, y);
-    super::drag_note(format!("macProbe: {} files, released on shield at {x},{y}", files.len()));
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(600));
         dispatch2::DispatchQueue::main().exec_async(|| {
@@ -151,13 +156,14 @@ pub fn probe(x: i32, y: i32, post: &dyn Fn(u8, i32, i32)) -> Option<Vec<PathBuf>
             });
         });
     });
-    Some(files)
+    true
 }
 
 // —— 发起 ——
 
 pub struct SourceIvars {
     paths: Vec<PathBuf>,
+    native: bool,
     done: Cell<Option<Box<dyn FnOnce(bool) + Send>>>,
     started: Cell<bool>,
     gen: u64,
@@ -215,7 +221,12 @@ define_class!(
     unsafe impl NSDraggingSource for SourceView {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn op_mask(&self, _s: &NSDraggingSession, _c: NSDraggingContext) -> NSDragOperation {
-            NSDragOperation::Copy
+            if self.ivars().native {
+                // 本机自己的文件：和在本机直接拖一样，放回原文件夹就是没动，不会多出一份
+                NSDragOperation::Copy | NSDragOperation::Move | NSDragOperation::Link | NSDragOperation::Generic
+            } else {
+                NSDragOperation::Copy
+            }
         }
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
@@ -245,12 +256,28 @@ fn finish(gen: u64) {
     });
 }
 
-pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+/// 小窗口还在等左键按下来：收掉，不再开始。返回 false = 已经开始了（或没有、主线程没空）
+pub fn stop_waiting() -> bool {
+    on_main(
+        |_| {
+            // started 一并当作「不许再开始」：按下可能还在事件队列里
+            let gen = SOURCE.with(|s| s.borrow().as_ref().filter(|x| !x.2.ivars().started.replace(true)).map(|x| x.0));
+            if let Some(g) = gen {
+                finish(g);
+            }
+            gen.is_some()
+        },
+        Duration::from_millis(400),
+    )
+    .unwrap_or(false)
+}
+
+pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, native: bool, done: Box<dyn FnOnce(bool) + Send>) -> bool {
     let gen = GEN.fetch_add(1, Ordering::Relaxed) + 1;
     let ok = on_main(
         move |mtm| {
             let p = panel(mtm, x, y);
-            let this = mtm.alloc::<SourceView>().set_ivars(SourceIvars { paths, done: Cell::new(Some(done)), started: Cell::new(false), gen });
+            let this = mtm.alloc::<SourceView>().set_ivars(SourceIvars { paths, native, done: Cell::new(Some(done)), started: Cell::new(false), gen });
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SIZE, SIZE));
             let v: Retained<SourceView> = unsafe { msg_send![super(this), initWithFrame: frame] };
             p.setContentView(Some(&v));
