@@ -207,6 +207,24 @@ fn fingerprint(me: &str, path: &Path, size: u64, mtime: u64) -> String {
     hex(&h.finalize()[..12])
 }
 
+/// 这几项此刻的指纹（路径、大小、修改时间，文件夹里的也算）；没有文件或读不到返回 None
+pub fn identity(me: &str, tops: &[PathBuf]) -> Option<u64> {
+    let (mut paths, mut items) = (Vec::new(), Vec::new());
+    for top in tops {
+        walk(me, top, &top.file_name()?.to_string_lossy(), &mut paths, &mut items).ok()?;
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    for (p, it) in paths.iter().zip(&items) {
+        h.update(p.to_string_lossy().as_bytes());
+        h.update([0]);
+        h.update(it.fid.as_bytes());
+    }
+    Some(u64::from_le_bytes(h.finalize()[..8].try_into().unwrap()))
+}
+
 fn walk(me: &str, path: &Path, rel: &str, paths: &mut Vec<PathBuf>, items: &mut Vec<FileItem>) -> Result<(), String> {
     if items.len() >= MAX_ITEMS {
         return Err("tooMany".into());

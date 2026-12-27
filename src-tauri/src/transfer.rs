@@ -49,7 +49,7 @@ pub fn update(app: &AppHandle, n: &Notice) {
     let pct = if *total > 0 { (*done as f64 / *total as f64 * 100.0).min(100.0) } else { 100.0 };
     let (title, sub) = match state {
         State::Receiving if reason == "waitDrop" => (t("xferWaitDrop").replace("{name}", name), format!("{} / {} · {}", size(*done), size(*total), t("xferCancelHint").replace("{keys}", esc))),
-        State::Receiving if reason == "clip" => (t("xferReceiving").replace("{name}", name), format!("{} / {}", size(*done), size(*total))),
+        State::Receiving if reason == "clip" => (t("xferClipReceiving").replace("{name}", name), format!("{} / {}", size(*done), size(*total))),
         State::Receiving => (t("xferReceiving").replace("{name}", name), format!("{} / {} · {}", size(*done), size(*total), t("xferCancelHint").replace("{keys}", esc))),
         State::Retrying if reason == "permission" => (t("xferRetrying").replace("{name}", name), t("xferWhy_permission")),
         State::Retrying if reason == "offline" => (t("xferRetrying").replace("{name}", name), t("xferWhy_offline")),

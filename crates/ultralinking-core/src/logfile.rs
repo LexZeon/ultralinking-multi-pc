@@ -38,3 +38,8 @@ pub fn init(dir: &std::path::Path) {
         log::info!("—— 启动 v{} ——", env!("CARGO_PKG_VERSION"));
     }
 }
+
+/// 软件要正常退出了：记下原因。日志末尾没有这一行，才是崩了或被强行结束
+pub fn leaving(why: &str) {
+    log::info!("软件退出：{why}");
+}
