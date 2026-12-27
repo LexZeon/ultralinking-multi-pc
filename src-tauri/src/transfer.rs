@@ -1,6 +1,7 @@
 //! 收文件时屏幕下方的一枚进度提示：从哪台来、什么文件、多少了、按 Esc 取消。
 //! 窗口透明、置顶、不接收鼠标（拖放和点击都穿过去），传完两秒后自己消失。
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use ultralinking_core::files::State;
@@ -8,9 +9,12 @@ use ultralinking_core::Notice;
 
 const LABEL: &str = "xfer";
 const W: f64 = 420.0;
-const H: f64 = 76.0;
+/// 比四行内容（约 101）高一截，卡片贴底，多出来的是透明的
+const H: f64 = 128.0;
 
 static HIDE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 现在该不该露着（窗口还在建的时候就结束了的话，建好也别露出来）
+static WANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BUILDING: Mutex<bool> = Mutex::new(false);
 /// 最新的一条（窗口还在建时来的更新，建好后用它）
 static LAST: Mutex<String> = Mutex::new(String::new());
@@ -34,16 +38,24 @@ pub fn update(app: &AppHandle, n: &Notice) {
     if !incoming {
         return; // 本机在总览里发出去的：进度显示在总览画面上
     }
+    if reason == "gone" {
+        // 这次拖放在本机没有下文了（拖去了别的电脑、换成了新的）：提示直接收掉
+        HIDE_GEN.fetch_add(1, SeqCst);
+        return hide(app);
+    }
     let lang = app.state::<crate::AppState>().lang.lock().unwrap().clone();
     let t = |k: &str| crate::i18n::t(&lang, k);
     let esc = "Esc";
     let pct = if *total > 0 { (*done as f64 / *total as f64 * 100.0).min(100.0) } else { 100.0 };
     let (title, sub) = match state {
         State::Receiving if reason == "waitDrop" => (t("xferWaitDrop").replace("{name}", name), format!("{} / {} · {}", size(*done), size(*total), t("xferCancelHint").replace("{keys}", esc))),
+        State::Receiving if reason == "clip" => (t("xferClipReceiving").replace("{name}", name), format!("{} / {}", size(*done), size(*total))),
         State::Receiving => (t("xferReceiving").replace("{name}", name), format!("{} / {} · {}", size(*done), size(*total), t("xferCancelHint").replace("{keys}", esc))),
         State::Retrying if reason == "permission" => (t("xferRetrying").replace("{name}", name), t("xferWhy_permission")),
+        State::Retrying if reason == "offline" => (t("xferRetrying").replace("{name}", name), t("xferWhy_offline")),
         State::Retrying => (t("xferRetrying").replace("{name}", name), format!("{} / {}", size(*done), size(*total))),
         State::Done => (t("xferReady").replace("{name}", name), t("xferReadyHint")),
+        State::Dropped if reason == "clip" => (t("xferClip"), String::new()),
         State::Dropped => (t("xferDropped"), String::new()),
         State::Cancelled => (t("xferCancelled"), String::new()),
         State::Failed => (t("xferFailed"), t(&format!("xferWhy_{reason}")).replace(&format!("xferWhy_{reason}"), reason)),
@@ -57,21 +69,30 @@ pub fn update(app: &AppHandle, n: &Notice) {
         pct,
         serde_json::to_string(&format!("{state:?}").to_lowercase()).unwrap_or_default()
     );
-    let gen = HIDE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let gen = HIDE_GEN.fetch_add(1, SeqCst) + 1;
     show(app, js);
     if finished {
         let app2 = app.clone();
+        // 没成的要留够时间看清原因
+        let stay = if *state == State::Failed { 7000 } else { 2200 };
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(2200));
-            if HIDE_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            std::thread::sleep(std::time::Duration::from_millis(stay));
+            if HIDE_GEN.load(SeqCst) == gen {
                 let a = app2.clone();
                 let _ = app2.run_on_main_thread(move || {
-                    if let Some(w) = a.get_webview_window(LABEL) {
-                        let _ = w.hide();
+                    if HIDE_GEN.load(SeqCst) == gen {
+                        hide(&a);
                     }
                 });
             }
         });
+    }
+}
+
+fn hide(app: &AppHandle) {
+    WANT.store(false, SeqCst);
+    if let Some(w) = app.get_webview_window(LABEL) {
+        let _ = w.hide();
     }
 }
 
@@ -90,13 +111,17 @@ fn place(app: &AppHandle, w: &tauri::WebviewWindow) {
     {
         let s = d.scale.max(0.5);
         let (pw, ph) = ((W * s) as i32, (H * s) as i32);
+        // 先挪到那块屏再定大小：跨到缩放比例不同的屏时，系统会按新比例改一次窗口大小
+        let at = tauri::PhysicalPosition::new(d.x + (d.width as i32 - pw) / 2, d.y + d.height as i32 - ph - (72.0 * s) as i32);
+        let _ = w.set_position(at);
         let _ = w.set_size(tauri::PhysicalSize::new(pw as u32, ph as u32));
-        let _ = w.set_position(tauri::PhysicalPosition::new(d.x + (d.width as i32 - pw) / 2, d.y + d.height as i32 - ph - (72.0 * s) as i32));
+        let _ = w.set_position(at);
     }
 }
 
 fn show(app: &AppHandle, js: String) {
     *LAST.lock().unwrap() = js.clone();
+    WANT.store(true, SeqCst);
     if let Some(w) = app.get_webview_window(LABEL) {
         let _ = w.eval(&js);
         if !w.is_visible().unwrap_or(false) {
@@ -115,6 +140,7 @@ fn show(app: &AppHandle, js: String) {
     std::thread::spawn(move || {
         let w = WebviewWindowBuilder::new(&app2, LABEL, WebviewUrl::App("transfer.html".into()))
             .title("UltraLinking")
+            .inner_size(W, H)
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -133,6 +159,11 @@ fn show(app: &AppHandle, js: String) {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let _ = js;
         let _ = w.eval(&*LAST.lock().unwrap());
-        let _ = w.show();
+        // 在主线程上看还要不要露，和 hide 不会交错
+        let _ = app2.run_on_main_thread(move || {
+            if WANT.load(SeqCst) {
+                let _ = w.show();
+            }
+        });
     });
 }

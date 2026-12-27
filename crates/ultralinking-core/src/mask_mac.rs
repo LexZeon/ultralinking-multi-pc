@@ -65,6 +65,9 @@ pub(super) fn set(want: Want, fail: Fail) {
     let _ = tx.as_ref().unwrap().send((want, fail));
 }
 
+/// 遮罩线程每 50 毫秒看一次，不用叫
+pub(super) fn wake() {}
+
 pub(super) fn chip() -> String {
     let mut buf = [0u8; 128];
     let mut n = buf.len();
@@ -190,9 +193,7 @@ impl State {
         if self.want.watch && unsafe { IsSecureEventInputEnabled() } != 0 && unsafe { CGEventSourceKeyState(1, ESC) && shift_only(CGEventSourceFlagsState(1)) } {
             WATCH.store(false, Ordering::Release);
             self.want.watch = false;
-            if let Some(f) = ON_KEY.get() {
-                f();
-            }
+            pressed();
         }
     }
 
@@ -243,8 +244,9 @@ fn run(rx: Receiver<(Want, Fail)>) {
     let mut looked = Instant::now();
     loop {
         let busy = st.want != Want::default() || st.tap.is_some() || !st.dark.is_empty();
-        let next = if busy { rx.try_recv().ok() } else { rx.recv().ok() };
-        let fresh = next.is_some();
+        // 一次要求接一次的（几块屏一块块遮）只照最新的做
+        let next = if busy { rx.try_iter().last() } else { rx.recv().ok() };
+        let mut fresh = next.is_some();
         if let Some((w, f)) = next {
             st.want = w;
             st.fail = Some(f);
@@ -252,9 +254,18 @@ fn run(rx: Receiver<(Want, Fail)>) {
             return; // 发送端没了
         }
         st.keys();
+        let lift = take_lift();
+        if lift.is_some() {
+            st.want.ids.clear();
+            fresh = true;
+        }
         if fresh || looked.elapsed() > Duration::from_millis(500) {
             looked = Instant::now();
+            let any = !st.dark.is_empty();
             st.gamma();
+            if let Some(t) = lift.filter(|_| any) {
+                log::info!("遮罩：按了 Shift+Esc，{} ms 后本机露出", now_ms() - t);
+            }
         }
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
         if st.tap.is_none() {

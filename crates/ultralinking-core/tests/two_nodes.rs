@@ -2709,10 +2709,13 @@ async fn mask_and_shift_esc_across_computers() {
     // 没有遮罩时 Shift+Esc 照常给程序
     assert!(!a.v.press_shift_esc() && !b.v.press_shift_esc());
 
+    b.v.lights.lock().unwrap().insert("B2".into(), 70);
+    let light = || b.v.lights.lock().unwrap()["B2"];
     a.h.mask(&bid, "B2", true);
     until("B 遮上 B2，A 看得到", || ids(&b) == ["B2"] && shown(&a, &bid) == ["B2"] && shown(&b, &bid) == ["B2"]).await;
     assert!(ids(&a).is_empty());
     until("B 保持唤醒", || b.v.awake.load(Relaxed)).await;
+    until("B2 背光压到最低", || light() == 0).await;
     a.h.mask(&bid, "没有这块屏", true);
     a.h.mask(&aid, "A1", true);
     until("A 也遮上", || ids(&a) == ["A1"] && shown(&b, &aid) == ["A1"]).await;
@@ -2723,6 +2726,7 @@ async fn mask_and_shift_esc_across_computers() {
     until("全关了", || ids(&a).is_empty() && ids(&b).is_empty() && shown(&a, &bid).is_empty() && shown(&b, &aid).is_empty()).await;
     until("都不听了", || !a.v.press_shift_esc() && !b.v.press_shift_esc()).await;
     until("放开唤醒", || !b.v.awake.load(Relaxed)).await;
+    until("B2 亮度还回", || light() == 70).await;
 
     // 只有 B 遮着，在 A 的键盘上按也关得掉
     a.h.mask(&bid, "B1", true);

@@ -116,6 +116,12 @@ pub fn idle() -> Vec<super::IdleMonitor> {
     out
 }
 
+/// 这块屏是笔记本的内屏吗（outputTechnology：LVDS、嵌入式 DP / UDI、INTERNAL）
+pub fn internal(id: &str) -> bool {
+    let Some((paths, _)) = active() else { return false };
+    paths.iter().find(|p| source_id(p).as_deref() == Some(id)).is_some_and(|p| matches!(p.targetInfo.outputTechnology as u32, 6 | 11 | 13 | 0x8000_0000))
+}
+
 /// GDI 名字 → 显示器型号名
 pub fn friendly_names() -> Vec<(String, String)> {
     let Some((paths, _)) = active() else { return vec![] };
@@ -247,7 +253,11 @@ pub fn capabilities(id: &str) -> Option<String> {
 }
 
 pub fn set_input(id: &str, code: u16) -> bool {
-    with_physical(id, |h| unsafe { (SetVCPFeature(h, VCP_INPUT, code as u32) != 0).then_some(()) }).is_some()
+    set_vcp(id, VCP_INPUT, code)
+}
+
+pub fn set_vcp(id: &str, vcp: u8, value: u16) -> bool {
+    with_physical(id, |h| unsafe { (SetVCPFeature(h, vcp, value as u32) != 0).then_some(()) }).is_some()
 }
 
 /// 让电脑和这块显示器重新协商一次画面格式：先换到低一档（1920x1080，同刷新率），再换回原来的模式，位置不变。
@@ -322,6 +332,11 @@ unsafe extern "system" fn watch_proc(h: windows_sys::Win32::Foundation::HWND, ms
         if let (Some(a), Some(f)) = (asleep, SLEEP_CHANGED.get()) {
             f(a);
         }
+    }
+    // 关机、重启、注销：系统随后直接结束进程。不记一行的话，日志断得和崩溃一模一样
+    if msg == WM_ENDSESSION && w != 0 {
+        crate::logfile::leaving(if l as u32 & ENDSESSION_LOGOFF != 0 { "系统注销" } else { "系统关机或重启" });
+        crate::disk::flush(std::time::Duration::from_secs(2));
     }
     let hit = match msg {
         WM_DISPLAYCHANGE | WM_DPICHANGED => true,

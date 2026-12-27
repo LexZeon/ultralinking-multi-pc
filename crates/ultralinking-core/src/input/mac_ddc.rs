@@ -317,6 +317,53 @@ pub fn write_vcp(id: &str, vcp: u8, value: u16) -> bool {
     .is_some()
 }
 
+// —— 亮度 ——
+
+/// 内屏和苹果自己的显示器不走 DDC，走系统「显示器」设置用的 DisplayServices（没公开，运行时找，找不到就只用 DDC）
+struct Lights {
+    can: unsafe extern "C" fn(u32) -> bool,
+    get: unsafe extern "C" fn(u32, *mut f32) -> i32,
+    set: unsafe extern "C" fn(u32, f32) -> i32,
+}
+
+fn lights(d: u32) -> Option<&'static Lights> {
+    static L: OnceLock<Option<Lights>> = OnceLock::new();
+    let l = L.get_or_init(|| unsafe {
+        let h = dlopen(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices".as_ptr(), 1);
+        if h.is_null() {
+            return None;
+        }
+        let f = |n: &std::ffi::CStr| {
+            let p = dlsym(h, n.as_ptr());
+            (!p.is_null()).then_some(p)
+        };
+        Some(Lights {
+            can: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32) -> bool>(f(c"DisplayServicesCanChangeBrightness")?),
+            get: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32, *mut f32) -> i32>(f(c"DisplayServicesGetBrightness")?),
+            set: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32, f32) -> i32>(f(c"DisplayServicesSetBrightness")?),
+        })
+    });
+    l.as_ref().filter(|l| unsafe { (l.can)(d) })
+}
+
+/// 系统接口的 0..1 换成 0..1000
+pub fn brightness(id: &str) -> Option<u16> {
+    let d: u32 = id.parse().ok()?;
+    if let Some(l) = lights(d) {
+        let mut v = 0f32;
+        return (unsafe { (l.get)(d, &mut v) } == 0).then(|| (v.clamp(0.0, 1.0) * 1000.0).round() as u16);
+    }
+    read_vcp(id, 0x10).map(|(cur, _)| cur)
+}
+
+pub fn set_brightness(id: &str, level: u16) -> bool {
+    let Ok(d) = id.parse::<u32>() else { return false };
+    if let Some(l) = lights(d) {
+        return unsafe { (l.set)(d, level as f32 / 1000.0) } == 0;
+    }
+    write_vcp(id, 0x10, level)
+}
+
 /// 读显示器的 DDC/CI 能力字符串（分段读，每段最多 32 字节，一两秒）。读不全返回 None
 pub fn capabilities(id: &str) -> Option<String> {
     with_port(id, |api, p| unsafe {

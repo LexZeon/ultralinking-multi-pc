@@ -59,6 +59,7 @@ fn main() {
     std::thread::sleep(Duration::from_millis(300));
     check(KEYS.load(Ordering::Relaxed) == 0, "合成的 Shift+Esc 不关遮罩".into());
     set(vec![]);
+    os::timed(&mut check);
     let after = shots();
     println!("露出后 {after:?}");
     os::lifted(&mut check, &ds);
@@ -133,6 +134,15 @@ fn main() {
                 println!("info 光标标志 {}（1 = 显示着，0 = 藏了，2 = 触屏时不显示）", ci.flags);
             }
         }
+        /// 收到「露出」到窗口没了要多久
+        pub fn timed(check: &mut dyn FnMut(bool, String)) {
+            let t = std::time::Instant::now();
+            while !window().is_null() && t.elapsed().as_secs() < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let ms = t.elapsed().as_millis();
+            check(ms < 200, format!("{ms} ms 露出来"));
+        }
         pub fn lifted(check: &mut dyn FnMut(bool, String), _: &[Display]) {
             check(window().is_null(), "遮罩窗口没了".into());
         }
@@ -171,6 +181,7 @@ fn main() {
         pub fn covering(check: &mut dyn FnMut(bool, String), ds: &[Display]) {
             check(top(&ds[0]) < 0.001, format!("伽马表归零了（最亮 {}）", top(&ds[0])));
         }
+        pub fn timed(_: &mut dyn FnMut(bool, String)) {}
         pub fn lifted(check: &mut dyn FnMut(bool, String), ds: &[Display]) {
             check(top(&ds[0]) > 0.9, format!("伽马表恢复了（最亮 {}）", top(&ds[0])));
         }
