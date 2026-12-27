@@ -81,15 +81,15 @@ jobs:
           Start-Sleep 8
           "== 遮着"; $y = Work 60
           Stop-Process -Id $p.Id -Force
-          exit $x + $y
+          exit ($x + $y)
       - if: runner.os == 'macOS' && !cancelled()
         timeout-minutes: 8
         run: |
           swiftc scripts/test/agent_mac.swift -o agent_mac
-          work() { ./agent_mac "$1"; a=$?; (cd browser && node ../scripts/test/agent_browser.mjs); r=$((a + $?)); }
+          work() { r=0; ./agent_mac "$1" || r=1; (cd browser && node ../scripts/test/agent_browser.mjs) || r=$((r + 1)); }
           echo "== 没遮"; work 0; x=$r
           ./probe-target/debug/examples/mask_probe 200 > probe2.txt & p=$!
           sleep 10
           echo "== 遮着"; work 60; y=$r
-          kill $p
+          kill $p || true
           exit $((x + y))
