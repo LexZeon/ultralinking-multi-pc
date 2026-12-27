@@ -58,7 +58,11 @@ fn run() -> bool {
         }
         ms(800);
         p.inject_button(0, false, 700, 540);
-        let r = rx.recv_timeout(Duration::from_secs(8));
+        ms(3000);
+        for w in windows() {
+            println!("info 放下 3 秒后开着的窗口：{w}");
+        }
+        let r = rx.recv_timeout(Duration::from_secs(5));
         ms(2500);
         (ok, r)
     };
@@ -79,6 +83,32 @@ fn run() -> bool {
     check(ok && r == Ok(true), format!("副本放进文件夹：放下了（{r:?}）"));
     check(list().len() == 2, format!("副本放进文件夹：多出一份，说明上面那次真的放在了文件夹里 {:?}", list()));
     bad
+}
+
+/// 看得见的窗口和里面的字（弹了对话框就看得出来）
+#[cfg(windows)]
+fn windows() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> i32 {
+        let v = &mut *(l as *mut Vec<String>);
+        if IsWindowVisible(h) != 0 {
+            let (mut c, mut t) = ([0u16; 128], [0u16; 256]);
+            let (n, m) = (GetClassNameW(h, c.as_mut_ptr(), 128).max(0) as usize, GetWindowTextW(h, t.as_mut_ptr(), 256).max(0) as usize);
+            if m > 0 {
+                v.push(format!("{} {}", String::from_utf16_lossy(&c[..n]), String::from_utf16_lossy(&t[..m])));
+            }
+        }
+        1
+    }
+    let mut v: Vec<String> = Vec::new();
+    unsafe { EnumWindows(Some(each), &mut v as *mut _ as LPARAM) };
+    v
+}
+
+#[cfg(target_os = "macos")]
+fn windows() -> Vec<String> {
+    vec![]
 }
 
 #[cfg(windows)]
