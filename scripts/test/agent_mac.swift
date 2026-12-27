@@ -5,6 +5,9 @@ import Carbon
 
 let hold = Double(CommandLine.arguments.dropFirst().first ?? "0") ?? 0
 var bad: Int32 = 0
+setvbuf(stdout, nil, _IOLBF, 0)
+// 卡住也要有个结果
+DispatchQueue.global().asyncAfter(deadline: .now() + hold + 60) { print("FAIL 一分钟还没做完"); exit(99) }
 func check(_ ok: Bool, _ what: String) {
     print("\(ok ? "ok  " : "FAIL") \(what)")
     if !ok { bad += 1 }
@@ -51,8 +54,13 @@ func mouse(_ t: CGEventType, _ p: CGPoint) { CGEvent(mouseEventSource: src, mous
 func click(_ v: NSView) {
     let p = at(v)
     mouse(.mouseMoved, p); pump(0.1)
-    mouse(.leftMouseDown, p); pump(0.05)
-    mouse(.leftMouseUp, p); pump(0.6)
+    // 按下后按钮自己等着松开，主线程停在里面：按下和松开从别的线程发
+    DispatchQueue.global().async {
+        mouse(.leftMouseDown, p)
+        usleep(60_000)
+        mouse(.leftMouseUp, p)
+    }
+    pump(0.8)
 }
 func key(_ k: Int, _ f: CGEventFlags = []) {
     for d in [true, false] {
