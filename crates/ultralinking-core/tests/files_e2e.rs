@@ -253,3 +253,46 @@ async fn cancelling_after_letting_go_releases_the_button_and_closes_the_progress
     assert!(dropped(&b).is_none(), "取消了就不能放下去");
     clean([&a, &b]);
 }
+
+/// 拖出去、马上又拖回来、再放下：等于在本机拖了一下，放下的是原文件（不是副本），而且按本机拖放处理（不只许复制）；
+/// 中途那台什么都没落下，左键也放开了，再拖一次照样认得
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_dragged_out_and_back_is_the_original_again() {
+    let a = node("A", tmpdir("backa"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir("backb"), vec![disp("1", 1512, 982, 0, 0, 1.0)], "macos").await;
+    let bid = b.h.status().id;
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+    until("排列同步", || b.h.layout().is_some_and(|l| l["devices"].as_array().is_some_and(|d| d.len() == 2))).await;
+    let f = a.dir.join("note.txt");
+    std::fs::write(&f, b"hello").unwrap();
+    let hub = a.v.hub().unwrap();
+    for round in 0..3 {
+        a.v.clear_log();
+        b.v.clear_log();
+        hub.on_button(0, true);
+        *a.v.dragging.lock().unwrap() = Some(vec![f.clone()]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        until("去 B", || {
+            hub.on_motion(1919, 500, 4.0, 0.0);
+            hub.grabbed()
+        })
+        .await;
+        until("B 按下了左键", || b.v.log().contains(&Injected::Button { b: 0, down: true })).await;
+        until("回 A", || {
+            hub.on_motion(0, 0, -400.0, 0.0);
+            !hub.grabbed()
+        })
+        .await;
+        until("B 放开了左键", || b.v.log().contains(&Injected::Button { b: 0, down: false })).await;
+        assert!(dropped(&b).is_none(), "第 {round} 次：B 那边不该落下东西");
+        until("A 又拖着它", || a.v.log().contains(&Injected::Button { b: 0, down: true })).await;
+        assert!(a.v.native_drag.load(std::sync::atomic::Ordering::SeqCst), "本机自己的文件按本机拖放处理");
+        // 真鼠标松开：先被拦下，由引擎放
+        hub.on_button(0, false);
+        until("A 放下了", || dropped(&a).is_some()).await;
+        assert_eq!(dropped(&a).unwrap().0, vec![f.clone()], "放下的是原文件");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    clean([&a, &b]);
+}

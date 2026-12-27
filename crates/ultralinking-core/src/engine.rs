@@ -2622,6 +2622,7 @@ impl Engine {
         // 自更新：每 5 秒看一眼（报「起来了」、该不该看 GitHub、下好的能不能装）
         if n.is_multiple_of(20) {
             self.update_tick();
+            self.files_tick();
         }
         let now = Instant::now();
         if n.is_multiple_of(4) {

@@ -219,6 +219,13 @@ impl Default for Win {
     }
 }
 
+/// 桌面坐标 → SendInput 的绝对坐标（整个虚拟桌面 0..65535）
+fn virtual_abs(x: i32, y: i32) -> (i32, i32) {
+    let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+    let (vw, vh) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2)) };
+    (((x - vx) as f64 * 65535.0 / (vw - 1) as f64).round() as i32, ((y - vy) as f64 * 65535.0 / (vh - 1) as f64).round() as i32)
+}
+
 unsafe extern "system" fn enum_monitor(h: HMONITOR, _dc: HDC, _r: *mut RECT, data: LPARAM) -> BOOL {
     let out = &mut *(data as *mut Vec<(HMONITOR, MONITORINFOEXW)>);
     let mut mi: MONITORINFOEXW = std::mem::zeroed();
@@ -549,8 +556,31 @@ impl Platform for Win {
         }
     }
 
-    fn drag_source(&self, paths: Vec<std::path::PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
-        super::drag_win::source(paths, x, y, done)
+    fn drag_source(&self, paths: Vec<std::path::PathBuf>, x: i32, y: i32, native: bool, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+        super::drag_win::source(paths, x, y, native, done)
+    }
+
+    fn drag_press(&self, x: i32, y: i32) {
+        // 移动和按下放在同一个事件里：中间插不进真鼠标的移动，一定按在小窗口上
+        let (ax, ay) = virtual_abs(x, y);
+        self.send(&[self.mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_LEFTDOWN)]);
+    }
+
+    fn drag_cancel(&self) {
+        let (x, y) = cursor_pos();
+        if super::drag_win::stop_waiting() {
+            // 还没开始：小窗口收掉就行
+            self.inject_button(0, false, x, y);
+            return;
+        }
+        // 已经开始：在挡板上放开，不会落进别的程序；挡板没接到就按 Esc 取消，再放开
+        if matches!(self.drag_probe(), super::DragProbe::None) {
+            let none = HashSet::new();
+            self.inject_key(keymap::ESC, true, &none);
+            self.inject_key(keymap::ESC, false, &none);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            self.inject_button(0, false, x, y);
+        }
     }
 
     fn ungrab(&self, warp: Option<(i32, i32)>) {
@@ -571,10 +601,7 @@ impl Platform for Win {
             self.send(&[self.mouse(dx, dy, 0, MOUSEEVENTF_MOVE)]);
             return;
         }
-        let (vx, vy) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
-        let (vw, vh) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2)) };
-        let nx = ((x - vx) as f64 * 65535.0 / (vw - 1) as f64).round() as i32;
-        let ny = ((y - vy) as f64 * 65535.0 / (vh - 1) as f64).round() as i32;
+        let (nx, ny) = virtual_abs(x, y);
         self.send(&[self.mouse(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
     }
 
