@@ -39,17 +39,17 @@ fn run() -> bool {
         bad |= !ok;
     };
     // 从 (60, 400) 发起，返回「结束了」的通知
-    let start = |native: bool| {
+    let start = |file: &std::path::Path, native: bool| {
         let (x, y) = (60, 400);
         p.inject_move(x, y, 0, 0, 0);
         ms(200);
         let (tx, rx) = mpsc::channel();
-        let ok = p.drag_source(vec![file.clone()], x, y, native, Box::new(move |d| { let _ = tx.send(d); }));
+        let ok = p.drag_source(vec![file.to_path_buf()], x, y, native, Box::new(move |d| { let _ = tx.send(d); }));
         p.drag_press(x, y);
         (ok, rx)
     };
-    let drop_in_folder = |native: bool| {
-        let (ok, rx) = start(native);
+    let drop_in_folder = |file: &std::path::Path, native: bool| {
+        let (ok, rx) = start(file, native);
         ms(400);
         for i in 0..=20 {
             let (x, y) = (60 + i * 32, 400 + i * 7);
@@ -63,11 +63,12 @@ fn run() -> bool {
             println!("info 放下 3 秒后开着的窗口：{w}");
         }
         let r = rx.recv_timeout(Duration::from_secs(5));
+        println!("info {}", std::mem::take(&mut *input::DRAG_NOTE.lock().unwrap()));
         ms(2500);
         (ok, r)
     };
     for (what, wait) in [("刚按下就取消", 0), ("等 20 毫秒取消", 20), ("开始之后取消", 600), ("刚按下就取消（再来一次）", 0)] {
-        let (ok, rx) = start(true);
+        let (ok, rx) = start(&file, true);
         ms(wait);
         p.drag_cancel();
         let r = rx.recv_timeout(Duration::from_secs(3));
@@ -76,12 +77,19 @@ fn run() -> bool {
         check(!left_down(&*p), format!("{what}：左键放开了"));
         check(list() == ["note.txt"], format!("{what}：文件夹没变 {:?}", list()));
     }
-    let (ok, r) = drop_in_folder(true);
+    let (ok, r) = drop_in_folder(&file, true);
     check(ok && r.is_ok(), format!("本机原文件放回原文件夹：拖放结束了（{r:?}）"));
     check(list() == ["note.txt"], format!("本机原文件放回原文件夹：没有多出一份 {:?}", list()));
-    let (ok, r) = drop_in_folder(false);
+    let (ok, r) = drop_in_folder(&file, false);
     check(ok && r == Ok(true), format!("副本放进文件夹：放下了（{r:?}）"));
     check(list().len() == 2, format!("副本放进文件夹：多出一份，说明上面那次真的放在了文件夹里 {:?}", list()));
+    let other = dir.with_file_name("dragtest-other");
+    std::fs::create_dir_all(&other).unwrap();
+    let moved = other.join("moved.txt");
+    std::fs::write(&moved, b"moved").unwrap();
+    let (ok, r) = drop_in_folder(&moved, true);
+    check(ok && r == Ok(true), format!("本机别的文件夹里的文件放进来：放下了（{r:?}）"));
+    check(dir.join("moved.txt").exists() && !moved.exists(), format!("本机别的文件夹里的文件放进来：是移动，和平常一样 {:?}", list()));
     bad
 }
 

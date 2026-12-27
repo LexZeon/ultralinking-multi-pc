@@ -6,18 +6,21 @@
 //! - 发起（drag_source）：在光标下放一个小窗口，左键按在它上面时用 SHDoDragDrop 发起一次真正的系统拖放，
 //!   拖着收件夹里的文件（收来的副本只许复制，本机自己的原文件和本机直接拖一样）。松手落在哪、交给哪个程序，全由系统决定。
 
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
-use windows::core::{implement, Ref, Result as WinResult, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINTL, WPARAM};
-use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+use windows::core::{implement, Ref, Result as WinResult, BOOL, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK, COLORREF, HWND, LPARAM, LRESULT, POINTL, WPARAM};
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Com::{CoTaskMemFree, IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{IDropSource, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
-use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::Ole::{IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::{BHID_DataObject, DragQueryFileW, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, HDROP};
+use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, BHID_DataObject, CFSTR_DROPDESCRIPTION, DROPDESCRIPTION, SIGDN_NORMALDISPLAY, DragQueryFileW, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, ShowWindow, TranslateMessage,
     LWA_ALPHA, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_LBUTTONDOWN, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -169,7 +172,69 @@ pub fn probe(x: i32, y: i32, nudge: &dyn Fn(), release: &dyn Fn()) -> Option<Vec
 /// 正等着左键按下来的那个小窗口的线程（0 = 没有）。拿到它的一方说了算：要么开始拖放，要么收掉
 static WAITING: AtomicU32 = AtomicU32::new(0);
 
+/// 拖着本机原文件时用的拖放来源：放回文件本来就在的文件夹 = 没动，直接取消。
+/// 不拦的话资源管理器会真的去「移动」，然后弹框说来源和目标是同一个文件
+/// （在资源管理器里自己拖时不会弹，因为它认得是从这个窗口拖起来的）
+#[implement(IDropSource)]
+struct HomeAware {
+    data: IDataObject,
+    /// 文件所在文件夹显示的名字（「桌面」这类和真实文件夹名不同）
+    home: String,
+    effect: Cell<DROPEFFECT>,
+}
+
+impl IDropSource_Impl for HomeAware_Impl {
+    fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if esc.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.contains(MK_LBUTTON) {
+            return S_OK;
+        }
+        let onto = drop_folder(&self.data);
+        super::drag_note(format!("winSource: released over {onto:?}, effect {:?}, home {}", self.effect.get(), self.home));
+        if self.effect.get().contains(DROPEFFECT_MOVE) && onto.is_some_and(|n| n == self.home) {
+            return DRAGDROP_S_CANCEL;
+        }
+        DRAGDROP_S_DROP
+    }
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        self.effect.set(effect);
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// 光标下的程序说会放进哪个文件夹（拖着时光标旁「移动到 …」里的那个名字）
+fn drop_folder(data: &IDataObject) -> Option<String> {
+    unsafe {
+        let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let mut med = data.GetData(&fmt).ok()?;
+        let p = GlobalLock(med.u.hGlobal) as *const DROPDESCRIPTION;
+        let name = (!p.is_null()).then(|| {
+            let d = std::ptr::read_unaligned(p);
+            let s = d.szInsert;
+            String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())])
+        });
+        let _ = GlobalUnlock(med.u.hGlobal);
+        ReleaseStgMedium(&mut med);
+        name.filter(|n| !n.is_empty())
+    }
+}
+
+/// 这个文件夹在资源管理器里显示的名字
+fn shown_name(dir: &Path) -> Option<String> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(&dir.to_string_lossy()).as_ptr()), None).ok()?;
+        let s = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let name = s.to_string().ok();
+        CoTaskMemFree(Some(s.0 as *const _));
+        name
+    }
+}
+
 struct SourceState {
+    /// 拖的是本机原文件时：它们所在文件夹显示的名字
+    home: Option<String>,
     data: IDataObject,
     native: bool,
     done: Option<Box<dyn FnOnce(bool) + Send>>,
@@ -195,9 +260,11 @@ unsafe extern "system" fn source_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
                 return LRESULT(0);
             }
             let effects = if st.native { DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK } else { DROPEFFECT_COPY };
-            let r = SHDoDragDrop(Some(h), &st.data, None::<&IDropSource>, effects);
+            let from: Option<IDropSource> = st.home.take().map(|home| HomeAware { data: st.data.clone(), home, effect: Cell::new(DROPEFFECT_NONE) }.into());
+            let r = SHDoDragDrop(Some(h), &st.data, from.as_ref(), effects);
             let dropped = matches!(r, Ok(e) if e != DROPEFFECT_NONE);
-            super::drag_note(format!("winSource: drag finished {r:?}"));
+            let seen = std::mem::take(&mut *super::DRAG_NOTE.lock().unwrap());
+            super::drag_note(format!("{seen}; winSource: drag finished {r:?}"));
             if let Some(done) = st.done.take() {
                 done(dropped);
             }
@@ -252,8 +319,9 @@ pub fn source(paths: Vec<PathBuf>, x: i32, y: i32, native: bool, done: Box<dyn F
             OleUninitialize();
             return;
         };
+        let home = paths.first().and_then(|p| p.parent()).filter(|_| native).and_then(shown_name);
         let cb = d2.lock().unwrap().take();
-        SOURCE.with(|s| *s.borrow_mut() = Some(SourceState { data, native, done: cb }));
+        SOURCE.with(|s| *s.borrow_mut() = Some(SourceState { home, data, native, done: cb }));
         // 左键一直没按下来（被别的窗口挡了）：5 秒后收掉
         SetTimer(Some(h), 1, 5000, None);
         let me = GetCurrentThreadId();

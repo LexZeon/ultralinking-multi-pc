@@ -100,6 +100,9 @@ impl Engine {
 
     fn incoming_notice(&mut self, state: State, reason: &str) {
         let Some(inc) = &self.files.incoming else { return };
+        if inc.offer.src == self.me.id && inc.overview.is_none() {
+            return; // 本机自己的文件拖回来了：没有在收什么，和平常拖文件一样不提示
+        }
         let (id, src, l, done, total) = (inc.offer.id, inc.offer.src.clone(), label(&inc.offer), inc.done, inc.offer.total());
         self.xfer_notice(id, &src, l, done, total, state, true, reason);
     }
@@ -178,7 +181,7 @@ impl Engine {
             self.hub.set_hold_up(false);
         }
         let (id, src, total) = (inc.offer.id, inc.offer.src.clone(), inc.offer.total());
-        if !self.xfer_closed(id) {
+        if !self.xfer_closed(id) && (src != self.me.id || inc.overview.is_some()) {
             self.xfer_notice(id, &src, label(&inc.offer), inc.done, total, State::Cancelled, true, "gone");
             if let Some((by, _, _)) = inc.overview.as_ref().filter(|(by, _, _)| *by != self.me.id) {
                 self.send(by, Msg::XferState { id, done: inc.done, total, state: State::Cancelled as u8, reason: String::new() });
