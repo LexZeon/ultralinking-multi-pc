@@ -1,5 +1,5 @@
 // 像 AI 助手那样在这台 Mac 上干活：开自己的窗口、点击、打字、滚轮、截图。遮罩开着和没开各跑一遍，结果应该一样。
-// 用法：swiftc scripts/test/agent_mac.swift -o agent_mac && ./agent_mac [等几秒，看窗口位置和分辨率变没变]
+// 用法：swiftc scripts/test/agent_mac.swift -o agent_mac && ./agent_mac [等几秒，看窗口位置和分辨率变没变] [masked：这一遍应该遮着]
 import AppKit
 import Carbon
 
@@ -78,7 +78,8 @@ func layout() -> String { "\(win.frame) \(NSScreen.screens.map { "\($0.frame)" }
 
 var gamma = [CGGammaValue](repeating: 9, count: 256), g2 = gamma, g3 = gamma, n: UInt32 = 0
 CGGetDisplayTransferByTable(CGMainDisplayID(), 256, &gamma, &g2, &g3, &n)
-print("info 遮罩：\((gamma.prefix(Int(n)).max() ?? 1) < 0.001 ? "在" : "不在")")
+let dark = (gamma.prefix(Int(n)).max() ?? 1) < 0.001
+check(dark == CommandLine.arguments.contains("masked"), "遮罩\(dark ? "在" : "不在")")
 click(btn); click(btn)
 check(probe.clicks == 2, "点两下按钮，收到 \(probe.clicks) 下")
 click(box)

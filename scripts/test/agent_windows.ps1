@@ -1,7 +1,7 @@
 ﻿# 像 AI 助手那样在这台 Windows 上干活：开自己的窗口、按坐标找窗口和控件、点击、打字、滚轮、快捷键、截图。
 # 遮罩开着和没开各跑一遍，结果应该一样。只碰自己开的窗口，结束时把光标放回原处。
-# 用法：powershell -File scripts/test/agent_windows.ps1 [-Hold 秒]（Hold：中间等一段，看窗口位置、分辨率、焦点变没变）
-param([int]$Hold = 0)
+# 用法：powershell -File scripts/test/agent_windows.ps1 [-Masked] [-Hold 秒]（Masked：这一遍应该遮着；Hold：中间等一段，看窗口位置、分辨率、焦点变没变）
+param([int]$Hold = 0, [switch]$Masked)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase
@@ -25,7 +25,7 @@ function Check($ok, $what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $scr
 function Pump($ms) { $t = [Diagnostics.Stopwatch]::StartNew(); while ($t.ElapsedMilliseconds -lt $ms) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 5 } }
 function Center($c) { $r = $c.RectangleToScreen($c.ClientRectangle); New-Object U+P -Property @{ X = $r.X + [int]($r.Width / 2); Y = $r.Y + [int]($r.Height / 2) } }
 function Click($c) { $p = Center $c; [void][U]::SetCursorPos($p.X, $p.Y); Pump 60; [U]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Pump 40; [U]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Pump 150 }
-function Key([byte[]]$ks) { foreach ($k in $ks) { [U]::keybd_event($k, 0, 0, [UIntPtr]::Zero) }; Pump 20; [array]::Reverse($ks); foreach ($k in $ks) { [U]::keybd_event($k, 0, 2, [UIntPtr]::Zero) }; Pump 30 }
+function Key([byte[]]$ks) { foreach ($k in $ks) { [U]::keybd_event($k, 0, [int]($k -eq 0x24), [UIntPtr]::Zero) }; Pump 20; [array]::Reverse($ks); foreach ($k in $ks) { [U]::keybd_event($k, 0, (2 + ($k -eq 0x24)), [UIntPtr]::Zero) }; Pump 30 }
 function Shot($c) {
   $r = $c.RectangleToScreen($c.ClientRectangle)
   $b = New-Object Drawing.Bitmap $r.Width, $r.Height
@@ -34,8 +34,8 @@ function Shot($c) {
 }
 
 $old = [Windows.Forms.Cursor]::Position
-$mask = [U]::FindWindow('UltraLinkingMask', $null) -ne [IntPtr]::Zero
-"info 遮罩窗口：$(if ($mask) { '在' } else { '不在' })"
+$mask = [U]::FindWindow('UltraLinkingMask', [NullString]::Value) -ne [IntPtr]::Zero
+Check ($mask -eq [bool]$Masked) "遮罩窗口$(if ($mask) { '在' } else { '不在' })"
 $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $f = New-Object Windows.Forms.Form -Property @{ Text = 'UltraLinking agent test'; StartPosition = 'Manual'; Location = (New-Object Drawing.Point ($wa.X + 80), ($wa.Y + 80)); ClientSize = (New-Object Drawing.Size 520, 320); BackColor = [Drawing.Color]::FromArgb(0, 200, 0) }
 $btn = New-Object Windows.Forms.Button -Property @{ Text = 'go'; Name = 'go'; Bounds = (New-Object Drawing.Rectangle 200, 60, 120, 50) }
@@ -58,8 +58,8 @@ try {
   Check ([U]::GetForegroundWindow() -eq $f.Handle) '点过之后测试窗口在前台、有焦点'
   foreach ($k in [Text.Encoding]::ASCII.GetBytes('HELLO123')) { Key @($k) }
   Check ($box.Text -eq 'hello123' -or $box.Text -eq 'HELLO123') "打字：$($box.Text)"
-  Key @(0x11, 0x41); Key @(0x11, 0x58); Pump 100
-  Check ($box.Text -eq '') '快捷键 Ctrl+A、Ctrl+X'
+  Key @(0x10, 0x24); Key @(0x11, 0x58); Pump 100
+  Check ($box.Text -eq '') '快捷键 Shift+Home、Ctrl+X'
   Key @(0x10, 0x1B)
   Check ($script:escs -eq 1) '程序合成的 Shift+Esc 照常给到程序'
   $p = Center $btn; [void][U]::SetCursorPos($p.X, $p.Y + 200); Pump 60; [U]::mouse_event(0x800, 0, 0, 120, [UIntPtr]::Zero); Pump 150
@@ -78,7 +78,7 @@ try {
     $n = $script:clicks; Click $btn
     Check ($script:clicks -eq $n + 1) "$Hold 秒后还点得动"
   }
-  Check ($mask -eq ([U]::FindWindow('UltraLinkingMask', $null) -ne [IntPtr]::Zero)) '遮罩状态中途没变'
+  Check ($mask -eq ([U]::FindWindow('UltraLinkingMask', [NullString]::Value) -ne [IntPtr]::Zero)) '遮罩状态中途没变'
 } finally {
   $f.Close(); [Windows.Forms.Cursor]::Position = $old
 }

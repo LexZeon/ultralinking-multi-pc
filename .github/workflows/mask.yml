@@ -71,25 +71,25 @@ jobs:
         timeout-minutes: 6
         shell: pwsh
         run: |
-          function Work($hold) {
-            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test/agent_windows.ps1 -Hold $hold | Out-Host; $a = $LASTEXITCODE
+          function Work([string[]]$opt) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test/agent_windows.ps1 @opt | Out-Host; $a = $LASTEXITCODE
             Push-Location browser; node ../scripts/test/agent_browser.mjs | Out-Host; $b = $LASTEXITCODE; Pop-Location
             $a + $b
           }
-          "== 没遮"; $x = Work 0
+          "== 没遮"; $x = Work @()
           $p = Start-Process ./probe-target/debug/examples/mask_probe.exe -ArgumentList 200 -PassThru -RedirectStandardOutput probe2.txt
           Start-Sleep 8
-          "== 遮着"; $y = Work 60
+          "== 遮着"; $y = Work '-Masked', '-Hold', '60'
           Stop-Process -Id $p.Id -Force
           exit ($x + $y)
       - if: runner.os == 'macOS' && !cancelled()
         timeout-minutes: 8
         run: |
           swiftc scripts/test/agent_mac.swift -o agent_mac
-          work() { r=0; ./agent_mac "$1" || r=1; (cd browser && node ../scripts/test/agent_browser.mjs) || r=$((r + 1)); }
+          work() { r=0; ./agent_mac "$@" || r=1; (cd browser && node ../scripts/test/agent_browser.mjs) || r=$((r + 1)); }
           echo "== 没遮"; work 0; x=$r
           ./probe-target/debug/examples/mask_probe 200 > probe2.txt & p=$!
           sleep 10
-          echo "== 遮着"; work 60; y=$r
+          echo "== 遮着"; work 60 masked; y=$r
           kill $p || true
           exit $((x + y))
