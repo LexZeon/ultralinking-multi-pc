@@ -88,7 +88,8 @@ fn run() -> bool {
     let moved = other.join("moved.txt");
     std::fs::write(&moved, b"moved").unwrap();
     let (ok, r) = drop_in_folder(&moved, true);
-    check(ok && r == Ok(true), format!("本机别的文件夹里的文件放进来：放下了（{r:?}）"));
+    // 移动由资源管理器自己做完时，系统报的结果是「无」，看不出放没放下；看文件
+    check(ok && r.is_ok(), format!("本机别的文件夹里的文件放进来：拖放结束了（{r:?}）"));
     check(dir.join("moved.txt").exists() && !moved.exists(), format!("本机别的文件夹里的文件放进来：是移动，和平常一样 {:?}", list()));
     bad
 }

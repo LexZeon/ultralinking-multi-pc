@@ -536,7 +536,9 @@ impl Engine {
             let total = inc.offer.total();
             self.send(by, Msg::XferState { id, done: total, total, state: state as u8, reason: String::new() });
         }
-        log::info!("拖放 {id} {}", if dropped { "放下了" } else { "取消了" });
+        let own = self.files.incoming.as_ref().is_some_and(|i| i.offer.src == self.me.id);
+        // 本机原文件被「移动」走时，Windows 报的也是「没放下」，分不清，只说结束了
+        log::info!("拖放 {id} {}", if dropped { "放下了" } else if own { "结束了" } else { "取消了" });
         self.incoming_notice(state, "");
         self.drop_incoming();
     }
