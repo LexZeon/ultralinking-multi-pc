@@ -165,3 +165,91 @@ async fn drag_a_file_across_the_edge_and_onto_the_overview() {
     let r = a.h.drop_files("B", "1", 0.1, 0.1, vec![files.join("nope.txt")]).await.unwrap();
     assert_eq!(r["ok"], false);
 }
+
+use ultralinking_core::files::State;
+
+/// 最近一次「正在接收」的提示
+fn last_incoming(n: &Node) -> Option<(State, String)> {
+    n.notes.lock().unwrap().iter().rev().find_map(|n| match n {
+        Notice::Transfer { state, reason, incoming: true, .. } => Some((*state, reason.clone())),
+        _ => None,
+    })
+}
+
+fn ended(n: &Node) -> bool {
+    last_incoming(n).is_some_and(|(s, _)| matches!(s, State::Dropped | State::Cancelled | State::Failed))
+}
+
+/// A（插着鼠标）把一个大文件拖过右边到 B，传到一半（还没传完）
+async fn half_way(tag: &str) -> (Node, Node) {
+    let a = node("A", tmpdir(&format!("{tag}a")), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node_os("B", tmpdir(&format!("{tag}b")), vec![disp("1", 1512, 982, 0, 0, 1.0)], "macos").await;
+    let bid = b.h.status().id;
+    pair(&a, &b).await;
+    until("A 连上 B", || online(&a, &bid)).await;
+    until("排列同步", || b.h.layout().is_some_and(|l| l["devices"].as_array().is_some_and(|d| d.len() == 2))).await;
+    let f = a.dir.join("big.bin");
+    std::fs::File::create(&f).unwrap().set_len(4 << 30).unwrap(); // 稀疏文件，不占盘；大到测试期间传不完
+    let hub = a.v.hub().expect("A 的钩子");
+    hub.on_button(0, true);
+    *a.v.dragging.lock().unwrap() = Some(vec![f]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("A 的边生效", || {
+        hub.on_motion(1919, 500, 4.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 开始收", || matches!(last_incoming(&b), Some((State::Receiving, _)))).await;
+    until("B 按下了左键", || b.v.log().contains(&Injected::Button { b: 0, down: true })).await;
+    (a, b)
+}
+
+fn clean(nodes: [&Node; 2]) {
+    for n in nodes {
+        n.h.shutdown();
+        let _ = std::fs::remove_dir_all(&n.dir);
+    }
+}
+
+/// 传到一半又把文件拖走：B 的进度提示要收掉（以前停在「正在接收 0 B」一直不走）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dragging_the_file_away_again_closes_the_progress() {
+    let (a, b) = half_way("away").await;
+    let hub = a.v.hub().unwrap();
+    until("拖回了 A", || {
+        hub.on_motion(0, 0, -400.0, 0.0);
+        !hub.grabbed()
+    })
+    .await;
+    until("B 的提示收掉了", || ended(&b)).await;
+    assert_eq!(last_incoming(&b).unwrap(), (State::Cancelled, "gone".into()));
+    clean([&a, &b]);
+}
+
+/// 传到一半来源那台没了（崩溃、关机）：不把半截文件放下去，提示说清楚并结束
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_the_source_mid_way_ends_the_drag_without_dropping() {
+    let (a, b) = half_way("lost").await;
+    // 连接突然断掉，来不及说「放开了」（正常退出会先说）
+    b.h.test_drop_main(&a.h.status().id);
+    until("B 知道断了", || ended(&b)).await;
+    assert_eq!(last_incoming(&b).unwrap(), (State::Failed, "offline".into()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(dropped(&b).is_none(), "半截文件不能放下去");
+    assert_eq!(last_incoming(&b).unwrap().0, State::Failed);
+    clean([&a, &b]);
+}
+
+/// 界面 / 命令行取消：左键放开、提示结束
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_after_letting_go_releases_the_button_and_closes_the_progress() {
+    let (a, b) = half_way("cancel").await;
+    a.v.hub().unwrap().on_button(0, false);
+    until("B 等着放下", || last_incoming(&b).is_some_and(|(s, r)| s == State::Receiving && r == "waitDrop")).await;
+    let id = b.notes.lock().unwrap().iter().find_map(|n| if let Notice::Transfer { id, .. } = n { Some(*id) } else { None }).unwrap();
+    b.h.cancel_transfer(id);
+    until("提示结束", || last_incoming(&b).is_some_and(|(s, _)| s == State::Cancelled)).await;
+    until("左键放开", || b.v.log().contains(&Injected::Button { b: 0, down: false })).await;
+    assert!(dropped(&b).is_none(), "取消了就不能放下去");
+    clean([&a, &b]);
+}

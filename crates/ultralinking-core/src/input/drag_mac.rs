@@ -192,7 +192,17 @@ define_class!(
                 items.push(item);
             }
             let arr = NSArray::from_retained_slice(&items);
-            let _ = self.beginDraggingSessionWithItems_event_source(&arr, event, ProtocolObject::from_ref(self));
+            // 系统可能不肯开始（按下后左键马上又松开了，比如光标刚进来就被推走），这时返回空。
+            // 绑定库把空当成不可能、直接 panic，整个软件就退出了；所以自己发消息，空就当这次拖放取消
+            let source: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(self);
+            let session: Option<Retained<NSDraggingSession>> = unsafe { msg_send![self, beginDraggingSessionWithItems: &*arr, event: event, source: source] };
+            if session.is_none() {
+                log::warn!("系统没有开始拖放（左键已经松开了？），当作取消");
+                super::drag_note("macSource: system refused to start the drag");
+                // 等这次事件处理完再收窗口（收的就是正在处理事件的这个）
+                let gen = self.ivars().gen;
+                dispatch2::DispatchQueue::main().exec_async(move || finish(gen));
+            }
             // 窗口别挡在光标下面（拖放开始后它就没用了）
             if let Some(w) = self.window() {
                 w.orderOut(None);

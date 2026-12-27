@@ -64,10 +64,22 @@ impl State {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Offered {
     paths: Vec<PathBuf>,
     items: Vec<FileItem>,
-    at: Instant,
+    /// 登记的时刻（Unix 毫秒）
+    at: u64,
+}
+
+impl Offered {
+    fn fresh(&self) -> bool {
+        now_ms().saturating_sub(self.at) < OFFER_TTL.as_millis() as u64
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// 本机登记出去的拖放，和数据连接共用
@@ -79,11 +91,59 @@ pub struct Registry {
     pub sent: AtomicU64,
     /// 正卡在系统授权框上的文件（不重复开线程去等）
     opening: Arc<Mutex<HashSet<PathBuf>>>,
+    /// 登记的清单存在这里：传到一半软件重启了（更新、崩溃），对方重连后还能接着取
+    file: Option<PathBuf>,
+    /// 上次有电脑来取文件的时刻（Unix 毫秒）
+    active: AtomicU64,
 }
+
+/// 清单里存盘的最多几份、一份最多几项（拖一个大文件夹时不值得每次写几 MB）
+const KEEP_OFFERS: usize = 8;
+const KEEP_ITEMS: usize = 2_000;
 
 impl Registry {
     pub fn new() -> Arc<Registry> {
-        Arc::new(Registry { offers: Mutex::new(HashMap::new()), trusted: RwLock::new(HashSet::new()), sent: AtomicU64::new(0), opening: Arc::new(Mutex::new(HashSet::new())) })
+        Self::with(None)
+    }
+
+    /// 接着用上次运行登记的清单
+    pub fn open(dir: &Path) -> Arc<Registry> {
+        Self::with(Some(dir.join("offers.json")))
+    }
+
+    fn with(file: Option<PathBuf>) -> Arc<Registry> {
+        let mut offers: HashMap<u64, Offered> = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        offers.retain(|_, v| v.fresh());
+        Arc::new(Registry {
+            offers: Mutex::new(offers),
+            trusted: RwLock::new(HashSet::new()),
+            sent: AtomicU64::new(0),
+            opening: Arc::new(Mutex::new(HashSet::new())),
+            file,
+            active: AtomicU64::new(0),
+        })
+    }
+
+    /// 最近几秒有电脑正从本机取文件（这时别重启安装更新）
+    pub fn sending(&self) -> bool {
+        now_ms().saturating_sub(self.active.load(Ordering::Relaxed)) < 10_000
+    }
+
+    fn touch(&self) {
+        self.active.store(now_ms(), Ordering::Relaxed);
+    }
+
+    fn save(&self, offers: &HashMap<u64, Offered>) {
+        let Some(f) = &self.file else { return };
+        let mut v: Vec<_> = offers.iter().filter(|(_, o)| o.items.len() <= KEEP_ITEMS).collect();
+        v.sort_by_key(|(_, o)| std::cmp::Reverse(o.at));
+        v.truncate(KEEP_OFFERS);
+        let keep: HashMap<_, _> = v.into_iter().collect();
+        let tmp = f.with_extension("tmp");
+        let done = serde_json::to_vec(&keep).ok().and_then(|b| std::fs::write(&tmp, b).ok()).and_then(|_| std::fs::rename(&tmp, f).ok());
+        if done.is_none() {
+            log::warn!("拖放清单没存下来（软件重启后这次拖放接不上）");
+        }
     }
 
     pub fn set_trusted(&self, ids: impl IntoIterator<Item = String>) {
@@ -108,8 +168,9 @@ impl Registry {
         preflight(&paths);
         let id = rand_u64();
         let mut o = self.offers.lock().unwrap();
-        o.retain(|_, v| v.at.elapsed() < OFFER_TTL);
-        o.insert(id, Offered { paths, items: items.clone(), at: Instant::now() });
+        o.retain(|_, v| v.fresh());
+        o.insert(id, Offered { paths, items: items.clone(), at: now_ms() });
+        self.save(&o);
         Ok(DragOffer { id, src: me.to_string(), port: 0, items })
     }
 
@@ -220,6 +281,7 @@ pub async fn serve(reg: Arc<Registry>, peer: String, mut r: net::LinkReader, mut
             },
         };
         let Msg::FileGet { id, idx, offset } = m else { return };
+        reg.touch();
         let Some((path, item)) = reg.lookup(id, idx) else {
             let _ = w.send(&Msg::FileErr { reason: "notFound".into() }).await;
             return;
@@ -308,6 +370,7 @@ async fn send_file(reg: &Registry, w: &mut net::LinkWriter, path: &Path, item: &
         let n = chunk.len() as u64;
         w.send(&Msg::FileData(chunk)).await?;
         reg.sent.fetch_add(n, Ordering::Relaxed);
+        reg.touch();
     }
     Ok(())
 }
@@ -332,6 +395,7 @@ pub struct Download {
 }
 
 impl Download {
+    /// 停下来。任务当场中止，不会再报进度：要不要收尾、通知界面由调用的一方负责
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
         self.task.abort();
@@ -675,6 +739,20 @@ mod tests {
         assert!(root.join("Folder/empty.txt").exists());
         // 续传：只发了后 2 MB
         assert_eq!(reg.sent.load(Ordering::Relaxed), 2_000_005);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 传到一半软件重启（更新、崩溃）：登记过的清单还在，对方接着取得到
+    #[test]
+    fn offers_survive_a_restart() {
+        let d = std::env::temp_dir().join(format!("ul-keep-{}", rand_u64()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), b"hello").unwrap();
+        let o = Registry::open(&d).offer("me", &[d.join("a.txt")]).unwrap();
+        let again = Registry::open(&d);
+        let (p, item) = again.lookup(o.id, 0).expect("重启后还认得");
+        assert_eq!((p, item.size), (d.join("a.txt"), 5));
+        assert!(!again.sending());
         let _ = std::fs::remove_dir_all(&d);
     }
 

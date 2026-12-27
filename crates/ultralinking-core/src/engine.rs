@@ -50,7 +50,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -742,7 +742,7 @@ enum Ev {
     /// 取文件的进度
     Xfer(crate::files::Progress),
     /// 本机发起的系统拖放结束了
-    DragEnded { id: u64, dropped: bool },
+    DragEnded { id: u64, turn: u64, dropped: bool },
 }
 
 fn ev_kind(ev: &Ev) -> &'static str {
@@ -1555,7 +1555,7 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         follow: Default::default(),
         lane_logged: None,
         lane_cursor: None,
-        files: files_impl::FilesState::new(),
+        files: files_impl::FilesState::new(&cfg.dir),
         power: Default::default(),
         mask: mask_impl::MaskState::new(&cfg),
         skip: Default::default(),
@@ -2358,7 +2358,7 @@ impl Engine {
             }
             Ev::Down { conn } => self.on_down(conn),
             Ev::Xfer(p) => self.on_xfer(p),
-            Ev::DragEnded { id, dropped } => self.on_drag_ended(id, dropped),
+            Ev::DragEnded { id, turn, dropped } => self.on_drag_ended(id, turn, dropped),
             Ev::Fetched { peer, text } => {
                 if peer.is_empty() {
                     self.agent_clip_text("", text);
@@ -2567,6 +2567,7 @@ impl Engine {
             }
         }
         if self.controlled_by.as_deref() == Some(peer) {
+            self.drag_abort(crate::files::State::Failed, "offline");
             self.injector.release_all();
             self.set_controlled(None, "peerLost");
             self.notify(Notice::ControlledBy { dev: None, name: None });
@@ -2578,6 +2579,7 @@ impl Engine {
             self.hub.set_esc_watch(false);
             self.notify(Notice::ViewEnded { dev: peer.into(), reason: "offline".into() });
         }
+        self.files_lost_peer(peer);
         self.agent_lost_peer(peer);
         self.next_try.insert(peer.into(), (Instant::now(), Duration::from_millis(250)));
         self.refresh_zones();
@@ -3762,7 +3764,7 @@ impl Engine {
                 if self.controlled_by.as_deref() == Some(&peer) {
                     // 人刚离开本机（热键跳走、急停、收回）：最后看一眼剪贴板，刚复制的也带走
                     self.clip_poll_leaving();
-                    self.drag_abort_on_release();
+                    self.drag_abort(crate::files::State::Cancelled, "");
                     self.injector.release_all();
                     self.set_controlled(None, "release");
                     log::info!("{peer} 不再控制本机");
