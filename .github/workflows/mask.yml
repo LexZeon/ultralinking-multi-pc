@@ -3,7 +3,7 @@ name: mask
 on:
   push:
     branches: ["claude/**"]
-    paths: ["crates/ultralinking-core/src/mask*.rs", "crates/ultralinking-core/examples/mask_probe.rs", ".github/workflows/mask.yml"]
+    paths: ["crates/ultralinking-core/src/mask*.rs", "crates/ultralinking-core/examples/mask_probe.rs", "scripts/test/agent_*", ".github/workflows/mask.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,3 +63,33 @@ jobs:
           Get-Content probe.txt
           Stop-Process -Id $p.Id, $w.Id -Force
           exit $r
+      # AI 助手在遮着的屏上照样干活：同一份测试没遮、遮着各跑一遍，都要全过
+      - if: "!cancelled()"
+        shell: bash
+        run: mkdir -p browser && cd browser && npm init -y >/dev/null && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --silent playwright
+      - if: runner.os == 'Windows' && !cancelled()
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          function Work([string[]]$opt) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test/agent_windows.ps1 @opt | Out-Host; $a = $LASTEXITCODE
+            Push-Location browser; node ../scripts/test/agent_browser.mjs | Out-Host; $b = $LASTEXITCODE; Pop-Location
+            $a + $b
+          }
+          "== 没遮"; $x = Work @()
+          $p = Start-Process ./probe-target/debug/examples/mask_probe.exe -ArgumentList 200 -PassThru -RedirectStandardOutput probe2.txt
+          Start-Sleep 8
+          "== 遮着"; $y = Work '-Masked', '-Hold', '60'
+          Stop-Process -Id $p.Id -Force
+          exit ($x + $y)
+      - if: runner.os == 'macOS' && !cancelled()
+        timeout-minutes: 8
+        run: |
+          swiftc scripts/test/agent_mac.swift -o agent_mac
+          work() { r=0; ./agent_mac "$@" || r=1; (cd browser && node ../scripts/test/agent_browser.mjs) || r=$((r + 1)); }
+          echo "== 没遮"; work 0; x=$r
+          ./probe-target/debug/examples/mask_probe 200 > probe2.txt & p=$!
+          sleep 10
+          echo "== 遮着"; work 60 masked; y=$r
+          kill $p || true
+          exit $((x + y))

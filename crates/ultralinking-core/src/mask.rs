@@ -7,7 +7,8 @@
 //!
 //! 两边都是进程一退出（包括崩溃）系统自动收回，不改任何系统设置。
 //! 关遮罩认真键盘的 Shift+Esc：只在有遮罩时才听键盘，别的程序（AI 助手）合成的、别的电脑送来的都不算。
-//! 按键回调里只碰原子变量、往引擎的队列里放一条消息，不写盘、不等锁。
+//! 按下的那一刻遮罩自己的线程就把本机的露出来，不等引擎（引擎忙的时候人不能对着黑屏等）；引擎随后改状态、通知别的电脑。
+//! 按键回调里只碰原子变量、放一条消息，不写盘、不等锁。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -16,6 +17,10 @@ use std::sync::OnceLock;
 static WATCH: AtomicBool = AtomicBool::new(false);
 /// Esc 按下时吞掉了：重复的按下和松开也要吞
 static EATING: AtomicBool = AtomicBool::new(false);
+/// 按了 Shift+Esc 的时刻（0 = 没有）：遮罩线程看到就马上露出来
+static LIFT: AtomicU64 = AtomicU64::new(0);
+/// 遮着时真键盘按了 Esc 却没算数：当时按着的修饰键 + 1（0 = 没有），遮罩线程写进日志
+static MISSED: AtomicU64 = AtomicU64::new(0);
 static ON_KEY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// 按 Esc 时只按着 Shift（没有 Ctrl / Alt / Win）才算；急停 Ctrl+Alt+Esc、任务管理器 Ctrl+Shift+Esc 不受影响。
@@ -32,10 +37,31 @@ fn esc(down: bool, shift_only: bool) -> bool {
         return false;
     }
     EATING.store(true, Ordering::Release);
+    pressed();
+    true
+}
+
+/// 真键盘按了 Shift+Esc
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn pressed() {
+    LIFT.store(now_ms(), Ordering::Release);
+    #[cfg(any(windows, target_os = "macos"))]
+    sys::wake();
     if let Some(f) = ON_KEY.get() {
         f();
     }
-    true
+}
+
+/// 本程序里一直往前走的毫秒数，从 1 起
+fn now_ms() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// 遮罩线程：有没有还没处理的 Shift+Esc（取走）
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn take_lift() -> Option<u64> {
+    Some(LIFT.swap(0, Ordering::AcqRel)).filter(|t| *t != 0)
 }
 
 /// 按着的修饰键（按下的时刻，0 = 没按）：Shift、Ctrl、Alt、Win，左右分开。
@@ -84,7 +110,14 @@ pub(crate) fn win_key(vk: u32, down: bool, injected: bool, now: u64) -> bool {
         MODS.0[i].store(if down { now.max(1) } else { 0 }, Ordering::Relaxed);
         return false; // 修饰键照常放行
     }
-    vk == 0x1B && esc(down, MODS.shift_only(now))
+    if vk != 0x1B {
+        return false;
+    }
+    let ok = MODS.shift_only(now);
+    if down && !ok && WATCH.load(Ordering::Acquire) {
+        MISSED.store(1 + (0..8).filter(|&i| MODS.held(i, now)).map(|i| 1u64 << i).sum::<u64>(), Ordering::Relaxed);
+    }
+    esc(down, ok)
 }
 
 /// 要遮住的屏（系统里的屏 id）；watch = 要不要听 Shift+Esc（别的电脑有遮罩时本机也听）
@@ -168,6 +201,7 @@ mod tests {
         // 真的 Shift+Esc：按下、重复、松开都吞，Shift 放行，只算一次；吞完恢复原样
         assert!(win_key(ESC, true, false, 30));
         assert!(win_key(ESC, true, false, 60));
+        assert!(take_lift().is_some() && take_lift().is_none()); // 遮罩线程不等引擎就能看到，重复的按下不再算
         assert!(!win_key(SHIFT, false, false, 70));
         assert!(win_key(ESC, false, false, 80));
         assert_eq!(hits(), 1);

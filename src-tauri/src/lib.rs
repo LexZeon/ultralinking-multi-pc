@@ -492,6 +492,7 @@ fn open_screen_settings() {
 /// 重新打开本软件（Mac 刚允许屏幕录制后要重开才生效）。先起一个等旧进程退出的小脚本再打开，避开单实例锁
 #[tauri::command]
 fn relaunch(app: AppHandle) {
+    ultralinking_core::logfile::leaving("重新打开");
     #[cfg(target_os = "macos")]
     if let Some(bundle) = std::env::current_exe().ok().and_then(|p| p.ancestors().nth(3).map(|b| b.to_path_buf())).filter(|b| b.extension().is_some_and(|e| e == "app")) {
         let pid = std::process::id();
@@ -575,6 +576,7 @@ fn start_engine(app: &AppHandle) -> Result<Handle, String> {
             Notice::Prefs => apply_shared_prefs(&h),
             // 新版下好了、安装脚本在等本软件退出：收回键鼠后退出（脚本装好会把新版打开）
             Notice::UpdateRestart { .. } => {
+                ultralinking_core::logfile::leaving("装新版");
                 if let Some(e) = engine(&h) {
                     e.shutdown();
                 }
@@ -870,6 +872,7 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        ultralinking_core::logfile::leaving("在托盘菜单里点了退出");
                         // 先收回键鼠、恢复光标，再退出
                         if let Some(e) = engine(app) {
                             e.shutdown();

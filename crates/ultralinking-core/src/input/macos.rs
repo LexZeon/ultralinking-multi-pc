@@ -543,6 +543,14 @@ impl Platform for Mac {
         super::mac_ddc::read_vcp(id, 0x60).map(|(cur, _)| cur)
     }
 
+    fn backlight(&self, id: &str) -> Option<u16> {
+        super::mac_ddc::brightness(id)
+    }
+
+    fn set_backlight(&self, id: &str, level: u16) -> bool {
+        super::mac_ddc::set_brightness(id, level)
+    }
+
     fn ddc_power(&self, id: &str) -> Option<u16> {
         super::mac_ddc::read_vcp(id, 0xD6).map(|(cur, _)| cur)
     }
@@ -702,8 +710,32 @@ impl Platform for Mac {
         }
     }
 
-    fn drag_source(&self, paths: Vec<std::path::PathBuf>, x: i32, y: i32, done: Box<dyn FnOnce(bool) + Send>) -> bool {
-        super::drag_mac::source(paths, x, y, done)
+    fn drag_source(&self, paths: Vec<std::path::PathBuf>, x: i32, y: i32, native: bool, done: Box<dyn FnOnce(bool) + Send>) -> bool {
+        super::drag_mac::source(paths, x, y, native, done)
+    }
+
+    fn drag_cancel(&self) {
+        let (x, y) = self.cursor();
+        if super::drag_mac::stop_waiting() {
+            // 还没开始：小窗口收掉就行
+            self.hid_left(false, x, y);
+            return;
+        }
+        let post = |kind: u8, px: i32, py: i32| {
+            if kind == 0 {
+                self.inject_move(px, py, px - x, py - y, 1);
+            } else {
+                self.hid_left(false, px, py);
+            }
+        };
+        // 已经开始：在挡板上放开（不管拖放剪贴板读不读得到，我们知道正拖着）；挡板没出来就按 Esc 再放开
+        if !super::drag_mac::release_on_shield(x, y, &post) {
+            let none = HashSet::new();
+            self.inject_key(keymap::ESC, true, &none);
+            self.inject_key(keymap::ESC, false, &none);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            self.hid_left(false, x, y);
+        }
     }
 
     fn ungrab(&self, warp: Option<(i32, i32)>) {

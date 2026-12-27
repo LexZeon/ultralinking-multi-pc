@@ -30,7 +30,8 @@ impl Engine {
             }
         }
         if let Some((tag, manual)) = self.updater.ready() {
-            if manual || (auto && self.quiet_for_restart()) {
+            // 正在传文件就等传完（手点的也等）：重启会把传输打断
+            if !self.files_moving() && (manual || (auto && self.quiet_for_restart())) {
                 log::info!("更新：重启安装 {tag}（{}）", if manual { "手点的" } else { "本机闲着" });
                 if let Ok(tag) = self.updater.install() {
                     self.notify(Notice::UpdateRestart { tag });

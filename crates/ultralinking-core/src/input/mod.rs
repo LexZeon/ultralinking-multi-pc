@@ -26,6 +26,8 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod drag_win;
 #[cfg(target_os = "windows")]
+mod win_backlight;
+#[cfg(windows)]
 mod win_display;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -144,11 +146,19 @@ pub trait Platform: Send + Sync + 'static {
     fn drag_probe(&self) -> DragProbe {
         DragProbe::None
     }
-    /// 在 (x, y) 放一个小窗口：下一次左键按在它上面时，从它发起一次系统拖放，拖着这些文件（只许复制）。
+    /// 在 (x, y) 放一个小窗口：下一次左键按在它上面时，从它发起一次系统拖放，拖着这些文件。
+    /// native：这些是本机自己的原文件（拖出去又拖回来的），和在本机直接拖一样，移动还是复制由接收的程序定；
+    /// 否则是收来的副本，只许复制。
     /// 返回时窗口已经就绪；拖放结束时调 done(放下了没有)。不支持时返回 false
-    fn drag_source(&self, _paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, _done: Box<dyn FnOnce(bool) + Send>) -> bool {
+    fn drag_source(&self, _paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, _native: bool, _done: Box<dyn FnOnce(bool) + Send>) -> bool {
         false
     }
+    /// 把左键准确地按在刚放好的小窗口上（真鼠标可能已经挪开了几十像素）
+    fn drag_press(&self, x: i32, y: i32) {
+        self.inject_button(0, true, x, y);
+    }
+    /// 马上结束 drag_source 发起的那次拖放，不放下任何东西，并放开左键。还没真正开始的也算（以后也不会再开始）
+    fn drag_cancel(&self) {}
     /// DDC/CI：显示器现在的输入源（VCP 0x60）。慢（几十毫秒），不要在钩子或引擎线程里调
     /// 显示器的电源状态（DDC/CI VCP 0xD6：1 开着，2 待机，3 挂起，4 关（软），5 关（电源键））。读不到 None
     /// 让电脑和这块显示器重新协商画面格式（降一档再升回）。显示器切过来后电脑以为在送画面、显示器却黑着时用
@@ -162,6 +172,13 @@ pub trait Platform: Send + Sync + 'static {
 
     fn ddc_power(&self, _id: &str) -> Option<u16> {
         None
+    }
+    /// 屏的亮度（外接屏 DDC/CI、内屏系统接口），只在同一台上读写同一把尺，0 = 最暗。慢，不能调的屏 None
+    fn backlight(&self, _id: &str) -> Option<u16> {
+        None
+    }
+    fn set_backlight(&self, _id: &str, _level: u16) -> bool {
+        false
     }
     fn ddc_input(&self, _id: &str) -> Option<u16> {
         None
