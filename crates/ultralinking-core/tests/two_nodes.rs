@@ -297,6 +297,42 @@ async fn pair_cross_and_return() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_brush_right_after_crossing_does_not_bounce() {
+    // 12-30 真机：路上卡一下，刚到对面就擦到来的那条边，33 秒里来回弹了 8 次
+    let a = node("A", tmpdir("bra"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("brb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let aid = a.h.status().id;
+    pair(&a, &b).await;
+    let hub = a.v.hub().unwrap();
+    until("到 B", || {
+        hub.on_motion(1919, 500, 5.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    // 手抖一下、或积着的位移一次到齐
+    hub.on_motion(0, 0, -3.0, 0.0);
+    hub.on_motion(0, 0, -300.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(hub.grabbed(), "擦一下就弹回来了");
+    // 真想回来：接着推就回
+    let t = Instant::now();
+    until("回到 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -3.0, 0.0);
+        }
+        !hub.grabbed()
+    })
+    .await;
+    assert!(t.elapsed() < Duration::from_millis(500), "回来太慢：{:?}", t.elapsed());
+    // 刚回来，往外擦一下也不再过去
+    assert!(!hub.on_motion(1919, 500, 5.0, 0.0), "刚回来又弹过去");
+    assert!(!hub.grabbed());
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_in_a_row_hands_over() {
     // A | B | C 一字排开：A 的键鼠穿过 B 到 C，再一路回来；A 和 C 不挨着，光标不能直接跳
     let a = node("A", tmpdir("3a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
@@ -334,10 +370,21 @@ async fn three_in_a_row_hands_over() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(a.h.status().focus.as_deref(), Some(cid.as_str()));
     // 一路回来
-    hub.on_motion(0, 0, -5000.0, 0.0);
-    until("回到 B", || b.h.status().controlled_by.is_some()).await;
-    hub.on_motion(0, 0, -5000.0, 0.0);
-    until("回到 A", || !hub.grabbed()).await;
+    // 每次刚过来就往回：要连着推一小会儿（真鼠标本来就是一串小位移）
+    until("回到 B", || {
+        if b.h.status().controlled_by.is_none() {
+            hub.on_motion(0, 0, -5000.0, 0.0);
+        }
+        b.h.status().controlled_by.is_some()
+    })
+    .await;
+    until("回到 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -5000.0, 0.0);
+        }
+        !hub.grabbed()
+    })
+    .await;
     assert_eq!(a.v.cursor(), (1919, 300));
 
     // 断开 A|B 那条连接：A 推不过去了
@@ -1915,8 +1962,13 @@ async fn locked_or_gone_computer_is_skipped() {
     until("光标直接到了 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
     assert!(b.h.status().controlled_by.is_none(), "锁着的 B 没被进入");
     // 在 C 上往左推：回到 A（跳过 B）
-    hub.on_motion(0, 0, -5000.0, 0.0);
-    until("从 C 往左直接回 A", || !hub.grabbed() && c.h.status().controlled_by.is_none()).await;
+    until("从 C 往左直接回 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -5000.0, 0.0);
+        }
+        !hub.grabbed() && c.h.status().controlled_by.is_none()
+    })
+    .await;
     assert!(b.h.status().controlled_by.is_none());
 
     // —— B 解锁：恢复原样 ——

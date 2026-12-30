@@ -23,9 +23,13 @@ pub const DOUBLE_MS: u64 = 500;
 /// 四角：离屏角这么多逻辑点以内，要一直往外推才切
 pub const CORNER_PT: f64 = 24.0;
 /// 在屏角上连续往外推这么久就放行。只挡不放的话，从旁边过来、落点在角里的光标会困在那边（12-26 真机）
-pub const CORNER_HOLD: Duration = Duration::from_millis(300);
+pub const CORNER_HOLD: Duration = Duration::from_millis(150);
 /// 两下外推隔得比这久就不算连续（停在角上点开始菜单时手抖的那几下攒不起来）
-const CORNER_GAP: Duration = Duration::from_millis(200);
+const FIRM_GAP: Duration = Duration::from_millis(200);
+/// 刚从一条边进来（或者画面卡了一下、光标一下子跳到了边上）之后这么久之内，这条边要连续推 [`WARY_HOLD`] 才出去：
+/// 网络卡一下时手和眼对不上，擦到边就走会在两台之间来回弹（12-30 真机：33 秒进出 Mac 8 次，最快 4 毫秒又回去）
+const WARY: Duration = Duration::from_millis(400);
+const WARY_HOLD: Duration = Duration::from_millis(100);
 /// 光标离开边这么远（原生单位）才算「从边上退回来了」
 const AWAY_PX: i32 = 3;
 /// 两下 Ctrl：每一下按住不超过这么久，两下之间不超过这么久
@@ -85,7 +89,7 @@ pub enum Verdict {
     Go,
     /// 还要在边上停这么久
     Wait(Duration),
-    /// 不过：7 四角、8 等第二下、9 锁住了（数字同 input::edge_reason）
+    /// 不过：7 四角、8 等第二下、9 锁住了、11 刚过来，再推一下（数字同 input::edge_reason）
     Hold(u8),
 }
 
@@ -106,8 +110,10 @@ pub struct EdgeGate {
     on: Option<Touch>,
     /// 上一次「顶上去」（连推两下用）
     tap: Option<Touch>,
-    /// 正在屏角上往外推：从什么时候起、最近一下是什么时候
-    corner: Option<(Touch, Instant)>,
+    /// 正在要「推稳了」才放行的地方往外推：从什么时候起、最近一下是什么时候
+    firm: Option<(Touch, Instant)>,
+    /// 这条边要小心：刚从它进来，或者光标刚跳到它上面
+    wary: Option<Touch>,
 }
 
 fn edge_coord(side: Side, x: i32, y: i32) -> i32 {
@@ -135,19 +141,26 @@ impl EdgeGate {
     /// 光标往 display 的 side 边外推（已经确认这条边通往别处）
     pub fn push(&mut self, cfg: &SwitchCfg, d: &Display, side: Side, x: i32, y: i32, now: Instant) -> Verdict {
         let touch = Touch { display: d.id.clone(), side, at: edge_coord(side, x, y), t: now };
-        if cfg.corners && in_corner(d, side, x, y) {
-            let since = match &self.corner {
-                Some((t, last)) if t.display == touch.display && t.side == side && now.saturating_duration_since(*last) <= CORNER_GAP => t.t,
+        let hold = if cfg.corners && in_corner(d, side, x, y) {
+            CORNER_HOLD
+        } else if self.wary.as_ref().is_some_and(|w| w.display == touch.display && w.side == side && now.saturating_duration_since(w.t) < WARY) {
+            WARY_HOLD
+        } else {
+            Duration::ZERO
+        };
+        if !hold.is_zero() {
+            let since = match &self.firm {
+                Some((t, last)) if t.display == touch.display && t.side == side && now.saturating_duration_since(*last) <= FIRM_GAP => t.t,
                 _ => now,
             };
-            self.corner = Some((Touch { t: since, ..touch.clone() }, now));
-            if now.saturating_duration_since(since) < CORNER_HOLD {
-                // 角上碰一下不算一下（免得在角上点开始菜单时攒出「第一下」）
+            self.firm = Some((Touch { t: since, ..touch.clone() }, now));
+            if now.saturating_duration_since(since) < hold {
+                // 碰一下不算一下（免得在角上点开始菜单时攒出「第一下」）
                 self.on = None;
-                return Verdict::Hold(7);
+                return Verdict::Hold(if hold == CORNER_HOLD { 7 } else { 11 });
             }
         } else {
-            self.corner = None;
+            self.firm = None;
         }
         let same = |t: &Touch| t.display == touch.display && t.side == touch.side;
         match cfg.edge {
@@ -205,8 +218,8 @@ impl EdgeGate {
         if self.on.as_ref().is_some_and(away) {
             self.on = None;
         }
-        if self.corner.as_ref().is_some_and(|(t, _)| away(t)) {
-            self.corner = None;
+        if self.firm.as_ref().is_some_and(|(t, _)| away(t)) {
+            self.firm = None;
         }
     }
 
@@ -218,13 +231,21 @@ impl EdgeGate {
     }
 
     pub fn waiting(&self) -> bool {
-        self.on.is_some() || self.corner.is_some()
+        self.on.is_some() || self.firm.is_some()
     }
 
     pub fn reset(&mut self) {
         self.on = None;
         self.tap = None;
-        self.corner = None;
+        self.firm = None;
+        self.wary = None;
+    }
+
+    /// 光标落到了 (x, y)：刚从别的电脑过来，或者一下子跳到了这里。贴着哪条边，那条边就先小心一阵
+    pub fn landed(&mut self, d: &Display, x: i32, y: i32, now: Instant) {
+        let (r, b) = (d.x + d.width as i32 - 1, d.y + d.height as i32 - 1);
+        let near = [(Side::Left, x - d.x), (Side::Right, r - x), (Side::Top, y - d.y), (Side::Bottom, b - y)];
+        self.wary = near.into_iter().filter(|(_, n)| *n <= AWAY_PX).min_by_key(|(_, n)| *n).map(|(side, _)| Touch { display: d.id.clone(), side, at: edge_coord(side, x, y), t: now });
     }
 }
 
@@ -339,10 +360,10 @@ mod tests {
         let ms = |n| t + Duration::from_millis(n);
         let mut push = |g: &mut EdgeGate, at| g.push(&c, &d, Side::Right, 1919, 5, ms(at));
         let mut g = EdgeGate::default();
-        for at in (0..300).step_by(8) {
+        for at in (0..150).step_by(8) {
             assert_eq!(push(&mut g, at), Verdict::Hold(7), "{at}");
         }
-        assert_eq!(push(&mut g, 304), Verdict::Go);
+        assert_eq!(push(&mut g, 152), Verdict::Go);
         // 隔久了的几下不连着算
         let mut g = EdgeGate::default();
         for at in [0, 250, 500, 750] {
@@ -351,11 +372,33 @@ mod tests {
         // 中间退回来过：重新算
         let mut g = EdgeGate::default();
         push(&mut g, 0);
-        push(&mut g, 150);
+        push(&mut g, 100);
         assert!(g.waiting());
         g.moved(1910, 5);
         assert!(!g.waiting());
-        assert_eq!(push(&mut g, 310), Verdict::Hold(7));
+        assert_eq!(push(&mut g, 190), Verdict::Hold(7));
+    }
+
+    #[test]
+    fn the_edge_just_crossed_needs_a_firm_push() {
+        let d = disp();
+        let c = SwitchCfg::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut g = EdgeGate::default();
+        g.landed(&d, 0, 500, t);
+        assert_eq!(g.push(&c, &d, Side::Left, 0, 500, ms(4)), Verdict::Hold(11), "擦一下不回去");
+        assert_eq!(g.push(&c, &d, Side::Right, 1919, 500, ms(8)), Verdict::Go, "别的边照常");
+        g.landed(&d, 0, 500, t);
+        for at in (4..100).step_by(8) {
+            assert_eq!(g.push(&c, &d, Side::Left, 0, 500, ms(at)), Verdict::Hold(11), "{at}");
+        }
+        assert_eq!(g.push(&c, &d, Side::Left, 0, 500, ms(108)), Verdict::Go, "真想回去");
+        // 过了一阵就和平时一样，落在屏中间的也不用小心
+        g.landed(&d, 0, 500, t);
+        assert_eq!(g.push(&c, &d, Side::Left, 0, 500, ms(410)), Verdict::Go);
+        g.landed(&d, 900, 500, t);
+        assert_eq!(g.push(&c, &d, Side::Left, 0, 500, ms(100)), Verdict::Go);
     }
 
     #[test]

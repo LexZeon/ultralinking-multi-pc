@@ -77,8 +77,14 @@ async fn cross_and_back(a: &Node) {
         hub.grabbed()
     })
     .await;
-    hub.on_motion(0, 0, -3000.0, 0.0);
-    until("回到 A", || !hub.grabbed()).await;
+    // 刚过来就往回：要连着推一小会儿（真鼠标本来就是一串小位移）
+    until("回到 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -3000.0, 0.0);
+        }
+        !hub.grabbed()
+    })
+    .await;
 }
 
 fn noisy_png(w: u32, h: u32) -> Vec<u8> {

@@ -61,6 +61,8 @@ pub const DEFAULT_PORT: u16 = 47821;
 const DEAD_AFTER: Duration = Duration::from_millis(3500);
 /// 旧的蓝牙地址这么久没听到，才当作真的换了地址
 const BT_GONE: Duration = Duration::from_secs(10);
+/// 顶到边时系统光标离边还有这么远（逻辑点），就算是跳过来的，不是推过来的
+const JUMP_PT: f64 = 150.0;
 const FOUND_TTL: Duration = Duration::from_secs(12);
 const PAIR_TTL: Duration = Duration::from_secs(120);
 const PAIR_LOCKOUT: Duration = Duration::from_secs(600);
@@ -1732,6 +1734,15 @@ impl Engine {
             // 这条边不通往别处时不用等（也不算「第一下」）
             let leads = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|_| true).is_some();
             if leads {
+                // 光标还没真到边上就已经「顶到边」= 路上卡了一下、积着的位移一次到齐。人还没看见光标过来，先别交出去
+                let (sx, sy) = self.injector.system_cursor();
+                let far = match push.side {
+                    crate::geometry::Side::Left | crate::geometry::Side::Right => (sx - push.x).abs(),
+                    _ => (sy - push.y).abs(),
+                };
+                if far as f64 > JUMP_PT * d.scale.max(0.1) && !self.in_gate.waiting() {
+                    self.in_gate.landed(d, push.x, push.y, Instant::now());
+                }
                 match self.in_gate.push(&self.switch, d, push.side, push.x, push.y, Instant::now()) {
                     Verdict::Go => {}
                     Verdict::Hold(code) => {

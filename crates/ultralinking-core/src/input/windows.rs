@@ -362,6 +362,7 @@ impl Platform for Win {
             .spawn(|| {
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
                 let mut last_seen_input = 0u32;
+                let mut told = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
                     let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
@@ -373,7 +374,15 @@ impl Platform for Win {
                     if HOOKS_WANTED.load(Ordering::Relaxed) && li.dwTime.wrapping_sub(seen) > 1500 && li.dwTime.wrapping_sub(seen) < 0x8000_0000 {
                         let tid = HOOK_TID.load(Ordering::Acquire);
                         if tid != 0 {
-                            super::HOOK_REVIVES.fetch_add(1, Ordering::Relaxed);
+                            let n = super::HOOK_REVIVES.fetch_add(1, Ordering::Relaxed) + 1;
+                            let (exe, admin) = foreground();
+                            // 管理员权限的窗口在最前面时，系统不把键鼠给普通权限的钩子，重装也没用：一直换着窗口报就看得出来
+                            let now = (exe, admin);
+                            if told.as_ref().is_none_or(|(w, t): &((String, Option<bool>), std::time::Instant)| *w != now || t.elapsed().as_secs() >= 60) {
+                                let c = cursor_pos();
+                                log::warn!("键鼠钩子没收到系统收到的输入（差 {} ms），重新装上（第 {n} 次）；最前面是 {}（管理员权限 {:?}），光标在 {c:?}", li.dwTime.wrapping_sub(seen), now.0, now.1);
+                                told = Some((now, std::time::Instant::now()));
+                            }
                             HOOK_SEEN.store(li.dwTime, Ordering::Relaxed);
                             unsafe { PostThreadMessageW(tid, WM_HOOKS_REFRESH, 0, 0) };
                         }
@@ -681,6 +690,41 @@ fn fullscreen_at(x: i32, y: i32) -> bool {
 /// 前台是不是游戏：独占全屏的 Direct3D 程序，或者 Windows 游戏栏认出来的游戏
 /// （HKCU\\System\\GameConfigStore\\Children 里登记的程序，英雄联盟这类常见游戏都在）。
 /// 办公软件、浏览器、播放器不在那张表里，不会被当成游戏
+/// 最前面的窗口是哪个程序（只取文件名）、是不是管理员权限（查不到 = None）
+fn foreground() -> (String, Option<bool>) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return (format!("pid {pid}"), None);
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let name = if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
+            String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().unwrap_or("").to_string()
+        } else {
+            format!("pid {pid}")
+        };
+        let mut tok = std::ptr::null_mut();
+        let mut admin = None;
+        if OpenProcessToken(h, TOKEN_QUERY, &mut tok) != 0 {
+            let mut e: TOKEN_ELEVATION = std::mem::zeroed();
+            let mut n = 0u32;
+            if GetTokenInformation(tok, TokenElevation, &mut e as *mut _ as *mut _, std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut n) != 0 {
+                admin = Some(e.TokenIsElevated != 0);
+            }
+            CloseHandle(tok);
+        }
+        CloseHandle(h);
+        (name, admin)
+    }
+}
+
 fn foreground_is_game() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};

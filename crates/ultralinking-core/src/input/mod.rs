@@ -322,7 +322,7 @@ pub static GAME_EDGE: AtomicBool = AtomicBool::new(false);
 pub static EDGE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static EDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn edge_reason(code: u8) -> &'static str {
-    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack", "justBumped", "corner", "waitingSecondPush", "lockedHere", "waitingDwell"].get(code as usize).copied().unwrap_or("none")
+    ["none", "handed", "screensChanging", "cursorHiddenOrLocked", "fullscreenGame", "localMouseTookBack", "justBumped", "corner", "waitingSecondPush", "lockedHere", "waitingDwell", "justCrossed"].get(code as usize).copied().unwrap_or("none")
 }
 /// 拖放诊断：平台代码记下最近一步做了什么（status.drag 里能看到），远程排查用
 pub static DRAG_NOTE: Mutex<String> = Mutex::new(String::new());
@@ -726,7 +726,12 @@ impl Hub {
     /// 收回控制。warp：光标回来的位置（本机系统坐标）
     pub fn release(&self, warp: Option<(i32, i32)>) {
         if let Some((x, y)) = warp {
-            *self.last_on.lock().unwrap() = self.displays.read().unwrap().iter().find(|d| d.contains(x, y)).map(|d| d.id.clone());
+            let ds = self.displays.read().unwrap();
+            let d = ds.iter().find(|d| d.contains(x, y));
+            *self.last_on.lock().unwrap() = d.map(|d| d.id.clone());
+            if let Some(d) = d {
+                self.gate.lock().unwrap().landed(d, x, y, Instant::now());
+            }
         }
         if self.grabbed.swap(false, Ordering::AcqRel) {
             self.held.lock().unwrap().pass_up.clear();
