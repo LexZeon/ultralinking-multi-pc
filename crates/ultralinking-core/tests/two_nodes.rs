@@ -297,6 +297,42 @@ async fn pair_cross_and_return() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_brush_right_after_crossing_does_not_bounce() {
+    // 12-30 真机：路上卡一下，刚到对面就擦到来的那条边，33 秒里来回弹了 8 次
+    let a = node("A", tmpdir("bra"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let b = node("B", tmpdir("brb"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
+    let aid = a.h.status().id;
+    pair(&a, &b).await;
+    let hub = a.v.hub().unwrap();
+    until("到 B", || {
+        hub.on_motion(1919, 500, 5.0, 0.0);
+        hub.grabbed()
+    })
+    .await;
+    until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    // 手抖一下、或积着的位移一次到齐
+    hub.on_motion(0, 0, -3.0, 0.0);
+    hub.on_motion(0, 0, -300.0, 0.0);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(hub.grabbed(), "擦一下就弹回来了");
+    // 真想回来：接着推就回
+    let t = Instant::now();
+    until("回到 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -3.0, 0.0);
+        }
+        !hub.grabbed()
+    })
+    .await;
+    assert!(t.elapsed() < Duration::from_millis(500), "回来太慢：{:?}", t.elapsed());
+    // 刚回来，往外擦一下也不再过去
+    assert!(!hub.on_motion(1919, 500, 5.0, 0.0), "刚回来又弹过去");
+    assert!(!hub.grabbed());
+    a.h.shutdown();
+    b.h.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_in_a_row_hands_over() {
     // A | B | C 一字排开：A 的键鼠穿过 B 到 C，再一路回来；A 和 C 不挨着，光标不能直接跳
     let a = node("A", tmpdir("3a"), vec![disp("1", 1920, 1080, 0, 0, 1.0)]).await;
@@ -334,10 +370,21 @@ async fn three_in_a_row_hands_over() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(a.h.status().focus.as_deref(), Some(cid.as_str()));
     // 一路回来
-    hub.on_motion(0, 0, -5000.0, 0.0);
-    until("回到 B", || b.h.status().controlled_by.is_some()).await;
-    hub.on_motion(0, 0, -5000.0, 0.0);
-    until("回到 A", || !hub.grabbed()).await;
+    // 每次刚过来就往回：要连着推一小会儿（真鼠标本来就是一串小位移）
+    until("回到 B", || {
+        if b.h.status().controlled_by.is_none() {
+            hub.on_motion(0, 0, -5000.0, 0.0);
+        }
+        b.h.status().controlled_by.is_some()
+    })
+    .await;
+    until("回到 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -5000.0, 0.0);
+        }
+        !hub.grabbed()
+    })
+    .await;
     assert_eq!(a.v.cursor(), (1919, 300));
 
     // 断开 A|B 那条连接：A 推不过去了
@@ -1915,8 +1962,13 @@ async fn locked_or_gone_computer_is_skipped() {
     until("光标直接到了 C", || c.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
     assert!(b.h.status().controlled_by.is_none(), "锁着的 B 没被进入");
     // 在 C 上往左推：回到 A（跳过 B）
-    hub.on_motion(0, 0, -5000.0, 0.0);
-    until("从 C 往左直接回 A", || !hub.grabbed() && c.h.status().controlled_by.is_none()).await;
+    until("从 C 往左直接回 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -5000.0, 0.0);
+        }
+        !hub.grabbed() && c.h.status().controlled_by.is_none()
+    })
+    .await;
     assert!(b.h.status().controlled_by.is_none());
 
     // —— B 解锁：恢复原样 ——
@@ -2709,10 +2761,13 @@ async fn mask_and_shift_esc_across_computers() {
     // 没有遮罩时 Shift+Esc 照常给程序
     assert!(!a.v.press_shift_esc() && !b.v.press_shift_esc());
 
+    b.v.lights.lock().unwrap().insert("B2".into(), 70);
+    let light = || b.v.lights.lock().unwrap()["B2"];
     a.h.mask(&bid, "B2", true);
     until("B 遮上 B2，A 看得到", || ids(&b) == ["B2"] && shown(&a, &bid) == ["B2"] && shown(&b, &bid) == ["B2"]).await;
     assert!(ids(&a).is_empty());
     until("B 保持唤醒", || b.v.awake.load(Relaxed)).await;
+    until("B2 背光压到最低", || light() == 0).await;
     a.h.mask(&bid, "没有这块屏", true);
     a.h.mask(&aid, "A1", true);
     until("A 也遮上", || ids(&a) == ["A1"] && shown(&b, &aid) == ["A1"]).await;
@@ -2723,6 +2778,7 @@ async fn mask_and_shift_esc_across_computers() {
     until("全关了", || ids(&a).is_empty() && ids(&b).is_empty() && shown(&a, &bid).is_empty() && shown(&b, &aid).is_empty()).await;
     until("都不听了", || !a.v.press_shift_esc() && !b.v.press_shift_esc()).await;
     until("放开唤醒", || !b.v.awake.load(Relaxed)).await;
+    until("B2 亮度还回", || light() == 70).await;
 
     // 只有 B 遮着，在 A 的键盘上按也关得掉
     a.h.mask(&bid, "B1", true);

@@ -24,7 +24,9 @@ pub enum Injected {
 type DragDone = Box<dyn FnOnce(bool) + Send>;
 
 pub struct Virtual {
-    displays: Mutex<Vec<Display>>,
+    pub displays: Mutex<Vec<Display>>,
+    /// 每块屏的亮度；没有的屏不能调
+    pub lights: Mutex<std::collections::HashMap<String, u16>>,
     cursor: Mutex<(i32, i32)>,
     log: Mutex<Vec<(Instant, Injected)>>,
     hub: Mutex<Option<Arc<Hub>>>,
@@ -69,6 +71,8 @@ pub struct Virtual {
     /// 模拟本机系统里正拖着这些文件（drag_probe 读一次就清掉）
     pub dragging: Mutex<Option<Vec<std::path::PathBuf>>>,
     /// 本机发起的系统拖放：左键按下开始，松开放下，Esc 取消
+    /// 最近一次发起的拖放拖的是不是本机自己的原文件
+    pub native_drag: std::sync::atomic::AtomicBool,
     source: Mutex<Option<(Vec<std::path::PathBuf>, DragDone, bool)>>,
     /// 模拟系统的显示器变化通知；display_events=false 时模拟不会通知的系统
     changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -113,6 +117,7 @@ impl Virtual {
             cursor_lag: std::sync::atomic::AtomicUsize::new(0),
             moved: Mutex::new(std::collections::VecDeque::new()),
             dragging: Mutex::new(None),
+            native_drag: Default::default(),
             source: Mutex::new(None),
             log: Mutex::new(Vec::new()),
             hub: Mutex::new(None),
@@ -127,6 +132,7 @@ impl Virtual {
             bounce_due: Mutex::default(),
             ddc_reads: Default::default(),
             relinks: Default::default(),
+            lights: Default::default(),
             ddc_mute: Default::default(),
             powers: Default::default(),
             links: Mutex::default(),
@@ -295,6 +301,12 @@ impl Platform for Virtual {
         self.notify_displays();
         Ok(())
     }
+    fn backlight(&self, id: &str) -> Option<u16> {
+        self.lights.lock().unwrap().get(id).copied()
+    }
+    fn set_backlight(&self, id: &str, level: u16) -> bool {
+        self.lights.lock().unwrap().get_mut(id).map(|l| *l = level).is_some()
+    }
     fn ddc_power(&self, id: &str) -> Option<u16> {
         if !self.displays.lock().unwrap().iter().any(|d| d.id == id) {
             return None;
@@ -449,11 +461,19 @@ impl Platform for Virtual {
             None => super::DragProbe::None,
         }
     }
-    fn drag_source(&self, paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, done: DragDone) -> bool {
+    fn drag_source(&self, paths: Vec<std::path::PathBuf>, _x: i32, _y: i32, native: bool, done: DragDone) -> bool {
+        self.native_drag.store(native, std::sync::atomic::Ordering::SeqCst);
         if let Some((_, old, _)) = self.source.lock().unwrap().replace((paths, done, false)) {
             old(false);
         }
         true
+    }
+    fn drag_cancel(&self) {
+        let src = self.source.lock().unwrap().take();
+        self.push(Injected::Button { b: 0, down: false });
+        if let Some((_, done, _)) = src {
+            done(false);
+        }
     }
     fn inject_wheel(&self, dx: i32, dy: i32) {
         self.push(Injected::Wheel { dx, dy });

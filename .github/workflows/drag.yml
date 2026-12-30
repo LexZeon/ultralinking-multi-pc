@@ -1,0 +1,60 @@
+# 拖放传文件用的系统拖放，在真的 Windows / Mac 上核对：马上取消能干净收尾，拖回原文件夹不会多出一份。
+name: drag
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["crates/ultralinking-core/src/input/drag_*.rs", "crates/ultralinking-core/examples/drag_check.rs", ".github/workflows/drag.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: drag-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: crates/ultralinking-core
+      - run: cargo build --example drag_check --manifest-path crates/ultralinking-core/Cargo.toml --target-dir probe-target
+      - if: runner.os == 'macOS'
+        timeout-minutes: 4
+        run: |
+          mkdir -p "$HOME/dragtest" && echo hello > "$HOME/dragtest/note.txt"
+          open "$HOME/dragtest"
+          sleep 3
+          osascript -e 'tell application "Finder" to set bounds of front window to {150, 150, 850, 650}'
+          sleep 1
+          ./probe-target/debug/examples/drag_check "$HOME/dragtest" || r=$?
+          screencapture -x shot.png || true
+          exit ${r:-0}
+      - if: runner.os == 'Windows'
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory C:\dragtest | Out-Null; Set-Content C:\dragtest\note.txt hello
+          explorer.exe C:\dragtest
+          Start-Sleep 6
+          Add-Type 'using System; using System.Runtime.InteropServices; public class W { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r); }'
+          $h = [W]::FindWindow("CabinetWClass", $null); "window $h"
+          [void][W]::MoveWindow($h, 150, 150, 700, 500, $true)
+          Start-Sleep 2
+          ./probe-target/debug/examples/drag_check.exe C:\dragtest
+          $r = $LASTEXITCODE
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = New-Object Drawing.Bitmap 1024, 768; [Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save("$PWD\shot.png")
+          exit $r
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@v4
+        with:
+          name: drag-shot-${{ runner.os }}
+          path: shot.png
+          if-no-files-found: ignore

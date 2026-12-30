@@ -50,7 +50,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -61,6 +61,8 @@ pub const DEFAULT_PORT: u16 = 47821;
 const DEAD_AFTER: Duration = Duration::from_millis(3500);
 /// 旧的蓝牙地址这么久没听到，才当作真的换了地址
 const BT_GONE: Duration = Duration::from_secs(10);
+/// 顶到边时系统光标离边还有这么远（逻辑点），就算是跳过来的，不是推过来的
+const JUMP_PT: f64 = 150.0;
 const FOUND_TTL: Duration = Duration::from_secs(12);
 const PAIR_TTL: Duration = Duration::from_secs(120);
 const PAIR_LOCKOUT: Duration = Duration::from_secs(600);
@@ -730,6 +732,8 @@ enum Ev {
     Down { conn: u64 },
     /// 剪贴板线程打包好的本机剪贴板，要发给 peer
     ClipData { peer: String, data: Box<crate::proto::ClipData> },
+    /// 别的电脑送来的那份（编号），本机剪贴板上是不是已经有了
+    ClipHave { id: u64, have: bool },
     /// 剪贴板写好了（tag 是截屏请求的编号）
     ClipWritten { tag: u64, res: Result<(), String> },
     /// 本机截好了一块屏（for_peer：替别的电脑截的）
@@ -742,7 +746,7 @@ enum Ev {
     /// 取文件的进度
     Xfer(crate::files::Progress),
     /// 本机发起的系统拖放结束了
-    DragEnded { id: u64, dropped: bool },
+    DragEnded { id: u64, turn: u64, dropped: bool },
 }
 
 fn ev_kind(ev: &Ev) -> &'static str {
@@ -778,6 +782,7 @@ fn ev_kind(ev: &Ev) -> &'static str {
         },
         Ev::Down { .. } => "down",
         Ev::ClipData { .. } => "clip",
+        Ev::ClipHave { .. } => "clipHave",
         Ev::ClipWritten { .. } => "clipWritten",
         Ev::ShotFile { .. } => "shotFile",
         Ev::Fetched { .. } => "fetched",
@@ -1555,9 +1560,9 @@ pub async fn start(cfg: Config) -> Result<Handle, String> {
         follow: Default::default(),
         lane_logged: None,
         lane_cursor: None,
-        files: files_impl::FilesState::new(),
+        files: files_impl::FilesState::new(&cfg.dir),
         power: Default::default(),
-        mask: Default::default(),
+        mask: mask_impl::MaskState::new(&cfg),
         skip: Default::default(),
         screen_asked: false,
         my_perms: Vec::new(),
@@ -1729,6 +1734,15 @@ impl Engine {
             // 这条边不通往别处时不用等（也不算「第一下」）
             let leads = self.world().cross(&self.me.id, &push.display, push.side, push.x, push.y, &|_| true).is_some();
             if leads {
+                // 光标还没真到边上就已经「顶到边」= 路上卡了一下、积着的位移一次到齐。人还没看见光标过来，先别交出去
+                let (sx, sy) = self.injector.system_cursor();
+                let far = match push.side {
+                    crate::geometry::Side::Left | crate::geometry::Side::Right => (sx - push.x).abs(),
+                    _ => (sy - push.y).abs(),
+                };
+                if far as f64 > JUMP_PT * d.scale.max(0.1) && !self.in_gate.waiting() {
+                    self.in_gate.landed(d, push.x, push.y, Instant::now());
+                }
                 match self.in_gate.push(&self.switch, d, push.side, push.x, push.y, Instant::now()) {
                     Verdict::Go => {}
                     Verdict::Hold(code) => {
@@ -1773,9 +1787,8 @@ impl Engine {
                     if let Some(offer) = carry {
                         self.send(peer, Msg::DragOut { offer });
                     }
-                    if let Some(c) = &self.clip {
-                        let _ = c.send(ClipReq::Read { peer: peer.to_string() });
-                    }
+                    // 在这台上复制的带走；人来之前就在的旧内容不带（刚从那边复制的可能还在路上，会被旧的盖掉）
+                    self.clip_poll_leaving();
                 }
                 None => self.injector.stay(),
             }
@@ -2358,7 +2371,7 @@ impl Engine {
             }
             Ev::Down { conn } => self.on_down(conn),
             Ev::Xfer(p) => self.on_xfer(p),
-            Ev::DragEnded { id, dropped } => self.on_drag_ended(id, dropped),
+            Ev::DragEnded { id, turn, dropped } => self.on_drag_ended(id, turn, dropped),
             Ev::Fetched { peer, text } => {
                 if peer.is_empty() {
                     self.agent_clip_text("", text);
@@ -2374,6 +2387,7 @@ impl Engine {
                 self.injector.key(m, false);
             }
             Ev::ClipData { peer, data } => self.on_clip_data(peer, *data),
+            Ev::ClipHave { id, have } => self.on_clip_have(id, have),
             Ev::ClipWritten { tag, res } => self.on_clip_written(tag, res),
             Ev::ShotFile { req, for_peer, res } => self.on_shot_file(req, for_peer, res),
         }
@@ -2567,6 +2581,7 @@ impl Engine {
             }
         }
         if self.controlled_by.as_deref() == Some(peer) {
+            self.drag_abort(crate::files::State::Failed, "offline");
             self.injector.release_all();
             self.set_controlled(None, "peerLost");
             self.notify(Notice::ControlledBy { dev: None, name: None });
@@ -2578,6 +2593,7 @@ impl Engine {
             self.hub.set_esc_watch(false);
             self.notify(Notice::ViewEnded { dev: peer.into(), reason: "offline".into() });
         }
+        self.files_lost_peer(peer);
         self.agent_lost_peer(peer);
         self.next_try.insert(peer.into(), (Instant::now(), Duration::from_millis(250)));
         self.refresh_zones();
@@ -2620,6 +2636,7 @@ impl Engine {
         // 自更新：每 5 秒看一眼（报「起来了」、该不该看 GitHub、下好的能不能装）
         if n.is_multiple_of(20) {
             self.update_tick();
+            self.files_tick();
         }
         let now = Instant::now();
         if n.is_multiple_of(4) {
@@ -3762,7 +3779,7 @@ impl Engine {
                 if self.controlled_by.as_deref() == Some(&peer) {
                     // 人刚离开本机（热键跳走、急停、收回）：最后看一眼剪贴板，刚复制的也带走
                     self.clip_poll_leaving();
-                    self.drag_abort_on_release();
+                    self.drag_abort(crate::files::State::Cancelled, "");
                     self.injector.release_all();
                     self.set_controlled(None, "release");
                     log::info!("{peer} 不再控制本机");

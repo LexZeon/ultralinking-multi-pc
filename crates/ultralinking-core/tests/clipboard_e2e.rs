@@ -13,6 +13,7 @@ struct Node {
     v: Arc<Virtual>,
     notes: Arc<Mutex<Vec<Notice>>>,
     clip: Memory,
+    dir: std::path::PathBuf,
 }
 
 fn disp(w: u32, h: u32) -> Display {
@@ -20,22 +21,26 @@ fn disp(w: u32, h: u32) -> Display {
 }
 
 fn tmpdir(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("ulpc-clip-{tag}-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()))
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    std::env::temp_dir().join(format!("ulpc-clip-{tag}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
 }
 
 async fn node(name: &str) -> Node {
+    node_at(name, tmpdir(name), Memory::default()).await
+}
+
+async fn node_at(name: &str, dir: std::path::PathBuf, clip: Memory) -> Node {
     let v = Arc::new(Virtual::with_os(vec![disp(1600, 1000)], "windows"));
     let notes = Arc::new(Mutex::new(Vec::new()));
     let n2 = notes.clone();
-    let mut cfg = Config::new(tmpdir(name), name.into(), v.clone(), Box::new(move |n| n2.lock().unwrap().push(n)));
+    let mut cfg = Config::new(dir.clone(), name.into(), v.clone(), Box::new(move |n| n2.lock().unwrap().push(n)));
     cfg.port = 0;
     cfg.beacon_port = 0;
     cfg.mdns = false;
     cfg.bluetooth = false;
-    let clip = Memory::default();
     cfg.clip_board = Some(clip.clone());
     let h = ultralinking_core::start(cfg).await.unwrap();
-    Node { h, v, notes, clip }
+    Node { h, v, notes, clip, dir }
 }
 
 async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
@@ -72,8 +77,14 @@ async fn cross_and_back(a: &Node) {
         hub.grabbed()
     })
     .await;
-    hub.on_motion(0, 0, -3000.0, 0.0);
-    until("回到 A", || !hub.grabbed()).await;
+    // 刚过来就往回：要连着推一小会儿（真鼠标本来就是一串小位移）
+    until("回到 A", || {
+        if hub.grabbed() {
+            hub.on_motion(0, 0, -3000.0, 0.0);
+        }
+        !hub.grabbed()
+    })
+    .await;
 }
 
 fn noisy_png(w: u32, h: u32) -> Vec<u8> {
@@ -331,6 +342,8 @@ async fn big_files_copied_while_controlled_go_when_you_leave() {
     })
     .await;
     until("B 被控", || b.h.status().controlled_by.as_deref() == Some(aid.as_str())).await;
+    // 剪贴板从被操作的那一刻算起，由另一个线程记：机器很忙时会晚几毫秒，人不会这么快就复制
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let src = tmpdir("bigsrc");
     std::fs::create_dir_all(&src).unwrap();
     let f = std::fs::File::create(src.join("big.bin")).unwrap();
@@ -348,5 +361,80 @@ async fn big_files_copied_while_controlled_go_when_you_leave() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(std::fs::metadata(&a.clip.get().files[0]).unwrap().len(), 70 << 20);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// 复制的大文件还没取完就回来：那台原来的旧剪贴板不能反过来盖掉刚复制的（用户 2026-12-27：
+/// 「没有拖动怎么莫名其妙突然显示在传文件」，鼠标过去 0.26 秒就回来，旧的一整份又传了回来）
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quick_visit_does_not_bring_the_old_clipboard_back() {
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    let src = tmpdir("quick");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("old.bin"), vec![1u8; 9 << 20]).unwrap();
+    std::fs::write(src.join("new.bin"), vec![2u8; 30 << 20]).unwrap();
+    let old = Content { files: vec![src.join("old.bin")], ..Default::default() };
+    let new = Content { files: vec![src.join("new.bin")], ..Default::default() };
+    b.clip.copy(old);
+    a.clip.copy(new.clone());
+    cross_and_back(&a).await;
+    let t = Instant::now();
+    while !b.clip.get().files.iter().any(|f| f.ends_with("new.bin")) {
+        assert!(t.elapsed() < Duration::from_secs(60), "B 还是取到了新的");
+        assert_eq!(a.clip.get(), new, "A 刚复制的被 B 的旧内容盖掉了");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.clip.get(), new);
+    assert!(!a.notes.lock().unwrap().iter().any(|n| matches!(n, Notice::Transfer { incoming: true, .. })), "A 不该显示在收文件");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// 同一份复制的文件只传一次：软件重启过、别的程序动过剪贴板（变化计数变了、内容没变）都不再传
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copied_files_that_did_not_change_are_not_sent_again() {
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    let src = tmpdir("same");
+    std::fs::create_dir_all(src.join("wpl")).unwrap();
+    std::fs::write(src.join("wpl/1.png"), vec![1u8; 200_000]).unwrap();
+    let mine = Content { files: vec![src.join("wpl")], ..Default::default() };
+    a.clip.copy(mine.clone());
+    cross_and_back(&a).await;
+    until("B 收到", || b.clip.get().files.len() == 1).await;
+    let got = b.clip.get();
+
+    // 剪贴板历史之类的程序把同样的内容重新放了一次
+    b.clip.copy(got.clone());
+    a.clip.copy(mine.clone());
+    cross_and_back(&a).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(a.clip.get(), mine, "B 把 A 的同一份又传了回来");
+    assert_eq!(b.clip.get(), got, "A 又给 B 传了一遍");
+
+    // A 的软件重启过：不记得给过谁了，B 自己认得手里就是这一份
+    let (dir, v, clip) = (a.dir.clone(), a.v.clone(), a.clip.clone());
+    a.h.shutdown();
+    let bid = b.h.status().id;
+    until("B 知道 A 走了", || b.h.devices().iter().all(|d| d.id == b.h.status().id || !d.online)).await;
+    drop(v);
+    let a = node_at("A", dir, clip).await;
+    let s = b.h.status();
+    a.h.add_peer_address(&bid, "B", "windows", format!("127.0.0.1:{}", s.port).parse().unwrap());
+    until("又连上", || a.h.devices().iter().any(|d| d.id == bid && d.online)).await;
+    a.h.set_collab(true);
+    cross_and_back(&a).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(b.clip.get(), got, "重启后又传了一遍");
+    assert_eq!(a.clip.get(), mine);
+
+    // 真的改过了：照样送
+    std::fs::write(src.join("wpl/1.png"), vec![3u8; 200_000]).unwrap();
+    a.clip.copy(mine.clone());
+    cross_and_back(&a).await;
+    until("B 收到改过的", || b.clip.get() != got).await;
     let _ = std::fs::remove_dir_all(&src);
 }
